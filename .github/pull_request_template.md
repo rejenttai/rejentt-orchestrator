@@ -1,4 +1,6 @@
-## Scope and linked public issue
+## Scope and public-safe work ID
+- Work ID (if assigned):
+- Do not include private issue URLs or sensitive evidence.
 ## Requirements and affected behavior
 ## Verification
 - Exact head SHA:

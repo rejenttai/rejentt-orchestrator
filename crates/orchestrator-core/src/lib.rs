@@ -7,12 +7,14 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub mod benchmark;
 pub mod cli;
 pub mod codex_cloud;
 pub mod codex_runner;
 pub mod config;
 pub mod github_gateway;
 pub mod mcp;
+pub mod review;
 pub mod roles;
 pub mod scheduler;
 pub mod tracker;

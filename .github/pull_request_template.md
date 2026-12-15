@@ -1,7 +1,7 @@
-<!-- Keep this concise. Complete every applicable section; use N/A with a reason for non-applicable items. Do not publish private issue URLs, internal evidence or secrets. Update verification after each head change. -->
+<!-- Keep this concise. Complete every applicable section; use N/A with a reason for non-applicable items. Do not publish private work identifiers, issue URLs, internal evidence or secrets. Update verification after each head change. -->
 
 ## Summary and scope
-- Work ID (public-safe, if assigned):
+- Public reference (if applicable; never a private issue/work-item identifier):
 - Change type / risk (low, medium, high) and rationale:
 - What changed, why, and what is out of scope:
 

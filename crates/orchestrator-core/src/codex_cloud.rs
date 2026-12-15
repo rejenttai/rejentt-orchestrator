@@ -101,11 +101,7 @@ pub trait CloudRuntimeInterface: Send + Sync {
     ) -> Result<CloudSessionResult, CloudError>;
 
     /// Sends a message to a Cloud session.
-    fn send_message(
-        &self,
-        thread_id: &str,
-        message: &str,
-    ) -> Result<(), CloudError>;
+    fn send_message(&self, thread_id: &str, message: &str) -> Result<(), CloudError>;
 
     /// Retrieves the latest result/events from a Cloud session.
     fn get_result(&self, thread_id: &str) -> Result<String, CloudError>;
@@ -270,10 +266,7 @@ mod tests {
     #[test]
     fn adapter_cannot_enable_without_verification() {
         let mut adapter = CloudAdapter::default();
-        assert!(matches!(
-            adapter.enable(),
-            Err(CloudError::NotVerified)
-        ));
+        assert!(matches!(adapter.enable(), Err(CloudError::NotVerified)));
         assert!(!adapter.enabled());
     }
 

@@ -16,10 +16,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.89.0
         with:
           components: rustfmt, clippy
+
+      - name: Verify pinned toolchain version
+        run: |
+          rustc -vV
+          cargo --version
+          test "$(rustc --version | cut -d' ' -f2)" = "1.89.0"
 
       - name: cargo fmt check
         run: cargo fmt --all -- --check

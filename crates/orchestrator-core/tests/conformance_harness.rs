@@ -113,25 +113,15 @@ pub struct DifferentialSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConformanceError {
     /// Fixture not found.
-    FixtureNotFound {
-        fixture_id: String,
-    },
+    FixtureNotFound { fixture_id: String },
     /// Trace capture failed.
-    CaptureFailed {
-        reason: String,
-    },
+    CaptureFailed { reason: String },
     /// Trace normalization failed.
-    NormalizationFailed {
-        reason: String,
-    },
+    NormalizationFailed { reason: String },
     /// Comparison failed.
-    ComparisonFailed {
-        reason: String,
-    },
+    ComparisonFailed { reason: String },
     /// Serialization error.
-    SerializationError {
-        source: String,
-    },
+    SerializationError { source: String },
 }
 
 impl std::fmt::Display for ConformanceError {
@@ -281,12 +271,19 @@ pub fn compare_traces(
     let mut matched = 0;
 
     for prod_event in product_events {
-        let key = (prod_event.task_id, prod_event.turn_id, prod_event.kind.clone());
+        let key = (
+            prod_event.task_id,
+            prod_event.turn_id,
+            prod_event.kind.clone(),
+        );
         if let Some(ref_vec) = ref_by_key.get_mut(&key) {
             if let Some(ref_event) = ref_vec.pop() {
                 // Compare payloads
-                if !payloads_equivalent(&prod_event.payload, &ref_event.payload, approved_deviations)
-                {
+                if !payloads_equivalent(
+                    &prod_event.payload,
+                    &ref_event.payload,
+                    approved_deviations,
+                ) {
                     mismatched_events.push(MismatchDetail {
                         product_seq: prod_event.seq,
                         reference_seq: ref_event.seq,
@@ -366,22 +363,29 @@ impl FixtureLoader {
                 fixture_id: fixture_id.to_string(),
             });
         }
-        let content = std::fs::read_to_string(&path).map_err(|e| ConformanceError::CaptureFailed {
-            reason: e.to_string(),
-        })?;
+        let content =
+            std::fs::read_to_string(&path).map_err(|e| ConformanceError::CaptureFailed {
+                reason: e.to_string(),
+            })?;
         serde_json::from_str(&content).map_err(|e| ConformanceError::SerializationError {
             source: e.to_string(),
         })
     }
 
     /// Saves a fixture for future runs.
-    pub fn save_fixture(&self, fixture_id: &str, data: &serde_json::Value) -> Result<(), ConformanceError> {
+    pub fn save_fixture(
+        &self,
+        fixture_id: &str,
+        data: &serde_json::Value,
+    ) -> Result<(), ConformanceError> {
         std::fs::create_dir_all(&self.base_path).map_err(|e| ConformanceError::CaptureFailed {
             reason: e.to_string(),
         })?;
         let path = self.base_path.join(format!("{fixture_id}.json"));
-        let content = serde_json::to_string_pretty(data).map_err(|e| ConformanceError::SerializationError {
-            source: e.to_string(),
+        let content = serde_json::to_string_pretty(data).map_err(|e| {
+            ConformanceError::SerializationError {
+                source: e.to_string(),
+            }
         })?;
         std::fs::write(&path, content).map_err(|e| ConformanceError::CaptureFailed {
             reason: e.to_string(),
@@ -400,7 +404,11 @@ pub fn run_conformance_test(
     let normalized_product = normalize_trace(product_trace)?;
     let normalized_reference = normalize_trace(reference_trace)?;
 
-    compare_traces(normalized_product, normalized_reference, approved_deviations)
+    compare_traces(
+        normalized_product,
+        normalized_reference,
+        approved_deviations,
+    )
 }
 
 #[cfg(test)]
@@ -410,9 +418,24 @@ mod tests {
     #[test]
     fn trace_capture_records_sequential_events() {
         let mut capture = TraceCapture::new();
-        capture.record("task_started", 1, Some(1), serde_json::json!({"action": "read"}));
-        capture.record("tool_invoked", 1, Some(1), serde_json::json!({"tool": "read"}));
-        capture.record("task_completed", 1, Some(1), serde_json::json!({"result": "ok"}));
+        capture.record(
+            "task_started",
+            1,
+            Some(1),
+            serde_json::json!({"action": "read"}),
+        );
+        capture.record(
+            "tool_invoked",
+            1,
+            Some(1),
+            serde_json::json!({"tool": "read"}),
+        );
+        capture.record(
+            "task_completed",
+            1,
+            Some(1),
+            serde_json::json!({"result": "ok"}),
+        );
 
         let events = capture.finish();
         assert_eq!(events.len(), 3);
@@ -466,9 +489,27 @@ mod tests {
         }];
 
         let normalized = normalize_trace(raw).unwrap();
-        assert!(!normalized[0].payload.as_object().unwrap().contains_key("timestamp"));
-        assert!(!normalized[0].payload.as_object().unwrap().contains_key("uuid"));
-        assert!(!normalized[0].payload.as_object().unwrap().contains_key("duration_ms"));
+        assert!(
+            !normalized[0]
+                .payload
+                .as_object()
+                .unwrap()
+                .contains_key("timestamp")
+        );
+        assert!(
+            !normalized[0]
+                .payload
+                .as_object()
+                .unwrap()
+                .contains_key("uuid")
+        );
+        assert!(
+            !normalized[0]
+                .payload
+                .as_object()
+                .unwrap()
+                .contains_key("duration_ms")
+        );
         assert!(normalized[0].payload.get("data").is_some());
     }
 
@@ -601,6 +642,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let loader = FixtureLoader::new(temp.path().to_path_buf());
         let result = loader.load_fixture("nonexistent");
-        assert!(matches!(result, Err(ConformanceError::FixtureNotFound { .. })));
+        assert!(matches!(
+            result,
+            Err(ConformanceError::FixtureNotFound { .. })
+        ));
     }
 }

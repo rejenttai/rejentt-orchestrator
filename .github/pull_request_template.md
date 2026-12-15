@@ -16,6 +16,7 @@
 - Commands / CI links / observed results (PASS, FAIL, NOT_RUN, BLOCKED, SKIPPED, INCONCLUSIVE):
 - Regression and negative/failure cases:
 - Untested paths, known limits and residual risks:
+- Independent reviewer identity/role, reviewed head, findings and coverage limits (record when available; any qualified independent reviewer):
 
 ## Behavioral parity (when applicable)
 - Atomic reference requirements / fixture IDs:

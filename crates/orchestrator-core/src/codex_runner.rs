@@ -654,7 +654,7 @@ impl Drop for CodexRunner {
 }
 
 /// Returns true if the environment variable key looks like a secret.
-fn is_secret_key(key: &str) -> bool {
+pub fn is_secret_key(key: &str) -> bool {
     let upper = key.to_uppercase();
     upper.contains("TOKEN")
         || upper.contains("SECRET")

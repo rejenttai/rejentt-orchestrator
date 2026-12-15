@@ -5,7 +5,7 @@
 //! No external dependencies; Safe Rust by default.
 
 #![deny(missing_docs)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 /// Domain-scoped identifier for orchestration entities (task, session, turn, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

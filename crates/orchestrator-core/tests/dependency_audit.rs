@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 /// Expected baseline dependencies (runtime).
-const BASELINE_DEPS: &[&str] = &["serde", "toml", "serde_json", "hmac", "sha2"];
+const BASELINE_DEPS: &[&str] = &["serde", "toml", "serde_json", "hmac", "sha2", "uuid"];
 
 /// Expected dev dependencies (tests only).
 const DEV_DEPS: &[&str] = &["tempfile"];

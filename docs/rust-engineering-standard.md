@@ -1,0 +1,21 @@
+# Rust Engineering Standard
+
+Status: design-stage development contract; effective after acceptance. This standard describes requirements, not implemented capabilities or measured results.
+
+## Language and build
+- Implement the production orchestration core, scheduler, adapters and CLI in Rust. Reference Elixir/Symphony and inspection tools are development/test only; external Git and agent executables are external integrations, not embedded language runtimes.
+- Start with a minimal Cargo workspace; separate domain, orchestration and external adapter boundaries by responsibility, not speculative crate count. Keep one scheduling authority. No mandatory database, container runtime or hosted service for baseline parity.
+- At workspace bootstrap, record the supported Rust edition, exact stable toolchain, explicit MSRV and target triple; prefer edition 2024 if compatible with the selected MSRV and reviewed dependencies. Pin the development toolchain in `rust-toolchain.toml`, declare `rust-version` in package metadata, commit the application `Cargo.lock`, and verify both pinned toolchain and declared MSRV. Toolchain upgrades require deliberate review. First verified host is Ubuntu; other targets require separate evidence.
+
+## Runtime correctness and safety
+- Safe Rust by default; forbid unsafe code in first-party crates unless a separately reviewed, documented exception defines invariants and targeted tests. Review unsafe/transitive native dependencies by risk.
+- Use typed domain IDs, configuration and errors. Propagate recoverable failures with context; no unchecked panic/unwrap/expect on external inputs or normal service paths. Document intentional invariant assertions. Never log credentials or unrestricted agent output.
+- Prefer bounded asynchronous IO and queues, explicit timeouts, cooperative cancellation and backpressure. Keep blocking IO off async executors; avoid holding locks across awaits. Track and join spawned tasks; avoid detached workers, unbounded retries and double claims. Preserve deterministic scheduling and reconciliation semantics.
+- Supervise child processes and process groups, handle shutdown/cancellation, reap children and clean temporary resources even on failure. Preserve workspaces only where the workflow/recovery contract requires it. Enforce canonical workspace containment, least privilege, secret separation and bounded resource use; no shell interpolation of untrusted input.
+
+## Dependencies and verification
+- Select minimal reviewed dependencies based on demonstrated need, compatibility, MSRV, licenses, advisories and native/runtime footprint. Tokio/Serde/HTTP/logging libraries are candidates until selected; do not introduce heavyweight services without an approved requirement. Record dependency changes and applicable security/license checks.
+- Once Rust code exists, required Ubuntu CI includes `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` and `cargo build --workspace --locked` using the pinned toolchain; verify the documented MSRV separately. Exercise supported feature combinations and integration targets as applicable. Least-privilege CI, reproducible public tests without private credentials, no untrusted code on privileged runners.
+- Use unit, integration, deterministic differential, negative, cancellation/race and fault-injection tests as appropriate. Control time, fixtures and external services; prove mismatch detection and investigate causal differences. Report exact revisions, commands, failures and omissions; distinguish mocked from real integration evidence. No parity claim before accepted conformance.
+- Benchmark identical host/configuration/workload: startup, RSS, CPU, dispatch latency, concurrent workload, restart recovery and resource cleanup/long-running stability. Establish measured baselines before setting budgets or optimizing; report variance and regressions.
+- Experimental distribution uses a reproducible documented Ubuntu build/install/smoke and rollback, artifact checksums, dependency/license evidence and provenance as applicable. No automatic release, version bump or platform claim. Independent review and configured required checks remain mandatory; no self-approval or invented results.

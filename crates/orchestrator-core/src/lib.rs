@@ -12,6 +12,7 @@ pub mod codex_cloud;
 pub mod codex_runner;
 pub mod config;
 pub mod github_gateway;
+pub mod mcp;
 pub mod roles;
 pub mod scheduler;
 pub mod tracker;

@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub mod codex_runner;
 pub mod config;
 pub mod tracker;
 pub mod workspace;

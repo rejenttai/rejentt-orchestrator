@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod codex_cloud;
 pub mod codex_runner;
 pub mod config;
 pub mod process;

@@ -101,7 +101,15 @@ pub trait CloudRuntimeInterface: Send + Sync {
     ) -> Result<CloudSessionResult, CloudError>;
 
     /// Sends a message to a Cloud session.
+<<<<<<< HEAD
     fn send_message(&self, thread_id: &str, message: &str) -> Result<(), CloudError>;
+=======
+    fn send_message(
+        &self,
+        thread_id: &str,
+        message: &str,
+    ) -> Result<(), CloudError>;
+>>>>>>> 4d7fae1 (Add Codex Cloud verification plan and adapter interface (F6B))
 
     /// Retrieves the latest result/events from a Cloud session.
     fn get_result(&self, thread_id: &str) -> Result<String, CloudError>;
@@ -266,7 +274,14 @@ mod tests {
     #[test]
     fn adapter_cannot_enable_without_verification() {
         let mut adapter = CloudAdapter::default();
+<<<<<<< HEAD
         assert!(matches!(adapter.enable(), Err(CloudError::NotVerified)));
+=======
+        assert!(matches!(
+            adapter.enable(),
+            Err(CloudError::NotVerified)
+        ));
+>>>>>>> 4d7fae1 (Add Codex Cloud verification plan and adapter interface (F6B))
         assert!(!adapter.enabled());
     }
 

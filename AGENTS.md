@@ -6,3 +6,6 @@ Complete the PR template with risk-based acceptance mapping, exact-head evidence
 
 ## Rust implementation standard
 Follow [Rust Engineering Standard](docs/rust-engineering-standard.md) for all Rust implementation and verification work. Keep private identifiers and mappings out of all public metadata. The standard does not authorize release or phase advancement.
+
+## Independent review
+Independent review is reviewer-agnostic: an independent AI agent, automated reviewer or human with suitable competence may review. No particular provider, model, tool, human reviewer or number of reviewers is mandatory by this document. Select an available qualified reviewer according to risk; an unavailable preferred reviewer can be replaced without separate owner approval. The reviewer must not be the implementer or simply repeat the implementer's self-check; a separate agent/session may independently examine the exact revision, relevant contracts and evidence. Record reviewer identity or role, exact head, findings and coverage limits. Escalate only when no suitable independent reviewer is available, material risk cannot be resolved within existing authority, or an enforced check or authorization is missing. Do not treat absent evidence as a pass, bypass enforced repository rules, or infer merge/release authority from review completion.

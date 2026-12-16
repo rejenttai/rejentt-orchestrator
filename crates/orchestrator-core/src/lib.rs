@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod workspace;
 
 /// Domain-scoped identifier for orchestration entities (task, session, turn, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

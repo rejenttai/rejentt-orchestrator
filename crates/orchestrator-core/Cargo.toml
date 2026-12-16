@@ -1,0 +1,10 @@
+[package]
+name = "orchestrator-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Typed domain core for Rejentt Orchestrator"
+license = "Apache-2.0"
+repository = "https://github.com/rejenttai/rejentt-orchestrator"
+
+[dependencies]

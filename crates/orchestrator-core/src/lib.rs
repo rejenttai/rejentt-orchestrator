@@ -9,6 +9,7 @@
 
 pub mod codex_runner;
 pub mod config;
+pub mod scheduler;
 pub mod tracker;
 pub mod workspace;
 

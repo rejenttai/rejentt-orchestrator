@@ -277,7 +277,10 @@ impl CliApp {
     /// Runs the CLI application and returns an exit code.
     pub fn run(&mut self) -> ExitCodeKind {
         match &self.args.command {
-            Command::Task { goal, max_actions: _ } => {
+            Command::Task {
+                goal,
+                max_actions: _,
+            } => {
                 self.accounting.execute_action();
                 if goal.is_empty() {
                     self.accounting.record_error();

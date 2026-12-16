@@ -2,10 +2,12 @@
 //!
 //! Design stage: minimal foundation crate. Domain IDs, errors and ports
 //! are introduced incrementally as capability work packages are accepted.
-//! No external dependencies; Safe Rust by default.
+//! Safe Rust by default.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
+
+pub mod config;
 
 /// Domain-scoped identifier for orchestration entities (task, session, turn, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

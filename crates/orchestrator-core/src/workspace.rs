@@ -123,13 +123,40 @@ pub fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
     let Ok(base_canon) = base.canonicalize() else {
         return false;
     };
-    let Ok(diff) = path.strip_prefix(&base_canon) else {
+    let absolute = |candidate: &Path| -> Option<PathBuf> {
+        if candidate.is_absolute() {
+            Some(candidate.to_path_buf())
+        } else {
+            std::env::current_dir().ok().map(|cwd| cwd.join(candidate))
+        }
+    };
+    let (Some(abs_base), Some(abs_path)) = (absolute(base), absolute(path)) else {
+        return false;
+    };
+
+    let relative = if let Ok(diff) = abs_path.strip_prefix(&base_canon) {
+        diff.to_path_buf()
+    } else if let Ok(diff) = abs_path.strip_prefix(&abs_base) {
+        diff.to_path_buf()
+    } else if path.is_relative() {
+        // Treat a relative `path` as relative to `base` when needed.
+        path.to_path_buf()
+    } else {
         return false;
     };
 
     let mut current = base_canon;
-    for component in diff.components() {
-        current = current.join(component);
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => current.push(part),
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                if !current.pop() {
+                    return false;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
+        }
         match current.symlink_metadata() {
             Ok(metadata) if metadata.file_type().is_symlink() => return true,
             Ok(_) => {}
@@ -140,7 +167,7 @@ pub fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
 }
 
 /// Manages isolated workspace lifecycle: create, resolve, remove, cleanup.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WorkspaceManager {
     /// Canonical root directory under which all workspaces are created.
     root: PathBuf,
@@ -365,6 +392,27 @@ mod tests {
         // directly through canonicalize_and_contain-equivalent logic.
         let _evil_path = link.join("some_workspace");
         assert!(has_symlink_in_path(&root, &link));
+    }
+
+    #[test]
+    fn has_symlink_in_path_handles_absolute_and_relative_paths() {
+        let root = temp_root().join("symlink-relative");
+        fs::create_dir_all(&root).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(temp_root().join("target"), &link).unwrap();
+        assert!(has_symlink_in_path(&root, &link));
+        assert!(has_symlink_in_path(&root, &root.join("link").join("child")));
+
+        let rel_base =
+            PathBuf::from("target").join(format!("orc-workspace-rel-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&rel_base);
+        fs::create_dir_all(&rel_base).unwrap();
+        let rel_link = rel_base.join("link");
+        std::os::unix::fs::symlink(temp_root().join("target"), &rel_link).unwrap();
+        assert!(has_symlink_in_path(&rel_base, &rel_link));
+        assert!(has_symlink_in_path(&rel_base, &rel_link.join("child")));
+        assert!(!has_symlink_in_path(&rel_base, &rel_base.join("missing")));
+        let _ = fs::remove_dir_all(&rel_base);
     }
 
     #[test]

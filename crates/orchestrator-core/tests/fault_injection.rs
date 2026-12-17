@@ -92,10 +92,9 @@ fn stall_detection_moves_running_to_failed() {
     scheduler.enqueue(TaskId::new(1)).unwrap();
     let (_slot_id, task_id) = scheduler.claim_next().unwrap();
 
-    // Simulate stall by backdating claimed_at via public test hook.
-    scheduler.set_claimed_at_for_test(task_id, std::time::Instant::now() - Duration::from_secs(60));
-
-    let stalled = scheduler.detect_stalls(Duration::from_secs(1));
+    // A zero threshold makes the freshly claimed slot immediately overdue,
+    // without exposing timestamp mutation through the public API.
+    let stalled = scheduler.detect_stalls(Duration::ZERO);
     assert_eq!(stalled, vec![task_id]);
     assert_eq!(scheduler.state(task_id), Some(TaskState::Failed));
     assert_eq!(scheduler.stalled_count(), 1);

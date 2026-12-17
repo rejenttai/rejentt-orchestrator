@@ -373,16 +373,6 @@ impl Scheduler {
         self.retry_policy = policy;
     }
 
-    /// Backdates the claimed_at instant for a running task (test hook for
-    /// stall-detection testing).
-    pub fn set_claimed_at_for_test(&mut self, task_id: TaskId, when: std::time::Instant) {
-        for slot in &mut self.slots {
-            if slot.task == Some(task_id) {
-                slot.claimed_at = Some(when);
-            }
-        }
-    }
-
     /// Returns the number of terminal tasks.
     pub fn terminal_count(&self) -> usize {
         self.terminal.len()

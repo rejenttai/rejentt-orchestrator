@@ -7,7 +7,7 @@
 //! Safe Rust by default; all external inputs produce typed errors.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Pinned reference commit for conformance.
@@ -69,7 +69,7 @@ pub struct DifferentialResult {
     pub missing_events: Vec<TraceEvent>,
     /// Events with mismatched payloads.
     pub mismatched_events: Vec<MismatchDetail>,
-    /// Approved deviations applied.
+    /// Approved deviations applied (only entries that excused a difference).
     pub approved_deviations: Vec<String>,
     /// Summary statistics.
     pub summary: DifferentialSummary,
@@ -282,6 +282,12 @@ fn strip_nondeterministic(value: &mut serde_json::Value) {
 }
 
 /// Compares two normalized traces for differential analysis.
+///
+/// Approved deviation entries use the form `<kind>:<target>`, where `<kind>`
+/// is an event kind or `*` and `<target>` is `turn_id`, `payload` (ignore the
+/// whole payload), or `payload:<json-pointer>` (ignore differences under a
+/// JSON pointer such as `payload:/duration_ms`). Only deviations that
+/// actually excuse an observed difference are reported in the result.
 pub fn compare_traces(
     product: Vec<TraceEvent>,
     reference: Vec<TraceEvent>,
@@ -316,12 +322,51 @@ pub fn compare_traces(
     let mut missing_events = Vec::new();
     let mut mismatched_events = Vec::new();
     let mut matched = 0usize;
+    let mut used_deviations: HashSet<String> = HashSet::new();
 
     for task_id in task_ids {
         let product_events = product_streams.remove(&task_id).unwrap_or_default();
         let reference_events = reference_streams.remove(&task_id).unwrap_or_default();
         let n = product_events.len();
         let m = reference_events.len();
+
+        // Fast path: identical task streams compare linearly without
+        // allocating an O(n*m) LCS table.
+        if n == m {
+            let mut stream_deviations = HashSet::new();
+            let mut identical = true;
+            for (product_event, reference_event) in product_events.iter().zip(&reference_events) {
+                if product_event.kind != reference_event.kind {
+                    identical = false;
+                    break;
+                }
+                if product_event.turn_id != reference_event.turn_id
+                    && !turn_deviation_applies(
+                        &product_event.kind,
+                        approved_deviations,
+                        &mut stream_deviations,
+                    )
+                {
+                    identical = false;
+                    break;
+                }
+                if !payloads_equivalent(
+                    &product_event.kind,
+                    &product_event.payload,
+                    &reference_event.payload,
+                    approved_deviations,
+                    &mut stream_deviations,
+                ) {
+                    identical = false;
+                    break;
+                }
+            }
+            if identical {
+                matched += n;
+                used_deviations.extend(stream_deviations);
+                continue;
+            }
+        }
 
         // Order-preserving LCS alignment on event kind.
         let mut lcs = vec![vec![0usize; m + 1]; n + 1];
@@ -346,7 +391,15 @@ pub fn compare_traces(
             {
                 let prod_event = &product_events[i];
                 let ref_event = &reference_events[j];
-                if prod_event.turn_id != ref_event.turn_id {
+                let mut pair_deviations = HashSet::new();
+                let mut pair_matched = true;
+                if prod_event.turn_id != ref_event.turn_id
+                    && !turn_deviation_applies(
+                        &prod_event.kind,
+                        approved_deviations,
+                        &mut pair_deviations,
+                    )
+                {
                     mismatched_events.push(MismatchDetail {
                         product_seq: prod_event.seq,
                         reference_seq: ref_event.seq,
@@ -355,10 +408,13 @@ pub fn compare_traces(
                         product_value: serde_json::json!(prod_event.turn_id),
                         reference_value: serde_json::json!(ref_event.turn_id),
                     });
+                    pair_matched = false;
                 } else if !payloads_equivalent(
+                    &prod_event.kind,
                     &prod_event.payload,
                     &ref_event.payload,
                     approved_deviations,
+                    &mut pair_deviations,
                 ) {
                     mismatched_events.push(MismatchDetail {
                         product_seq: prod_event.seq,
@@ -368,8 +424,11 @@ pub fn compare_traces(
                         product_value: prod_event.payload.clone(),
                         reference_value: ref_event.payload.clone(),
                     });
-                } else {
+                    pair_matched = false;
+                }
+                if pair_matched {
                     matched += 1;
+                    used_deviations.extend(pair_deviations);
                 }
                 i += 1;
                 j += 1;
@@ -398,13 +457,18 @@ pub fn compare_traces(
     let reference_events_count = missing_count + matched + mismatched_count;
 
     let equivalent = extra_count == 0 && missing_count == 0 && mismatched_count == 0;
+    let applied_deviations: Vec<String> = approved_deviations
+        .iter()
+        .filter(|deviation| used_deviations.contains(deviation.as_str()))
+        .cloned()
+        .collect();
 
     Ok(DifferentialResult {
         equivalent,
         extra_events,
         missing_events,
         mismatched_events,
-        approved_deviations: approved_deviations.to_vec(),
+        approved_deviations: applied_deviations,
         summary: DifferentialSummary {
             product_events: product_events_count,
             reference_events: reference_events_count,
@@ -417,13 +481,141 @@ pub fn compare_traces(
 }
 
 /// Checks if two payloads are equivalent modulo approved deviations.
+///
+/// Deviation entries use the form `<kind>:<target>`, where `<kind>` is an
+/// event kind or `*` and `<target>` is `payload` (ignore the whole payload) or
+/// `payload:<json-pointer>` (ignore differences under a JSON pointer).
 fn payloads_equivalent(
+    kind: &str,
     a: &serde_json::Value,
     b: &serde_json::Value,
-    _deviations: &[String],
+    approved_deviations: &[String],
+    used_deviations: &mut HashSet<String>,
 ) -> bool {
-    // Simplified: exact equality after normalization
-    a == b
+    if a == b {
+        return true;
+    }
+
+    let mut full_payload_deviation: Option<&String> = None;
+    let mut pointer_deviations: Vec<(&String, &str)> = Vec::new();
+    for deviation in approved_deviations {
+        let Some((deviation_kind, target)) = deviation.split_once(':') else {
+            continue;
+        };
+        if deviation_kind != kind && deviation_kind != "*" {
+            continue;
+        }
+        if target == "payload" {
+            full_payload_deviation = Some(deviation);
+        } else if let Some(pointer) = target.strip_prefix("payload:")
+            && pointer.starts_with('/')
+        {
+            pointer_deviations.push((deviation, pointer));
+        }
+    }
+
+    if let Some(deviation) = full_payload_deviation {
+        used_deviations.insert(deviation.clone());
+        return true;
+    }
+    if pointer_deviations.is_empty() {
+        return false;
+    }
+
+    let mut differences = Vec::new();
+    collect_differences(a, b, "", &mut differences);
+    if differences.is_empty() {
+        return true;
+    }
+
+    let mut all_excused = true;
+    for difference in &differences {
+        if let Some((deviation, _)) = pointer_deviations
+            .iter()
+            .find(|(_, pointer)| pointer_excuses_difference(pointer, difference))
+        {
+            used_deviations.insert((*deviation).clone());
+        } else {
+            all_excused = false;
+        }
+    }
+    all_excused
+}
+
+/// Returns true when an approved turn_id deviation matches the event kind.
+fn turn_deviation_applies(
+    kind: &str,
+    approved_deviations: &[String],
+    used_deviations: &mut HashSet<String>,
+) -> bool {
+    for deviation in approved_deviations {
+        let Some((deviation_kind, target)) = deviation.split_once(':') else {
+            continue;
+        };
+        if (deviation_kind == kind || deviation_kind == "*") && target == "turn_id" {
+            used_deviations.insert(deviation.clone());
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when an approved JSON pointer covers a differing path.
+fn pointer_excuses_difference(pointer: &str, difference: &str) -> bool {
+    pointer == difference
+        || difference
+            .strip_prefix(pointer)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+/// Escapes a JSON object key for use in a JSON pointer segment.
+fn escape_json_pointer_segment(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+/// Collects JSON pointer paths where two JSON values differ.
+fn collect_differences(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    path: &str,
+    differences: &mut Vec<String>,
+) {
+    if a == b {
+        return;
+    }
+    match (a, b) {
+        (serde_json::Value::Object(map_a), serde_json::Value::Object(map_b)) => {
+            let mut keys: Vec<&str> = map_a
+                .keys()
+                .chain(map_b.keys())
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                let child = format!("{path}/{}", escape_json_pointer_segment(key));
+                match (map_a.get(key), map_b.get(key)) {
+                    (Some(value_a), Some(value_b)) => {
+                        collect_differences(value_a, value_b, &child, differences);
+                    }
+                    _ => differences.push(child),
+                }
+            }
+        }
+        (serde_json::Value::Array(array_a), serde_json::Value::Array(array_b)) => {
+            if array_a.len() != array_b.len() {
+                differences.push(path.to_string());
+                return;
+            }
+            for (index, (value_a, value_b)) in array_a.iter().zip(array_b).enumerate() {
+                if value_a != value_b {
+                    let child = format!("{path}/{index}");
+                    collect_differences(value_a, value_b, &child, differences);
+                }
+            }
+        }
+        _ => differences.push(path.to_string()),
+    }
 }
 
 /// Mock fixture loader for conformance tests.
@@ -901,5 +1093,93 @@ mod tests {
         ];
         let result = compare_traces(merged, normalized, &[]).unwrap();
         assert!(!result.equivalent);
+    }
+
+    #[test]
+    fn compare_traces_applies_approved_payload_deviation() {
+        let product = vec![TraceEvent {
+            seq: 1,
+            kind: "task_completed".to_string(),
+            timestamp_ns: 0,
+            task_id: 1,
+            turn_id: None,
+            payload: serde_json::json!({"result": "ok", "duration_ms": 12}),
+        }];
+        let reference = vec![TraceEvent {
+            seq: 1,
+            kind: "task_completed".to_string(),
+            timestamp_ns: 0,
+            task_id: 1,
+            turn_id: None,
+            payload: serde_json::json!({"result": "ok", "duration_ms": 34}),
+        }];
+
+        let without = compare_traces(product.clone(), reference.clone(), &[]).unwrap();
+        assert!(!without.equivalent);
+        assert_eq!(without.summary.mismatched, 1);
+        assert!(without.approved_deviations.is_empty());
+
+        let deviations = vec![
+            "task_completed:payload:/duration_ms".to_string(),
+            "task_completed:turn_id".to_string(),
+        ];
+        let with = compare_traces(product, reference, &deviations).unwrap();
+        assert!(with.equivalent);
+        assert_eq!(with.summary.matched, 1);
+        assert_eq!(
+            with.approved_deviations,
+            vec!["task_completed:payload:/duration_ms".to_string()]
+        );
+    }
+
+    #[test]
+    fn compare_traces_does_not_report_unused_or_partial_deviations() {
+        let product = vec![TraceEvent {
+            seq: 1,
+            kind: "task_completed".to_string(),
+            timestamp_ns: 0,
+            task_id: 1,
+            turn_id: None,
+            payload: serde_json::json!({"result": "ok", "duration_ms": 12}),
+        }];
+        let reference = vec![TraceEvent {
+            seq: 1,
+            kind: "task_completed".to_string(),
+            timestamp_ns: 0,
+            task_id: 1,
+            turn_id: None,
+            payload: serde_json::json!({"result": "changed", "duration_ms": 34}),
+        }];
+        let deviations = vec![
+            "task_completed:payload:/duration_ms".to_string(),
+            "task_started:payload".to_string(),
+        ];
+
+        let result = compare_traces(product, reference, &deviations).unwrap();
+        assert!(!result.equivalent);
+        assert_eq!(result.summary.mismatched, 1);
+        assert!(result.approved_deviations.is_empty());
+    }
+
+    #[test]
+    fn compare_traces_applies_approved_turn_deviation() {
+        let product = vec![test_event(1, "tool_invoked", 1, Some(2), 1)];
+        let reference = vec![test_event(1, "tool_invoked", 1, Some(1), 1)];
+        let deviations = vec!["*:turn_id".to_string()];
+
+        let result = compare_traces(product, reference, &deviations).unwrap();
+        assert!(result.equivalent);
+        assert_eq!(result.summary.matched, 1);
+        assert_eq!(result.approved_deviations, deviations);
+    }
+
+    #[test]
+    fn compare_traces_handles_large_identical_stream_linearly() {
+        let events: Vec<TraceEvent> = (1..=10_000)
+            .map(|i| test_event(i, "tool_invoked", 1, Some(1), i))
+            .collect();
+        let result = compare_traces(events.clone(), events, &[]).unwrap();
+        assert!(result.equivalent);
+        assert_eq!(result.summary.matched, 10_000);
     }
 }

@@ -119,7 +119,7 @@ fn workspace_dir(root: &Path, id: WorkspaceId) -> PathBuf {
 ///
 /// Walks from `base` downward, checking each existing component. Stops at the
 /// first component that does not exist (safe for create-before-exist paths).
-fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
+pub fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
     let Ok(base_canon) = base.canonicalize() else {
         return false;
     };

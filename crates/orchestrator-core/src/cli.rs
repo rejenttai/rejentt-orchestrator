@@ -169,6 +169,8 @@ impl CliApp {
     /// Parses raw command-line arguments into `CliArgs`.
     ///
     /// Returns `CliError::InvalidArguments` if the arguments are malformed.
+    /// Global options (`--verbose`, `--config`, `--no-config`) may appear
+    /// before or after the subcommand.
     pub fn parse_args(argv: &[String]) -> Result<CliArgs, CliError> {
         if argv.is_empty() {
             return Err(CliError::InvalidArguments {
@@ -178,7 +180,9 @@ impl CliApp {
 
         let mut verbose = false;
         let mut config_path = None;
-        let mut command = None;
+        let mut command_name: Option<&str> = None;
+        let mut goal: Option<String> = None;
+        let mut max_actions: Option<u64> = None;
         let mut i = 1;
 
         while i < argv.len() {
@@ -195,83 +199,97 @@ impl CliApp {
                     }
                     config_path = Some(argv[i].clone());
                 }
+                "--no-config" => {
+                    config_path = None;
+                }
                 "task" => {
+                    Self::set_command(&mut command_name, "task")?;
+                }
+                "models" => {
+                    Self::set_command(&mut command_name, "models")?;
+                }
+                "version" | "--version" | "-V" => {
+                    Self::set_command(&mut command_name, "version")?;
+                }
+                "--goal" => {
+                    if command_name != Some("task") {
+                        return Err(CliError::InvalidArguments {
+                            message: "--goal is only valid for the task command".to_string(),
+                        });
+                    }
                     i += 1;
                     if i >= argv.len() {
                         return Err(CliError::InvalidArguments {
-                            message: "task requires --goal".to_string(),
+                            message: "--goal requires a value".to_string(),
                         });
                     }
-                    let mut goal = None;
-                    let mut max_actions: Option<u64> = None;
-                    while i < argv.len()
-                        && !["task", "models", "version"].contains(&argv[i].as_str())
-                        && !argv[i].starts_with("--")
-                    {
-                        i += 1;
+                    goal = Some(argv[i].clone());
+                }
+                "--max-actions" => {
+                    if command_name != Some("task") {
+                        return Err(CliError::InvalidArguments {
+                            message: "--max-actions is only valid for the task command".to_string(),
+                        });
                     }
-                    // Simplified: expect --goal <value>
-                    while i < argv.len() {
-                        match argv[i].as_str() {
-                            "--goal" => {
-                                i += 1;
-                                if i >= argv.len() {
-                                    return Err(CliError::InvalidArguments {
-                                        message: "--goal requires a value".to_string(),
-                                    });
-                                }
-                                goal = Some(argv[i].clone());
-                            }
-                            "--max-actions" => {
-                                i += 1;
-                                if i >= argv.len() {
-                                    return Err(CliError::InvalidArguments {
-                                        message: "--max-actions requires a value".to_string(),
-                                    });
-                                }
-                                max_actions = Some(argv[i].parse::<u64>().map_err(|_| {
-                                    CliError::InvalidArguments {
-                                        message: "--max-actions must be a number".to_string(),
-                                    }
-                                })?);
-                            }
-                            _ => {
-                                i += 1;
-                            }
-                        }
+                    i += 1;
+                    if i >= argv.len() {
+                        return Err(CliError::InvalidArguments {
+                            message: "--max-actions requires a value".to_string(),
+                        });
                     }
-                    let goal = goal.ok_or_else(|| CliError::InvalidArguments {
-                        message: "task requires --goal".to_string(),
-                    })?;
-                    command = Some(Command::Task {
-                        goal,
-                        max_actions: max_actions.unwrap_or(10),
-                    });
+                    max_actions =
+                        Some(
+                            argv[i]
+                                .parse::<u64>()
+                                .map_err(|_| CliError::InvalidArguments {
+                                    message: "--max-actions must be a number".to_string(),
+                                })?,
+                        );
                 }
-                "models" => {
-                    command = Some(Command::Models);
-                }
-                "version" => {
-                    command = Some(Command::Version);
-                }
-                _ => {
+                other => {
                     return Err(CliError::InvalidArguments {
-                        message: format!("unknown argument: {}", argv[i]),
+                        message: format!("unknown argument: {other}"),
                     });
                 }
             }
             i += 1;
         }
 
-        let command = command.ok_or_else(|| CliError::InvalidArguments {
-            message: "no command provided".to_string(),
-        })?;
+        let command = match command_name {
+            Some("task") => {
+                let goal = goal.ok_or_else(|| CliError::InvalidArguments {
+                    message: "task requires --goal".to_string(),
+                })?;
+                Command::Task {
+                    goal,
+                    max_actions: max_actions.unwrap_or(10),
+                }
+            }
+            Some("models") => Command::Models,
+            Some("version") => Command::Version,
+            _ => {
+                return Err(CliError::InvalidArguments {
+                    message: "no command provided".to_string(),
+                });
+            }
+        };
 
         Ok(CliArgs {
             command,
             verbose,
             config_path,
         })
+    }
+
+    /// Records a subcommand name, rejecting duplicate or conflicting commands.
+    fn set_command<'a>(slot: &mut Option<&'a str>, name: &'a str) -> Result<(), CliError> {
+        if slot.is_some() {
+            return Err(CliError::InvalidArguments {
+                message: "multiple commands provided".to_string(),
+            });
+        }
+        *slot = Some(name);
+        Ok(())
     }
 
     /// Runs the CLI application and returns an exit code.
@@ -453,5 +471,56 @@ mod tests {
     fn exit_code_from_kind() {
         let code: ExitCode = ExitCodeKind::StartupError.into();
         assert_eq!(code, ExitCode::from(3));
+    }
+
+    #[test]
+    fn parse_version_flag() {
+        let args = CliApp::parse_args(&["rejentt".to_string(), "--version".to_string()]).unwrap();
+        assert!(matches!(args.command, Command::Version));
+    }
+
+    #[test]
+    fn parse_global_options_after_task() {
+        let args = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "task".to_string(),
+            "--goal".to_string(),
+            "hello".to_string(),
+            "--config".to_string(),
+            "settings.toml".to_string(),
+            "--verbose".to_string(),
+        ])
+        .unwrap();
+        assert!(args.verbose);
+        assert_eq!(args.config_path.as_deref(), Some("settings.toml"));
+        match args.command {
+            Command::Task { goal, .. } => assert_eq!(goal, "hello"),
+            _ => panic!("expected Task command"),
+        }
+    }
+
+    #[test]
+    fn parse_no_config_flag() {
+        let args = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "task".to_string(),
+            "--no-config".to_string(),
+            "--goal".to_string(),
+            "hello".to_string(),
+        ])
+        .unwrap();
+        assert!(args.config_path.is_none());
+    }
+
+    #[test]
+    fn parse_duplicate_commands_error() {
+        let result = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "task".to_string(),
+            "--goal".to_string(),
+            "hi".to_string(),
+            "version".to_string(),
+        ]);
+        assert!(matches!(result, Err(CliError::InvalidArguments { .. })));
     }
 }

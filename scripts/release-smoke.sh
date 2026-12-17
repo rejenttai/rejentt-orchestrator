@@ -51,14 +51,15 @@ fi
 echo
 echo "[4/4] Running smoke task (bounded task, max-actions 1)..."
 # Provide 'complete' as the action input so the task finishes immediately.
-printf 'complete Smoke test passed\n' | ./target/release/rejentt task --no-config --goal "Smoke test" --max-actions 1 >/tmp/rejentt-smoke-out.txt 2>&1
-SMOKE_EXIT=$?
-cat /tmp/rejentt-smoke-out.txt
-if [ "$SMOKE_EXIT" -ne 0 ]; then
-  echo "ERROR: smoke task exited with code $SMOKE_EXIT" >&2
+SMOKE_OUTPUT="$(mktemp)"
+trap 'rm -f "$SMOKE_OUTPUT"' EXIT
+if ! printf 'complete Smoke test passed\n' | ./target/release/rejentt task --no-config --goal "Smoke test" --max-actions 1 >"$SMOKE_OUTPUT" 2>&1; then
+  cat "$SMOKE_OUTPUT"
+  echo "ERROR: smoke task failed" >&2
   exit 1
 fi
-if ! grep -qi "Task outcome: succeeded" /tmp/rejentt-smoke-out.txt; then
+cat "$SMOKE_OUTPUT"
+if ! grep -qi "Task outcome: succeeded" "$SMOKE_OUTPUT"; then
   echo "ERROR: smoke task did not report succeeded" >&2
   exit 1
 fi

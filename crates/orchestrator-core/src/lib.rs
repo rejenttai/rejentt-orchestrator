@@ -10,6 +10,7 @@
 pub mod cli;
 pub mod codex_runner;
 pub mod config;
+mod process;
 pub mod scheduler;
 pub mod tracker;
 pub mod workspace;

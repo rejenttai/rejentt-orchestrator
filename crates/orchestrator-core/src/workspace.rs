@@ -5,10 +5,11 @@
 //! and bounded hook execution with guaranteed cleanup.
 //! Safe Rust by default; all external inputs produce typed errors, never panics.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Typed identifier for an isolated workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -115,13 +116,15 @@ fn workspace_dir(root: &Path, id: WorkspaceId) -> PathBuf {
     root.join(id.value().to_string())
 }
 
-/// Returns true if any existing path component from `base` to `path` is a symlink.
+/// Returns true if any existing path component from `base` to `path` is a
+/// symlink, or when containment cannot be verified (fail-closed).
 ///
-/// Walks from `base` downward, checking each existing component. Stops at the
-/// first component that does not exist (safe for create-before-exist paths).
+/// Relative inputs are resolved against the current working directory before
+/// comparison. Components below the canonical `base` are inspected without
+/// resolving the components being checked.
 pub fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
     let Ok(base_canon) = base.canonicalize() else {
-        return false;
+        return true;
     };
     let absolute = |candidate: &Path| -> Option<PathBuf> {
         if candidate.is_absolute() {
@@ -131,18 +134,15 @@ pub fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
         }
     };
     let (Some(abs_base), Some(abs_path)) = (absolute(base), absolute(path)) else {
-        return false;
+        return true;
     };
 
     let relative = if let Ok(diff) = abs_path.strip_prefix(&base_canon) {
         diff.to_path_buf()
     } else if let Ok(diff) = abs_path.strip_prefix(&abs_base) {
         diff.to_path_buf()
-    } else if path.is_relative() {
-        // Treat a relative `path` as relative to `base` when needed.
-        path.to_path_buf()
     } else {
-        return false;
+        return true;
     };
 
     let mut current = base_canon;
@@ -150,17 +150,15 @@ pub fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
         match component {
             std::path::Component::Normal(part) => current.push(part),
             std::path::Component::CurDir => continue,
-            std::path::Component::ParentDir => {
-                if !current.pop() {
-                    return false;
-                }
-            }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return true,
         }
         match current.symlink_metadata() {
             Ok(metadata) if metadata.file_type().is_symlink() => return true,
             Ok(_) => {}
-            Err(_) => return false,
+            Err(e) if e.kind() == ErrorKind::NotFound => return false,
+            Err(_) => return true,
         }
     }
     false
@@ -200,34 +198,46 @@ impl WorkspaceManager {
         workspace_dir(&self.root, id)
     }
 
+    /// Re-verifies that the stored canonical root still resolves to itself.
+    fn validate_root(&self) -> Result<(), WorkspaceError> {
+        match std::fs::canonicalize(&self.root) {
+            Ok(canonical) if canonical == self.root && canonical.is_dir() => Ok(()),
+            _ => Err(WorkspaceError::InvalidRoot {
+                root: self.root.clone(),
+            }),
+        }
+    }
+
     /// Creates a workspace directory for `id`.
     ///
     /// Fails with `AlreadyExists` if the directory already exists.
     /// All path components are verified to stay within `root` and free of
-    /// symlinks.
+    /// symlinks. The workspace leaf is claimed atomically with `create_dir`.
     pub fn create(&self, id: WorkspaceId) -> Result<PathBuf, WorkspaceError> {
+        self.validate_root()?;
         let dir = self.workspace_dir(id);
-
-        if dir.exists() {
-            return Err(WorkspaceError::AlreadyExists { id });
-        }
 
         if has_symlink_in_path(&self.root, &dir) {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
         }
 
-        std::fs::create_dir_all(&dir).map_err(|e| WorkspaceError::IoError {
-            path: dir.clone(),
-            source: e.to_string(),
-        })?;
-
-        Ok(dir)
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Ok(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                Err(WorkspaceError::AlreadyExists { id })
+            }
+            Err(e) => Err(WorkspaceError::IoError {
+                path: dir,
+                source: e.to_string(),
+            }),
+        }
     }
 
     /// Removes the workspace directory for `id` and all its contents.
     ///
     /// Fails with `NotFound` if no workspace exists for `id`.
     pub fn remove(&self, id: WorkspaceId) -> Result<PathBuf, WorkspaceError> {
+        self.validate_root()?;
         let dir = self.workspace_dir(id);
 
         if !dir.exists() {
@@ -238,9 +248,15 @@ impl WorkspaceManager {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
         }
 
-        std::fs::remove_dir_all(&dir).map_err(|e| WorkspaceError::IoError {
-            path: dir.clone(),
-            source: e.to_string(),
+        std::fs::remove_dir_all(&dir).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                WorkspaceError::NotFound { id }
+            } else {
+                WorkspaceError::IoError {
+                    path: dir.clone(),
+                    source: e.to_string(),
+                }
+            }
         })?;
 
         Ok(dir)
@@ -248,9 +264,10 @@ impl WorkspaceManager {
 
     /// Runs `command` with `args` inside the workspace for `id`, bounded by
     /// `timeout`. The working directory is the workspace directory. All
-    /// stdio is captured; no shell is invoked, so untrusted input cannot
-    /// perform shell interpolation. Temporary child processes are killed on
-    /// timeout or cancellation.
+    /// stdio is discarded; no shell is invoked, so untrusted input cannot
+    /// perform shell interpolation. The hook runs in its own process group
+    /// with a sanitized environment, and the whole group is terminated and
+    /// reaped on completion, timeout, or error.
     pub fn run_hook(
         &self,
         id: WorkspaceId,
@@ -258,6 +275,7 @@ impl WorkspaceManager {
         args: &[&str],
         timeout: Duration,
     ) -> Result<(), WorkspaceError> {
+        self.validate_root()?;
         let dir = self.workspace_dir(id);
 
         if !dir.exists() {
@@ -268,39 +286,52 @@ impl WorkspaceManager {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
         }
 
-        let mut child = Command::new(command)
+        let mut process = Command::new(command);
+        process
             .args(args)
             .current_dir(&dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| WorkspaceError::IoError {
-                path: PathBuf::from(command),
-                source: e.to_string(),
-            })?;
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::process::start_process_group(&mut process);
+        crate::process::apply_sanitized_env(&mut process);
 
-        let start = std::time::Instant::now();
-        let mut timed_out = false;
+        let mut child = process.spawn().map_err(|e| WorkspaceError::IoError {
+            path: PathBuf::from(command),
+            source: e.to_string(),
+        })?;
+        let pid = child.id();
+        let start = Instant::now();
+
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    crate::process::kill_process_group(pid);
                     if !status.success() {
                         return Err(WorkspaceError::HookFailed {
                             command: command.to_string(),
                             exit_code: status.code(),
                         });
                     }
-                    break;
+                    return Ok(());
                 }
                 Ok(None) => {
                     if start.elapsed() >= timeout {
-                        timed_out = true;
-                        break;
+                        if !crate::process::kill_process_group(pid) {
+                            let _ = child.kill();
+                        }
+                        let _ = child.wait();
+                        return Err(WorkspaceError::HookTimeout {
+                            command: command.to_string(),
+                        });
                     }
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(20));
                 }
                 Err(e) => {
+                    if !crate::process::kill_process_group(pid) {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
                     return Err(WorkspaceError::IoError {
                         path: PathBuf::from(command),
                         source: e.to_string(),
@@ -308,16 +339,6 @@ impl WorkspaceManager {
                 }
             }
         }
-
-        if timed_out {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(WorkspaceError::HookTimeout {
-                command: command.to_string(),
-            });
-        }
-
-        Ok(())
     }
 }
 
@@ -387,32 +408,39 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         // Creating a workspace whose path goes through the symlink should fail.
-        // Use a workspace id whose directory name matches the symlink name.
-        // Since workspace_dir is root.join(id_string), we test via the link
-        // directly through canonicalize_and_contain-equivalent logic.
-        let _evil_path = link.join("some_workspace");
+        // Workspace paths are always root.join(id), so verify the shared guard
+        // rejects the symlink component directly.
         assert!(has_symlink_in_path(&root, &link));
+        assert!(has_symlink_in_path(&root, &link.join("some_workspace")));
     }
 
     #[test]
-    fn has_symlink_in_path_handles_absolute_and_relative_paths() {
-        let root = temp_root().join("symlink-relative");
-        fs::create_dir_all(&root).unwrap();
-        let link = root.join("link");
-        std::os::unix::fs::symlink(temp_root().join("target"), &link).unwrap();
-        assert!(has_symlink_in_path(&root, &link));
-        assert!(has_symlink_in_path(&root, &root.join("link").join("child")));
+    fn has_symlink_in_path_handles_absolute_and_cwd_relative_paths() {
+        let base_dir = tempfile::tempdir().expect("temp base fixture");
+        let target_dir = tempfile::tempdir().expect("temp target fixture");
+        let base = base_dir.path().join("base");
+        fs::create_dir_all(&base).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(target_dir.path(), &link).unwrap();
+        assert!(has_symlink_in_path(&base, &link));
+        assert!(has_symlink_in_path(&base, &link.join("child")));
+        assert!(!has_symlink_in_path(&base, &base.join("missing")));
 
-        let rel_base =
-            PathBuf::from("target").join(format!("orc-workspace-rel-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&rel_base);
-        fs::create_dir_all(&rel_base).unwrap();
+        let cwd_fixture = tempfile::Builder::new()
+            .prefix("orc-workspace-rel-")
+            .tempdir_in(".")
+            .expect("temp cwd fixture");
+        let cwd = std::env::current_dir().expect("current working directory");
+        let rel_base = match cwd_fixture.path().strip_prefix(&cwd) {
+            Ok(relative) => relative.to_path_buf(),
+            Err(_) => cwd_fixture.path().to_path_buf(),
+        };
+        assert!(rel_base.is_relative());
         let rel_link = rel_base.join("link");
-        std::os::unix::fs::symlink(temp_root().join("target"), &rel_link).unwrap();
+        std::os::unix::fs::symlink(target_dir.path(), &rel_link).unwrap();
         assert!(has_symlink_in_path(&rel_base, &rel_link));
         assert!(has_symlink_in_path(&rel_base, &rel_link.join("child")));
         assert!(!has_symlink_in_path(&rel_base, &rel_base.join("missing")));
-        let _ = fs::remove_dir_all(&rel_base);
     }
 
     #[test]
@@ -494,6 +522,119 @@ mod tests {
         assert!(dir.exists());
         manager.remove(id).unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn hook_drains_high_volume_stdout_and_stderr() {
+        let root = temp_root().join("high-volume");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let manager = WorkspaceManager::new(&root).unwrap();
+        let id = WorkspaceId::new(1);
+        manager.create(id).unwrap();
+
+        let result = manager.run_hook(
+            id,
+            "/bin/sh",
+            &[
+                "-c",
+                "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2",
+            ],
+            Duration::from_secs(5),
+        );
+        assert!(result.is_ok(), "high-volume hook failed: {result:?}");
+        manager.remove(id).unwrap();
+    }
+
+    #[test]
+    fn hook_timeout_terminates_process_group_descendants() {
+        let root = temp_root().join("process-group");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let manager = WorkspaceManager::new(&root).unwrap();
+        let id = WorkspaceId::new(1);
+        let dir = manager.create(id).unwrap();
+
+        let result = manager.run_hook(
+            id,
+            "/bin/sh",
+            &["-c", "(sleep 0.5; echo leaked > leaked.txt) & sleep 5"],
+            Duration::from_millis(100),
+        );
+        assert!(matches!(result, Err(WorkspaceError::HookTimeout { .. })));
+
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(
+            !dir.join("leaked.txt").exists(),
+            "descendant survived hook timeout"
+        );
+        manager.remove(id).unwrap();
+    }
+
+    #[test]
+    fn root_replaced_by_symlink_after_init_rejected() {
+        let root = temp_root().join("root-replaced");
+        let backup = temp_root().join("root-replaced-backup");
+        let outside = temp_root().join("root-replaced-outside");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&backup);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&root).unwrap();
+        let manager = WorkspaceManager::new(&root).unwrap();
+        let id = WorkspaceId::new(1);
+        manager.create(id).unwrap();
+
+        fs::rename(&root, &backup).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+
+        assert!(matches!(
+            manager.create(WorkspaceId::new(2)),
+            Err(WorkspaceError::InvalidRoot { .. })
+        ));
+        assert!(!outside.join("2").exists());
+        assert!(matches!(
+            manager.remove(id),
+            Err(WorkspaceError::InvalidRoot { .. })
+        ));
+        assert!(matches!(
+            manager.run_hook(id, "/bin/true", &[], Duration::from_secs(1)),
+            Err(WorkspaceError::InvalidRoot { .. })
+        ));
+
+        fs::remove_file(&root).unwrap();
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&backup);
+    }
+
+    #[test]
+    fn concurrent_create_same_id_allows_one_success() {
+        let root = temp_root().join("concurrent");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let manager = WorkspaceManager::new(&root).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let manager = manager.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                manager.create(WorkspaceId::new(1))
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread should not panic"))
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(WorkspaceError::AlreadyExists { .. })))
+                .count(),
+            1
+        );
     }
 
     #[test]

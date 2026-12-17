@@ -7,12 +7,19 @@
 //! Safe Rust by default; all external inputs produce typed errors, never panics.
 
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// HMAC-SHA256 type for webhook signature verification.
 type HmacSha256 = Hmac<Sha256>;
+
+/// Replay records are retained for 24 hours.
+const REPLAY_RETENTION_SECS: u64 = 24 * 60 * 60;
+
+/// Upper bound on tracked replay entries per map.
+const MAX_TRACKED_REPLAYS: usize = 4096;
 
 /// Raw webhook payload received from GitHub.
 #[derive(Debug, Clone)]
@@ -60,6 +67,11 @@ pub enum GatewayError {
     },
     /// The extension is disabled by default.
     ExtensionDisabled,
+    /// The webhook payload is malformed or does not match its event type.
+    InvalidPayload {
+        /// Description of the payload problem.
+        reason: String,
+    },
     /// Internal gateway error.
     Internal {
         /// The underlying error message.
@@ -84,6 +96,9 @@ impl std::fmt::Display for GatewayError {
             }
             GatewayError::ExtensionDisabled => {
                 write!(f, "extension is disabled by default")
+            }
+            GatewayError::InvalidPayload { reason } => {
+                write!(f, "invalid webhook payload: {reason}")
             }
             GatewayError::Internal { source } => {
                 write!(f, "internal gateway error: {source}")
@@ -121,6 +136,8 @@ pub struct GitHubGateway {
     webhook_secret: Vec<u8>,
     /// Delivery IDs already processed (replay protection).
     processed_deliveries: HashMap<String, u64>,
+    /// SHA-256 digests of signed bodies already accepted (replay protection).
+    processed_digests: HashMap<String, u64>,
     /// Authorized sender logins.
     authorized_senders: Vec<String>,
     /// Whether extensions are enabled (default off).
@@ -137,6 +154,7 @@ impl GitHubGateway {
         Self {
             webhook_secret,
             processed_deliveries: HashMap::new(),
+            processed_digests: HashMap::new(),
             authorized_senders: Vec::new(),
             extensions_enabled: false,
             events_routed: 0,
@@ -177,20 +195,80 @@ impl GitHubGateway {
     }
 
     /// Checks replay protection: returns error if delivery_id was already seen.
+    ///
+    /// Records the delivery identifier on success to preserve the original
+    /// single-call API. `process_event` uses separate check and commit helpers so
+    /// rejected events do not consume their delivery identifiers.
     pub fn check_replay(&mut self, delivery_id: &str) -> Result<(), GatewayError> {
+        let now = Self::unix_now();
+        self.prune_replay_state(now);
         if self.processed_deliveries.contains_key(delivery_id) {
             return Err(GatewayError::ReplayDetected {
                 delivery_id: delivery_id.to_string(),
             });
         }
-        // Record delivery with current timestamp.
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         self.processed_deliveries
             .insert(delivery_id.to_string(), now);
+        Self::trim_replay_map(&mut self.processed_deliveries);
         Ok(())
+    }
+
+    fn unix_now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn prune_replay_state(&mut self, now: u64) {
+        self.processed_deliveries
+            .retain(|_, recorded| now.saturating_sub(*recorded) <= REPLAY_RETENTION_SECS);
+        self.processed_digests
+            .retain(|_, recorded| now.saturating_sub(*recorded) <= REPLAY_RETENTION_SECS);
+        Self::trim_replay_map(&mut self.processed_deliveries);
+        Self::trim_replay_map(&mut self.processed_digests);
+    }
+
+    fn trim_replay_map(map: &mut HashMap<String, u64>) {
+        while map.len() > MAX_TRACKED_REPLAYS {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, recorded)| **recorded)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+
+    fn is_replay(&self, delivery_id: &str, digest: &str) -> bool {
+        self.processed_deliveries.contains_key(delivery_id)
+            || self.processed_digests.contains_key(digest)
+    }
+
+    fn record_processed(&mut self, delivery_id: &str, digest: &str, now: u64) {
+        self.processed_deliveries
+            .insert(delivery_id.to_string(), now);
+        self.processed_digests.insert(digest.to_string(), now);
+        Self::trim_replay_map(&mut self.processed_deliveries);
+        Self::trim_replay_map(&mut self.processed_digests);
+    }
+
+    fn sender_from_body(body: &[u8]) -> Result<String, GatewayError> {
+        let payload: Value =
+            serde_json::from_slice(body).map_err(|err| GatewayError::InvalidPayload {
+                reason: format!("invalid JSON payload: {err}"),
+            })?;
+        payload
+            .get("sender")
+            .and_then(|sender| sender.get("login"))
+            .and_then(Value::as_str)
+            .filter(|login| !login.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| GatewayError::InvalidPayload {
+                reason: "missing sender.login".to_string(),
+            })
     }
 
     /// Authorizes a sender (GitHub login).
@@ -203,7 +281,13 @@ impl GitHubGateway {
         })
     }
 
-    /// Routes an event based on intent and role.
+    /// Routes a webhook event based on its signed JSON payload.
+    ///
+    /// The event type must match the shape of the signed body. For
+    /// `issue_comment`, only `created` actions are routed and only
+    /// `comment.body` is inspected. For `issues`, only `opened` and `edited`
+    /// actions are routed and `issue.title` and `issue.body` are inspected.
+    /// Mentions must match `@rejentt` on a word boundary.
     pub fn route_event(
         &self,
         event_type: &str,
@@ -213,16 +297,76 @@ impl GitHubGateway {
             return Err(GatewayError::ExtensionDisabled);
         }
 
-        // Route only issue_comment and issues events with @rejentt mention.
-        let has_mention = String::from_utf8_lossy(body).contains("@rejentt");
+        let payload: Value =
+            serde_json::from_slice(body).map_err(|err| GatewayError::InvalidPayload {
+                reason: format!("invalid JSON payload: {err}"),
+            })?;
+        let object = payload
+            .as_object()
+            .ok_or_else(|| GatewayError::InvalidPayload {
+                reason: "payload must be a JSON object".to_string(),
+            })?;
 
-        if !has_mention {
+        if event_type != "issue_comment" && event_type != "issues" {
             return Ok(RoutingDecision::Ignore);
         }
 
+        let payload_kind = if object.get("comment").is_some() {
+            Some("issue_comment")
+        } else if object.get("issue").is_some() {
+            Some("issues")
+        } else {
+            None
+        };
+        if payload_kind != Some(event_type) {
+            return Err(GatewayError::InvalidPayload {
+                reason: "event type does not match signed payload".to_string(),
+            });
+        }
+
         match event_type {
-            "issue_comment" => Ok(RoutingDecision::RouteToScheduler),
-            "issues" => Ok(RoutingDecision::RequiresApproval),
+            "issue_comment" => {
+                let action = object.get("action").and_then(Value::as_str).unwrap_or("");
+                if action != "created" {
+                    return Ok(RoutingDecision::Ignore);
+                }
+                let comment = object
+                    .get("comment")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| GatewayError::InvalidPayload {
+                        reason: "missing comment object".to_string(),
+                    })?;
+                let comment_body =
+                    comment.get("body").and_then(Value::as_str).ok_or_else(|| {
+                        GatewayError::InvalidPayload {
+                            reason: "missing comment.body".to_string(),
+                        }
+                    })?;
+                if contains_mention(comment_body) {
+                    Ok(RoutingDecision::RouteToScheduler)
+                } else {
+                    Ok(RoutingDecision::Ignore)
+                }
+            }
+            "issues" => {
+                let action = object.get("action").and_then(Value::as_str).unwrap_or("");
+                if action != "opened" && action != "edited" {
+                    return Ok(RoutingDecision::Ignore);
+                }
+                let issue = object
+                    .get("issue")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| GatewayError::InvalidPayload {
+                        reason: "missing issue object".to_string(),
+                    })?;
+                let title = issue.get("title").and_then(Value::as_str).unwrap_or("");
+                let issue_body = issue.get("body").and_then(Value::as_str).unwrap_or("");
+                if contains_mention(title) || contains_mention(issue_body) {
+                    Ok(RoutingDecision::RequiresApproval)
+                } else {
+                    Ok(RoutingDecision::Ignore)
+                }
+            }
             _ => Ok(RoutingDecision::Ignore),
         }
     }
@@ -239,15 +383,30 @@ impl GitHubGateway {
     }
 
     /// Routes and records an event end-to-end.
+    ///
+    /// Sender authorization uses `sender.login` from the signed JSON body. The
+    /// replay check deduplicates both delivery IDs and signed body digests and
+    /// only commits replay state after routing succeeds, so a disabled or
+    /// unauthorized event can be retried after the condition is resolved.
     pub fn process_event(
         &mut self,
         payload: WebhookPayload,
-        sender: &str,
     ) -> Result<RoutingDecision, GatewayError> {
         self.verify_signature(&payload)?;
-        self.check_replay(&payload.delivery_id)?;
-        self.authorize_sender(sender)?;
+        let sender = Self::sender_from_body(&payload.body)?;
+        self.authorize_sender(&sender)?;
+
+        let now = Self::unix_now();
+        self.prune_replay_state(now);
+        let digest = sha256_hex(&payload.body);
+        if self.is_replay(&payload.delivery_id, &digest) {
+            return Err(GatewayError::ReplayDetected {
+                delivery_id: payload.delivery_id.clone(),
+            });
+        }
+
         let decision = self.route_event(&payload.event_type, &payload.body)?;
+        self.record_processed(&payload.delivery_id, &digest, now);
 
         match decision {
             RoutingDecision::Ignore => {
@@ -337,6 +496,25 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+/// Computes SHA-256 as lowercase hexadecimal.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_encode(&hasher.finalize())
+}
+
+/// Returns true when text contains `@rejentt` as a whole word.
+fn contains_mention(text: &str) -> bool {
+    const MENTION: &str = "@rejentt";
+    text.match_indices(MENTION).any(|(start, matched)| {
+        let rest = &text[start + matched.len()..];
+        match rest.chars().next() {
+            None => true,
+            Some(ch) => !(ch.is_alphanumeric() || ch == '_'),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,8 +531,30 @@ mod tests {
         }
     }
 
+    fn comment_body(action: &str, comment: &str, issue_body: &str, sender: &str) -> String {
+        serde_json::json!({
+            "action": action,
+            "comment": {"body": comment},
+            "issue": {"body": issue_body},
+            "sender": {"login": sender}
+        })
+        .to_string()
+    }
+
+    fn issues_body(action: &str, title: &str, body: &str, sender: &str) -> String {
+        serde_json::json!({
+            "action": action,
+            "issue": {"title": title, "body": body},
+            "sender": {"login": sender}
+        })
+        .to_string()
+    }
+
     fn mention_payload() -> WebhookPayload {
-        make_payload(r#"{"@rejentt": "help"}"#, b"secret")
+        make_payload(
+            &comment_body("created", "@rejentt help", "", "user"),
+            b"secret",
+        )
     }
 
     #[test]
@@ -435,9 +635,62 @@ mod tests {
     fn route_event_no_mention_ignored() {
         let mut gateway = GitHubGateway::new(b"secret".to_vec());
         gateway.enable_extensions();
-        let payload = make_payload(r#"hello world"#, b"secret");
+        let payload = make_payload(
+            &comment_body("created", "hello world", "@rejentt in issue", "user"),
+            b"secret",
+        );
         let decision = gateway.route_event("issue_comment", &payload.body).unwrap();
         assert_eq!(decision, RoutingDecision::Ignore);
+    }
+
+    #[test]
+    fn route_event_ignores_mention_prefix() {
+        let mut gateway = GitHubGateway::new(b"secret".to_vec());
+        gateway.enable_extensions();
+        let body = comment_body("created", "@rejenttx hello", "", "user");
+        let decision = gateway
+            .route_event("issue_comment", body.as_bytes())
+            .unwrap();
+        assert_eq!(decision, RoutingDecision::Ignore);
+    }
+
+    #[test]
+    fn route_event_ignores_non_created_comment_actions() {
+        let mut gateway = GitHubGateway::new(b"secret".to_vec());
+        gateway.enable_extensions();
+        for action in ["edited", "deleted"] {
+            let body = comment_body(action, "@rejentt help", "", "user");
+            let decision = gateway
+                .route_event("issue_comment", body.as_bytes())
+                .unwrap();
+            assert_eq!(decision, RoutingDecision::Ignore);
+        }
+    }
+
+    #[test]
+    fn route_event_invalid_json_returns_typed_error() {
+        let mut gateway = GitHubGateway::new(b"secret".to_vec());
+        gateway.enable_extensions();
+        let result = gateway.route_event("issue_comment", b"not json");
+        assert!(matches!(result, Err(GatewayError::InvalidPayload { .. })));
+    }
+
+    #[test]
+    fn route_event_issues_mention_requires_approval() {
+        let mut gateway = GitHubGateway::new(b"secret".to_vec());
+        gateway.enable_extensions();
+        let body = issues_body("opened", "Task", "@rejentt please inspect", "user");
+        let decision = gateway.route_event("issues", body.as_bytes()).unwrap();
+        assert_eq!(decision, RoutingDecision::RequiresApproval);
+    }
+
+    #[test]
+    fn route_event_rejects_mismatched_event_type() {
+        let mut gateway = GitHubGateway::new(b"secret".to_vec());
+        gateway.enable_extensions();
+        let body = issues_body("opened", "Task", "@rejentt inspect", "user");
+        let result = gateway.route_event("issue_comment", body.as_bytes());
+        assert!(matches!(result, Err(GatewayError::InvalidPayload { .. })));
     }
 
     #[test]
@@ -478,9 +731,7 @@ mod tests {
         gateway.enable_extensions();
         gateway.add_authorized_sender("user".to_string());
         let payload = mention_payload();
-        let decision = gateway
-            .process_event(payload, "user")
-            .expect("process event");
+        let decision = gateway.process_event(payload).expect("process event");
         assert_eq!(decision, RoutingDecision::RouteToScheduler);
         assert_eq!(gateway.telemetry().events_routed, 1);
     }
@@ -490,12 +741,75 @@ mod tests {
         let mut gateway = GitHubGateway::new(b"secret".to_vec());
         gateway.enable_extensions();
         gateway.add_authorized_sender("user".to_string());
-        let mut payload = make_payload(r#"@{rejentt} help"#, b"secret");
+        let mut payload = mention_payload();
         payload.signature = "sha256=bad".to_string();
         assert!(matches!(
-            gateway.process_event(payload, "user"),
+            gateway.process_event(payload),
             Err(GatewayError::InvalidSignature)
         ));
         assert_eq!(gateway.telemetry().events_rejected, 0); // rejected before routing
+    }
+
+    #[test]
+    fn process_event_rejects_replay_with_new_delivery_id() {
+        let mut gateway = GitHubGateway::new(b"secret".to_vec());
+        gateway.enable_extensions();
+        gateway.add_authorized_sender("user".to_string());
+        let payload = mention_payload();
+        gateway
+            .process_event(payload.clone())
+            .expect("first delivery accepted");
+
+        let mut replay = payload;
+        replay.delivery_id = "delivery-2".to_string();
+        assert!(matches!(
+            gateway.process_event(replay),
+            Err(GatewayError::ReplayDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn process_event_authorizes_sender_from_signed_body() {
+        let mut gateway = GitHubGateway::new(b"secret".to_vec());
+        gateway.enable_extensions();
+        gateway.add_authorized_sender("user".to_string());
+        let payload = make_payload(
+            &comment_body("created", "@rejentt help", "", "evil-user"),
+            b"secret",
+        );
+        assert!(matches!(
+            gateway.process_event(payload),
+            Err(GatewayError::UnauthorizedSender { .. })
+        ));
+    }
+
+    #[test]
+    fn process_event_does_not_consume_delivery_while_disabled() {
+        let mut gateway = GitHubGateway::new(b"secret".to_vec());
+        gateway.add_authorized_sender("user".to_string());
+        let payload = mention_payload();
+        assert!(matches!(
+            gateway.process_event(payload.clone()),
+            Err(GatewayError::ExtensionDisabled)
+        ));
+
+        gateway.enable_extensions();
+        let decision = gateway.process_event(payload).expect("redelivery accepted");
+        assert_eq!(decision, RoutingDecision::RouteToScheduler);
+    }
+
+    #[test]
+    fn process_event_rejects_missing_sender() {
+        let mut gateway = GitHubGateway::new(b"secret".to_vec());
+        gateway.enable_extensions();
+        gateway.add_authorized_sender("user".to_string());
+        let payload = make_payload(
+            r#"{"action":"created","comment":{"body":"@rejentt"}}"#,
+            b"secret",
+        );
+        assert!(matches!(
+            gateway.process_event(payload),
+            Err(GatewayError::InvalidPayload { .. })
+        ));
     }
 }

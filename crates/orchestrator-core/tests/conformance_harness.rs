@@ -203,6 +203,43 @@ impl TraceCapture {
 pub fn normalize_trace(raw: Vec<TraceEvent>) -> Result<Vec<TraceEvent>, ConformanceError> {
     let mut normalized = raw;
 
+    // Deterministically remap task/turn identifiers to ordinal values while
+    // preserving identity relationships. Distinct raw identifiers always map
+    // to distinct normalized identifiers; turn identifiers are scoped per task.
+    let mut task_ids: HashMap<u64, u64> = HashMap::new();
+    let mut next_task_id: u64 = 1;
+    let mut turn_ids: HashMap<(u64, u64), u64> = HashMap::new();
+    let mut next_turn_ids: HashMap<u64, u64> = HashMap::new();
+
+    for event in &mut normalized {
+        let raw_task = event.task_id;
+        let mapped_task = match task_ids.get(&raw_task) {
+            Some(id) => *id,
+            None => {
+                let id = next_task_id;
+                next_task_id += 1;
+                task_ids.insert(raw_task, id);
+                next_turn_ids.insert(raw_task, 1);
+                id
+            }
+        };
+        event.task_id = mapped_task;
+
+        if let Some(raw_turn) = event.turn_id {
+            let key = (raw_task, raw_turn);
+            let mapped_turn = match turn_ids.get(&key) {
+                Some(id) => *id,
+                None => {
+                    let id = next_turn_ids.get(&raw_task).copied().unwrap_or(1);
+                    next_turn_ids.insert(raw_task, id + 1);
+                    turn_ids.insert(key, id);
+                    id
+                }
+            };
+            event.turn_id = Some(mapped_turn);
+        }
+    }
+
     // Sort by (task_id, turn_id, seq) for deterministic ordering
     normalized.sort_by(|a, b| {
         a.task_id
@@ -255,58 +292,79 @@ pub fn compare_traces(
     reference: Vec<TraceEvent>,
     approved_deviations: &[String],
 ) -> Result<DifferentialResult, ConformanceError> {
-    let product_events: Vec<TraceEvent> = product;
-    let mut reference_events: Vec<TraceEvent> = reference;
+    type StreamKey = (u64, Option<u64>);
 
-    // Build lookup for reference events by composite key
-    let mut ref_by_key: HashMap<(u64, Option<u64>, String), Vec<TraceEvent>> = HashMap::new();
-    for e in reference_events.drain(..) {
-        let key = (e.task_id, e.turn_id, e.kind.clone());
-        ref_by_key.entry(key).or_default().push(e);
+    // Group events into ordered causal streams keyed by (task_id, turn_id).
+    let mut product_streams: std::collections::BTreeMap<StreamKey, Vec<TraceEvent>> =
+        std::collections::BTreeMap::new();
+    for event in product {
+        product_streams
+            .entry((event.task_id, event.turn_id))
+            .or_default()
+            .push(event);
     }
+    let mut reference_streams: std::collections::BTreeMap<StreamKey, Vec<TraceEvent>> =
+        std::collections::BTreeMap::new();
+    for event in reference {
+        reference_streams
+            .entry((event.task_id, event.turn_id))
+            .or_default()
+            .push(event);
+    }
+
+    let mut stream_keys: Vec<StreamKey> = product_streams
+        .keys()
+        .chain(reference_streams.keys())
+        .copied()
+        .collect();
+    stream_keys.sort_unstable();
+    stream_keys.dedup();
 
     let mut extra_events = Vec::new();
     let mut missing_events = Vec::new();
     let mut mismatched_events = Vec::new();
-    let mut matched = 0;
+    let mut matched = 0usize;
 
-    for prod_event in product_events {
-        let key = (
-            prod_event.task_id,
-            prod_event.turn_id,
-            prod_event.kind.clone(),
-        );
-        if let Some(ref_vec) = ref_by_key.get_mut(&key) {
-            if let Some(ref_event) = ref_vec.pop() {
-                // Compare payloads
-                if !payloads_equivalent(
-                    &prod_event.payload,
-                    &ref_event.payload,
-                    approved_deviations,
-                ) {
-                    mismatched_events.push(MismatchDetail {
-                        product_seq: prod_event.seq,
-                        reference_seq: ref_event.seq,
-                        kind: prod_event.kind.clone(),
-                        field: "payload".to_string(),
-                        product_value: prod_event.payload.clone(),
-                        reference_value: ref_event.payload.clone(),
-                    });
-                } else {
-                    matched += 1;
-                }
+    for key in stream_keys {
+        let product_events = product_streams.remove(&key).unwrap_or_default();
+        let reference_events = reference_streams.remove(&key).unwrap_or_default();
+        let common = product_events.len().min(reference_events.len());
+
+        for i in 0..common {
+            let prod_event = &product_events[i];
+            let ref_event = &reference_events[i];
+            if prod_event.kind != ref_event.kind {
+                mismatched_events.push(MismatchDetail {
+                    product_seq: prod_event.seq,
+                    reference_seq: ref_event.seq,
+                    kind: prod_event.kind.clone(),
+                    field: "kind".to_string(),
+                    product_value: serde_json::Value::String(prod_event.kind.clone()),
+                    reference_value: serde_json::Value::String(ref_event.kind.clone()),
+                });
+            } else if !payloads_equivalent(
+                &prod_event.payload,
+                &ref_event.payload,
+                approved_deviations,
+            ) {
+                mismatched_events.push(MismatchDetail {
+                    product_seq: prod_event.seq,
+                    reference_seq: ref_event.seq,
+                    kind: prod_event.kind.clone(),
+                    field: "payload".to_string(),
+                    product_value: prod_event.payload.clone(),
+                    reference_value: ref_event.payload.clone(),
+                });
             } else {
-                extra_events.push(prod_event);
+                matched += 1;
             }
-        } else {
-            extra_events.push(prod_event);
         }
-    }
 
-    // Remaining reference events are missing
-    for ref_vec in ref_by_key.values() {
-        for e in ref_vec {
-            missing_events.push(e.clone());
+        for event in &product_events[common..] {
+            extra_events.push(event.clone());
+        }
+        for event in &reference_events[common..] {
+            missing_events.push(event.clone());
         }
     }
 
@@ -646,5 +704,114 @@ mod tests {
             result,
             Err(ConformanceError::FixtureNotFound { .. })
         ));
+    }
+
+    fn test_event(
+        seq: u64,
+        kind: &str,
+        task_id: u64,
+        turn_id: Option<u64>,
+        value: u64,
+    ) -> TraceEvent {
+        TraceEvent {
+            seq,
+            kind: kind.to_string(),
+            timestamp_ns: 0,
+            task_id,
+            turn_id,
+            payload: serde_json::json!({"value": value}),
+        }
+    }
+
+    #[test]
+    fn compare_traces_repeated_events_match_in_forward_order() {
+        let product = vec![
+            test_event(1, "tool_invoked", 1, Some(1), 1),
+            test_event(2, "tool_invoked", 1, Some(1), 2),
+        ];
+        let reference = product.clone();
+
+        let result = compare_traces(product, reference, &[]).unwrap();
+        assert!(result.equivalent);
+        assert_eq!(result.summary.matched, 2);
+        assert_eq!(result.summary.mismatched, 0);
+    }
+
+    #[test]
+    fn compare_traces_repeated_events_reversed_order_mismatch() {
+        let product = vec![
+            test_event(1, "tool_invoked", 1, Some(1), 2),
+            test_event(2, "tool_invoked", 1, Some(1), 1),
+        ];
+        let reference = vec![
+            test_event(1, "tool_invoked", 1, Some(1), 1),
+            test_event(2, "tool_invoked", 1, Some(1), 2),
+        ];
+
+        let result = compare_traces(product, reference, &[]).unwrap();
+        assert!(!result.equivalent);
+        assert_eq!(result.summary.matched, 0);
+        assert_eq!(result.summary.mismatched, 2);
+    }
+
+    #[test]
+    fn compare_traces_reversed_lifecycle_order_mismatch() {
+        let product = vec![
+            test_event(1, "task_completed", 1, Some(1), 1),
+            test_event(2, "task_started", 1, Some(1), 1),
+        ];
+        let reference = vec![
+            test_event(1, "task_started", 1, Some(1), 1),
+            test_event(2, "task_completed", 1, Some(1), 1),
+        ];
+
+        let result = compare_traces(product, reference, &[]).unwrap();
+        assert!(!result.equivalent);
+        assert_eq!(result.summary.matched, 0);
+        assert_eq!(result.summary.mismatched, 2);
+    }
+
+    #[test]
+    fn normalize_trace_remaps_ids_for_equivalent_traces() {
+        let product_raw = vec![test_event(10, "task_started", 7, Some(9), 1)];
+        let reference_raw = vec![test_event(3, "task_started", 1, Some(1), 1)];
+
+        let product = normalize_trace(product_raw).unwrap();
+        let reference = normalize_trace(reference_raw).unwrap();
+        assert_eq!(product[0].task_id, 1);
+        assert_eq!(product[0].turn_id, Some(1));
+        assert_eq!(product, reference);
+
+        let result = compare_traces(product, reference, &[]).unwrap();
+        assert!(result.equivalent);
+    }
+
+    #[test]
+    fn normalize_trace_preserves_distinct_identities() {
+        let raw = vec![
+            test_event(1, "task_started", 7, Some(9), 1),
+            test_event(2, "task_started", 42, Some(3), 1),
+            test_event(3, "task_completed", 7, Some(11), 1),
+        ];
+
+        let normalized = normalize_trace(raw).unwrap();
+        let task_ids: std::collections::HashSet<u64> =
+            normalized.iter().map(|event| event.task_id).collect();
+        assert_eq!(task_ids.len(), 2);
+
+        let first_task_turns: std::collections::HashSet<Option<u64>> = normalized
+            .iter()
+            .filter(|event| event.task_id == 1)
+            .map(|event| event.turn_id)
+            .collect();
+        assert_eq!(first_task_turns.len(), 2);
+
+        let merged = vec![
+            test_event(1, "task_started", 1, Some(1), 1),
+            test_event(2, "task_started", 1, Some(1), 1),
+            test_event(3, "task_completed", 1, Some(1), 1),
+        ];
+        let result = compare_traces(merged, normalized, &[]).unwrap();
+        assert!(!result.equivalent);
     }
 }

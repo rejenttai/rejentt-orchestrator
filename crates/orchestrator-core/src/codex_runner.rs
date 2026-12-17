@@ -1,19 +1,30 @@
 //! Codex app-server runner and protocol for Rejentt Orchestrator.
 //!
 //! Starts and manages the Codex app-server as a supervised child process,
-//! speaks the pinned protocol over stdio, enforces timeouts and cancellation,
+//! speaks the pinned protocol over stdio, enforces deadlines and cancellation,
 //! sanitizes the environment so no tracker secrets reach the child, and
-//! records telemetry events. Includes mock transcript tests for differential
-//! comparison. Safe Rust by default; all external inputs produce typed errors.
+//! records telemetry events. Includes supervised I/O threads, process-group
+//! cleanup, and mock transcript tests for differential comparison.
+//! Safe Rust by default; all external inputs produce typed errors, never panics.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Pinned Codex protocol version.
 pub const CODEX_PROTOCOL_VERSION: &str = "1.0.0";
+
+/// Timeout applied to standalone outbound message writes.
+const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum accepted inbound protocol line length (bounded buffering).
+const MAX_INBOUND_LINE_BYTES: usize = 1_048_576;
+
+/// Capacity of the supervised stdout event queue.
+const READER_QUEUE_CAPACITY: usize = 64;
 
 /// Typed identifier for a Codex thread/session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
@@ -145,6 +156,8 @@ pub enum OutboundMessage {
     Initialize {
         /// The thread identifier to initialize.
         thread_id: ThreadId,
+        /// Canonical workspace assigned to the thread.
+        workspace: String,
     },
     /// Start a turn within a thread.
     StartTurn {
@@ -152,6 +165,8 @@ pub enum OutboundMessage {
         thread_id: ThreadId,
         /// The turn identifier to start.
         turn_id: TurnId,
+        /// Canonical workspace assigned to the turn.
+        workspace: String,
     },
     /// Submit user input for a turn.
     UserInput {
@@ -159,6 +174,8 @@ pub enum OutboundMessage {
         thread_id: ThreadId,
         /// The turn identifier.
         turn_id: TurnId,
+        /// Canonical workspace assigned to the turn.
+        workspace: String,
         /// The user input text.
         input: String,
     },
@@ -264,13 +281,33 @@ pub struct TurnResult {
     pub messages: Vec<InboundMessage>,
 }
 
+enum WriterRequest {
+    Line {
+        line: String,
+        done: mpsc::Sender<Result<(), String>>,
+    },
+}
+
+enum ReaderEvent {
+    Line(String),
+    Eof,
+    IoError(String),
+}
+
+type WriterTx = mpsc::SyncSender<WriterRequest>;
+type ReaderRx = mpsc::Receiver<ReaderEvent>;
+
 /// Supervised Codex app-server child process.
 pub struct CodexRunner {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    stdout: Option<BufReader<ChildStdout>>,
+    writer_tx: Option<WriterTx>,
+    reader_rx: Option<ReaderRx>,
+    reader_thread: Option<thread::JoinHandle<()>>,
+    writer_thread: Option<thread::JoinHandle<()>>,
     telemetry: Vec<TelemetryEvent>,
     cancelled: bool,
+    workspace: PathBuf,
+    active_turn: Option<(ThreadId, TurnId)>,
 }
 
 impl CodexRunner {
@@ -279,51 +316,91 @@ impl CodexRunner {
 
     /// Creates a new runner and starts the Codex app-server child process.
     ///
-    /// The child's environment is sanitized: `PATH` and `HOME` are preserved
-    /// but tracker credentials (`GITHUB_TOKEN`, `API_KEY`, `SECRET`, `TOKEN`,
-    /// `PASSWORD`) are removed so no secrets reach the child process.
-    pub fn start(executable: &str, startup_timeout: Duration) -> Result<Self, CodexError> {
-        // Verify executable exists
-        if std::fs::metadata(executable).is_err() {
-            return Err(CodexError::ExecutableNotFound {
-                path: executable.to_string(),
+    /// `executable` is resolved through `PATH` when it is not a path.
+    /// `args` are passed as separate arguments (for example `app-server`).
+    /// The child runs in the validated `workspace` directory. Its environment
+    /// is replaced with an explicit non-secret allowlist so tracker
+    /// credentials cannot reach it. `stderr` is discarded to prevent pipe
+    /// backpressure from blocking the child.
+    pub fn start(
+        executable: &str,
+        args: &[&str],
+        workspace: &Path,
+        startup_timeout: Duration,
+    ) -> Result<Self, CodexError> {
+        let workspace = workspace
+            .canonicalize()
+            .map_err(|e| CodexError::StartError {
+                source: format!("invalid workspace {}: {e}", workspace.display()),
+            })?;
+        if !workspace.is_dir() {
+            return Err(CodexError::StartError {
+                source: format!("workspace is not a directory: {}", workspace.display()),
             });
         }
 
-        // Sanitize environment: strip secrets
-        let env: HashMap<String, String> = std::env::vars()
-            .filter(|(k, _)| !is_secret_key(k))
-            .collect();
-
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
+            .args(args)
+            .current_dir(&workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env_clear()
-            .envs(env)
-            .spawn()
-            .map_err(|e| CodexError::StartError {
-                source: e.to_string(),
-            })?;
+            .stderr(Stdio::null());
+        crate::process::start_process_group(&mut command);
+        crate::process::apply_sanitized_env(&mut command);
 
-        let stdin = child.stdin.take().ok_or_else(|| CodexError::StartError {
-            source: "could not open stdin".to_string(),
+        let mut child = command.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                CodexError::ExecutableNotFound {
+                    path: executable.to_string(),
+                }
+            } else {
+                CodexError::StartError {
+                    source: e.to_string(),
+                }
+            }
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| CodexError::StartError {
-            source: "could not open stdout".to_string(),
-        })?;
-        let stdout = BufReader::new(stdout);
+
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                terminate_child_process(&mut child);
+                return Err(CodexError::StartError {
+                    source: "could not open stdin".to_string(),
+                });
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                terminate_child_process(&mut child);
+                return Err(CodexError::StartError {
+                    source: "could not open stdout".to_string(),
+                });
+            }
+        };
+
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<WriterRequest>(1);
+        let writer_thread = thread::spawn(move || writer_loop(stdin, writer_rx));
+        let (reader_tx, reader_rx) = mpsc::sync_channel::<ReaderEvent>(READER_QUEUE_CAPACITY);
+        let reader_thread = thread::spawn(move || reader_loop(stdout, reader_tx));
 
         let mut runner = Self {
             child: Some(child),
-            stdin: Some(stdin),
-            stdout: Some(stdout),
+            writer_tx: Some(writer_tx),
+            reader_rx: Some(reader_rx),
+            reader_thread: Some(reader_thread),
+            writer_thread: Some(writer_thread),
             telemetry: vec![TelemetryEvent::Started],
             cancelled: false,
+            workspace,
+            active_turn: None,
         };
 
-        // Wait for Ready message within startup_timeout
-        runner.wait_for_message(startup_timeout)?;
+        if let Err(error) = runner.wait_for_message(startup_timeout) {
+            runner.terminate_child();
+            return Err(error);
+        }
 
         Ok(runner)
     }
@@ -333,9 +410,24 @@ impl CodexRunner {
         self.cancelled
     }
 
-    /// Requests cancellation. Subsequent operations will fail with Cancelled.
+    /// Requests cancellation and stops/reaps the supervised child process.
+    ///
+    /// The runner is left in a cancelled state; subsequent operations return
+    /// `CodexError::Cancelled`. Repeated calls are safe.
     pub fn cancel(&mut self) {
+        if self.cancelled {
+            return;
+        }
+        if let Some((thread_id, turn_id)) = self.active_turn {
+            let _ = self.send_until(
+                OutboundMessage::CancelTurn { thread_id, turn_id },
+                deadline_from(Duration::from_millis(100)),
+                "cancel",
+            );
+        }
         self.cancelled = true;
+        self.active_turn = None;
+        self.terminate_child();
     }
 
     /// Returns telemetry events recorded so far.
@@ -343,107 +435,135 @@ impl CodexRunner {
         &self.telemetry
     }
 
-    /// Sends an outbound message to the Codex server.
+    /// Sends an outbound message to the Codex server within a bounded timeout.
     pub fn send(&mut self, msg: OutboundMessage) -> Result<(), CodexError> {
+        self.send_until(msg, deadline_from(DEFAULT_SEND_TIMEOUT), "send")
+    }
+
+    /// Sends an outbound message before `deadline`; terminates the child on expiry.
+    fn send_until(
+        &mut self,
+        msg: OutboundMessage,
+        deadline: Instant,
+        operation: &str,
+    ) -> Result<(), CodexError> {
         if self.cancelled {
             return Err(CodexError::Cancelled);
         }
-
-        let stdin = self.stdin.as_mut().ok_or_else(|| CodexError::StartError {
-            source: "stdin not available".to_string(),
-        })?;
-
         let line = serde_json::to_string(&msg).map_err(|e| CodexError::MessageError {
             source: e.to_string(),
         })?;
-
-        writeln!(stdin, "{line}").map_err(|e| CodexError::MessageError {
-            source: e.to_string(),
-        })?;
-
-        self.telemetry.push(TelemetryEvent::MessageSent);
-        Ok(())
-    }
-
-    /// Receives one inbound message from the Codex server within `timeout`.
-    pub fn receive(&mut self, timeout: Duration) -> Result<InboundMessage, CodexError> {
-        if self.cancelled {
-            return Err(CodexError::Cancelled);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.terminate_child();
+            return Err(CodexError::Timeout {
+                operation: operation.to_string(),
+            });
         }
-
-        let start = Instant::now();
-        loop {
-            if start.elapsed() >= timeout {
-                return Err(CodexError::Timeout {
-                    operation: "receive".to_string(),
-                });
+        let writer_tx = self
+            .writer_tx
+            .as_ref()
+            .ok_or_else(|| CodexError::StartError {
+                source: "stdin not available".to_string(),
+            })?
+            .clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        writer_tx
+            .send(WriterRequest::Line {
+                line,
+                done: done_tx,
+            })
+            .map_err(|_| CodexError::MessageError {
+                source: "stdin writer unavailable".to_string(),
+            })?;
+        drop(writer_tx);
+        match done_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => {
+                self.telemetry.push(TelemetryEvent::MessageSent);
+                Ok(())
             }
-
-            // Check if process exited
-            if let Some(ref mut child) = self.child
-                && let Ok(Some(status)) = child.try_wait()
-            {
-                return Err(CodexError::ProcessExited {
-                    code: status.code(),
-                });
+            Ok(Err(source)) => Err(CodexError::MessageError { source }),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.terminate_child();
+                Err(CodexError::Timeout {
+                    operation: operation.to_string(),
+                })
             }
-
-            // Non-blocking read with small sleep
-            thread::sleep(Duration::from_millis(50));
-            if let Some(line) = self.read_line()? {
-                self.telemetry.push(TelemetryEvent::MessageReceived);
-                return self.parse_inbound(&line);
-            }
-        }
-    }
-
-    /// Reads a single line from stdout if immediately available.
-    fn read_line(&mut self) -> Result<Option<String>, CodexError> {
-        let stdout = self.stdout.as_mut().ok_or_else(|| CodexError::StartError {
-            source: "stdout not available".to_string(),
-        })?;
-
-        // BufReader doesn't expose non-blocking read; use a line-based read.
-        // This blocks until a line or EOF, which is acceptable for the mock.
-        let mut line = String::new();
-        match stdout.read_line(&mut line) {
-            Ok(0) => Ok(None), // EOF
-            Ok(_) => {
-                let line = line.trim_end().to_string();
-                if line.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(line))
-                }
-            }
-            Err(e) => Err(CodexError::MessageError {
-                source: e.to_string(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CodexError::MessageError {
+                source: "stdin writer disconnected".to_string(),
             }),
         }
     }
 
-    /// Waits for the first inbound message (used for startup Ready).
+    /// Receives one inbound message from the Codex server within `timeout`.
+    pub fn receive(&mut self, timeout: Duration) -> Result<InboundMessage, CodexError> {
+        self.receive_until(deadline_from(timeout), "receive")
+    }
+
+    /// Receives one inbound message before `deadline`.
+    fn receive_until(
+        &mut self,
+        deadline: Instant,
+        operation: &str,
+    ) -> Result<InboundMessage, CodexError> {
+        if self.cancelled {
+            return Err(CodexError::Cancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CodexError::Timeout {
+                operation: operation.to_string(),
+            });
+        }
+        let event = {
+            let receiver = self
+                .reader_rx
+                .as_ref()
+                .ok_or_else(|| CodexError::StartError {
+                    source: "stdout not available".to_string(),
+                })?;
+            receiver.recv_timeout(remaining)
+        };
+        match event {
+            Ok(ReaderEvent::Line(line)) => {
+                self.telemetry.push(TelemetryEvent::MessageReceived);
+                self.parse_inbound(&line)
+            }
+            Ok(ReaderEvent::Eof) => {
+                let code = self.poll_status().and_then(|status| status.code());
+                Err(CodexError::ProcessExited { code })
+            }
+            Ok(ReaderEvent::IoError(source)) => Err(CodexError::MessageError { source }),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(status) = self.poll_status() {
+                    Err(CodexError::ProcessExited {
+                        code: status.code(),
+                    })
+                } else {
+                    Err(CodexError::Timeout {
+                        operation: operation.to_string(),
+                    })
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let code = self.poll_status().and_then(|status| status.code());
+                Err(CodexError::ProcessExited { code })
+            }
+        }
+    }
+
+    fn poll_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten())
+    }
+
+    /// Waits for the initial `Ready` message within `timeout`.
     fn wait_for_message(&mut self, timeout: Duration) -> Result<(), CodexError> {
-        let start = Instant::now();
+        let deadline = deadline_from(timeout);
         loop {
-            if start.elapsed() >= timeout {
-                return Err(CodexError::Timeout {
-                    operation: "startup".to_string(),
-                });
-            }
-
-            if let Some(ref mut child) = self.child
-                && let Ok(Some(status)) = child.try_wait()
-            {
-                return Err(CodexError::ProcessExited {
-                    code: status.code(),
-                });
-            }
-
-            thread::sleep(Duration::from_millis(50));
-            if let Some(line) = self.read_line()? {
-                let msg = self.parse_inbound(&line)?;
-                if let InboundMessage::Ready { version } = msg {
+            match self.receive_until(deadline, "startup")? {
+                InboundMessage::Ready { version } => {
                     if version != CODEX_PROTOCOL_VERSION {
                         return Err(CodexError::ProtocolMismatch {
                             expected: CODEX_PROTOCOL_VERSION.to_string(),
@@ -452,74 +572,43 @@ impl CodexRunner {
                     }
                     return Ok(());
                 }
+                _ => continue,
             }
         }
     }
 
-    /// Parses a raw line into an InboundMessage.
+    /// Parses a raw line into an InboundMessage, validating required fields.
     fn parse_inbound(&self, line: &str) -> Result<InboundMessage, CodexError> {
         let value: serde_json::Value =
             serde_json::from_str(line).map_err(|e| CodexError::MessageError {
                 source: e.to_string(),
             })?;
 
-        let msg_type =
-            value
-                .get("type")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| CodexError::MessageError {
-                    source: "missing type field".to_string(),
-                })?;
+        let msg_type = required_str(&value, "type")?;
 
         match msg_type {
             "ready" => Ok(InboundMessage::Ready {
-                version: value
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                version: required_str(&value, "version")?.to_string(),
             }),
             "turn_started" => Ok(InboundMessage::TurnStarted {
-                thread_id: ThreadId::new(
-                    value.get("thread_id").and_then(|v| v.as_u64()).unwrap_or(0),
-                ),
-                turn_id: TurnId::new(value.get("turn_id").and_then(|v| v.as_u64()).unwrap_or(0)),
+                thread_id: ThreadId::new(required_u64(&value, "thread_id")?),
+                turn_id: TurnId::new(required_u64(&value, "turn_id")?),
             }),
             "turn_completed" => Ok(InboundMessage::TurnCompleted {
-                thread_id: ThreadId::new(
-                    value.get("thread_id").and_then(|v| v.as_u64()).unwrap_or(0),
-                ),
-                turn_id: TurnId::new(value.get("turn_id").and_then(|v| v.as_u64()).unwrap_or(0)),
+                thread_id: ThreadId::new(required_u64(&value, "thread_id")?),
+                turn_id: TurnId::new(required_u64(&value, "turn_id")?),
             }),
             "approval_requested" => Ok(InboundMessage::ApprovalRequested {
-                thread_id: ThreadId::new(
-                    value.get("thread_id").and_then(|v| v.as_u64()).unwrap_or(0),
-                ),
-                turn_id: TurnId::new(value.get("turn_id").and_then(|v| v.as_u64()).unwrap_or(0)),
-                tool_call_id: value
-                    .get("tool_call_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                tool: value
-                    .get("tool")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                thread_id: ThreadId::new(required_u64(&value, "thread_id")?),
+                turn_id: TurnId::new(required_u64(&value, "turn_id")?),
+                tool_call_id: required_nonempty_str(&value, "tool_call_id")?.to_string(),
+                tool: required_nonempty_str(&value, "tool")?.to_string(),
             }),
             "telemetry" => Ok(InboundMessage::Telemetry {
-                event: value
-                    .get("event")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                event: required_str(&value, "event")?.to_string(),
             }),
             "error" => Ok(InboundMessage::Error {
-                message: value
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                message: required_str(&value, "message")?.to_string(),
             }),
             _ => Err(CodexError::MessageError {
                 source: format!("unknown message type: {msg_type}"),
@@ -527,14 +616,25 @@ impl CodexRunner {
         }
     }
 
+    fn workspace_string(&self) -> String {
+        self.workspace.to_string_lossy().into_owned()
+    }
+
     /// Initializes a thread on the server.
     pub fn initialize_thread(&mut self, thread_id: ThreadId) -> Result<(), CodexError> {
-        self.send(OutboundMessage::Initialize { thread_id })
+        self.send(OutboundMessage::Initialize {
+            thread_id,
+            workspace: self.workspace_string(),
+        })
     }
 
     /// Starts a turn within a thread.
     pub fn start_turn(&mut self, thread_id: ThreadId, turn_id: TurnId) -> Result<(), CodexError> {
-        self.send(OutboundMessage::StartTurn { thread_id, turn_id })
+        self.send(OutboundMessage::StartTurn {
+            thread_id,
+            turn_id,
+            workspace: self.workspace_string(),
+        })
     }
 
     /// Submits user input for a turn.
@@ -547,6 +647,7 @@ impl CodexRunner {
         self.send(OutboundMessage::UserInput {
             thread_id,
             turn_id,
+            workspace: self.workspace_string(),
             input,
         })
     }
@@ -601,6 +702,11 @@ impl CodexRunner {
     }
 
     /// Runs a complete turn: initialize, start, input, wait for completion.
+    ///
+    /// The deadline covers outbound writes, approval responses, and inbound
+    /// reads. Unrelated completion messages are retained but do not finish
+    /// the turn. Server errors return a typed `MessageError`. Tool approval
+    /// requests are answered according to the tool allowlist.
     pub fn run_turn(
         &mut self,
         thread_id: ThreadId,
@@ -608,49 +714,258 @@ impl CodexRunner {
         input: &str,
         timeout: Duration,
     ) -> Result<TurnResult, CodexError> {
-        self.initialize_thread(thread_id)?;
-        self.start_turn(thread_id, turn_id)?;
-        self.user_input(thread_id, turn_id, input.to_string())?;
+        if self.cancelled {
+            return Err(CodexError::Cancelled);
+        }
+        self.active_turn = Some((thread_id, turn_id));
+        let result = self.run_turn_until(thread_id, turn_id, input, deadline_from(timeout));
+        self.active_turn = None;
+        if matches!(
+            result,
+            Err(CodexError::Timeout { .. } | CodexError::Cancelled)
+        ) {
+            self.terminate_child();
+        }
+        result
+    }
+
+    fn run_turn_until(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        input: &str,
+        deadline: Instant,
+    ) -> Result<TurnResult, CodexError> {
+        let workspace = self.workspace_string();
+        self.send_until(
+            OutboundMessage::Initialize {
+                thread_id,
+                workspace: workspace.clone(),
+            },
+            deadline,
+            "run_turn",
+        )?;
+        self.send_until(
+            OutboundMessage::StartTurn {
+                thread_id,
+                turn_id,
+                workspace: workspace.clone(),
+            },
+            deadline,
+            "run_turn",
+        )?;
+        self.send_until(
+            OutboundMessage::UserInput {
+                thread_id,
+                turn_id,
+                workspace,
+                input: input.to_string(),
+            },
+            deadline,
+            "run_turn",
+        )?;
 
         let mut messages = Vec::new();
-        let start = Instant::now();
         loop {
-            if start.elapsed() >= timeout {
-                return Err(CodexError::Timeout {
-                    operation: "run_turn".to_string(),
-                });
-            }
-            match self.receive(Duration::from_millis(100)) {
-                Ok(msg) => match &msg {
-                    InboundMessage::TurnCompleted { .. } => {
-                        messages.push(msg);
+            match self.receive_until(deadline, "run_turn")? {
+                InboundMessage::TurnCompleted {
+                    thread_id: completed_thread,
+                    turn_id: completed_turn,
+                } => {
+                    let matched = completed_thread == thread_id && completed_turn == turn_id;
+                    messages.push(InboundMessage::TurnCompleted {
+                        thread_id: completed_thread,
+                        turn_id: completed_turn,
+                    });
+                    if matched {
                         return Ok(TurnResult {
                             thread_id,
                             turn_id,
                             messages,
                         });
                     }
-                    _ => {
-                        messages.push(msg);
-                    }
-                },
-                Err(CodexError::Timeout { .. }) => {
-                    // Continue waiting within overall timeout
-                    continue;
                 }
-                Err(e) => return Err(e),
+                InboundMessage::ApprovalRequested {
+                    thread_id: request_thread,
+                    turn_id: request_turn,
+                    tool_call_id,
+                    tool,
+                } => {
+                    let supported = Self::is_tool_supported(&tool);
+                    let matches_current = request_thread == thread_id && request_turn == turn_id;
+                    messages.push(InboundMessage::ApprovalRequested {
+                        thread_id: request_thread,
+                        turn_id: request_turn,
+                        tool_call_id: tool_call_id.clone(),
+                        tool: tool.clone(),
+                    });
+                    if matches_current {
+                        self.telemetry.push(TelemetryEvent::ApprovalRequested);
+                        if supported {
+                            self.send_until(
+                                OutboundMessage::ApproveTool {
+                                    thread_id: request_thread,
+                                    turn_id: request_turn,
+                                    tool_call_id,
+                                },
+                                deadline,
+                                "run_turn",
+                            )?;
+                        } else {
+                            self.telemetry.push(TelemetryEvent::UnsupportedToolBlocked);
+                            self.send_until(
+                                OutboundMessage::RejectTool {
+                                    thread_id: request_thread,
+                                    turn_id: request_turn,
+                                    tool_call_id,
+                                },
+                                deadline,
+                                "run_turn",
+                            )?;
+                        }
+                    }
+                }
+                InboundMessage::Error { message } => {
+                    return Err(CodexError::MessageError {
+                        source: format!("server error: {message}"),
+                    });
+                }
+                other => messages.push(other),
             }
+        }
+    }
+
+    fn terminate_child(&mut self) {
+        self.writer_tx = None;
+        if let Some(mut child) = self.child.take() {
+            terminate_child_process(&mut child);
+        }
+        self.reader_rx = None;
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.writer_thread.take() {
+            let _ = handle.join();
         }
     }
 }
 
 impl Drop for CodexRunner {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        self.terminate_child();
+    }
+}
+
+fn deadline_from(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now)
+}
+
+fn terminate_child_process(child: &mut Child) {
+    let pid = child.id();
+    if !crate::process::kill_process_group(pid) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+fn writer_loop(mut stdin: ChildStdin, rx: mpsc::Receiver<WriterRequest>) {
+    while let Ok(WriterRequest::Line { line, done }) = rx.recv() {
+        let result = writeln!(stdin, "{line}")
+            .and_then(|_| stdin.flush())
+            .map_err(|e| e.to_string());
+        let failed = result.is_err();
+        let _ = done.send(result);
+        if failed {
+            break;
         }
     }
+}
+
+fn reader_loop(stdout: ChildStdout, tx: mpsc::SyncSender<ReaderEvent>) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        match read_bounded_line(&mut reader, MAX_INBOUND_LINE_BYTES) {
+            Ok(None) => {
+                let _ = tx.send(ReaderEvent::Eof);
+                break;
+            }
+            Ok(Some(bytes)) => {
+                let line = match String::from_utf8(bytes) {
+                    Ok(line) => line,
+                    Err(e) => {
+                        let _ = tx.send(ReaderEvent::IoError(format!(
+                            "invalid UTF-8 from child: {e}"
+                        )));
+                        break;
+                    }
+                };
+                let trimmed = line.trim_end();
+                if !trimmed.is_empty() && tx.send(ReaderEvent::Line(trimmed.to_string())).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(ReaderEvent::IoError(e.to_string()));
+                break;
+            }
+        }
+    }
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if line.is_empty() { None } else { Some(line) });
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let chunk_len = newline.map_or(available.len(), |position| position + 1);
+        if line.len() + chunk_len > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("inbound line exceeds {limit} bytes"),
+            ));
+        }
+        line.extend_from_slice(&available[..chunk_len]);
+        reader.consume(chunk_len);
+        if newline.is_some() {
+            return Ok(Some(line));
+        }
+    }
+}
+
+fn required_u64(value: &serde_json::Value, field: &str) -> Result<u64, CodexError> {
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| CodexError::MessageError {
+            source: format!("missing or invalid {field}"),
+        })
+}
+
+fn required_str<'a>(value: &'a serde_json::Value, field: &str) -> Result<&'a str, CodexError> {
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| CodexError::MessageError {
+            source: format!("missing or invalid {field}"),
+        })
+}
+
+fn required_nonempty_str<'a>(
+    value: &'a serde_json::Value,
+    field: &str,
+) -> Result<&'a str, CodexError> {
+    let parsed = required_str(value, field)?;
+    if parsed.is_empty() {
+        return Err(CodexError::MessageError {
+            source: format!("empty {field}"),
+        });
+    }
+    Ok(parsed)
 }
 
 /// Returns true if the environment variable key looks like a secret.
@@ -666,6 +981,31 @@ pub fn is_secret_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn idle_runner(cancelled: bool) -> CodexRunner {
+        CodexRunner {
+            child: None,
+            writer_tx: None,
+            reader_rx: None,
+            reader_thread: None,
+            writer_thread: None,
+            telemetry: Vec::new(),
+            cancelled,
+            workspace: PathBuf::new(),
+            active_turn: None,
+        }
+    }
+
+    fn temp_workspace(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "orc-codex-runner-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp workspace");
+        dir
+    }
 
     #[test]
     fn thread_id_round_trip() {
@@ -696,14 +1036,7 @@ mod tests {
 
     #[test]
     fn reject_unsupported_tool_records_telemetry() {
-        let mut runner = CodexRunner {
-            child: None,
-            stdin: None,
-            stdout: None,
-            telemetry: Vec::new(),
-            cancelled: false,
-        };
-
+        let mut runner = idle_runner(false);
         let result = runner.reject_unsupported_tool("rm");
         assert!(matches!(result, Err(CodexError::UnsupportedTool { .. })));
         assert!(
@@ -716,14 +1049,7 @@ mod tests {
 
     #[test]
     fn supported_tool_no_telemetry() {
-        let mut runner = CodexRunner {
-            child: None,
-            stdin: None,
-            stdout: None,
-            telemetry: Vec::new(),
-            cancelled: false,
-        };
-
+        let mut runner = idle_runner(false);
         let result = runner.reject_unsupported_tool("read");
         assert!(result.is_ok());
         assert!(
@@ -736,18 +1062,45 @@ mod tests {
 
     #[test]
     fn cancel_prevents_operations() {
-        let mut runner = CodexRunner {
-            child: None,
-            stdin: None,
-            stdout: None,
-            telemetry: Vec::new(),
-            cancelled: true,
-        };
-
+        let mut runner = idle_runner(true);
         let result = runner.send(OutboundMessage::Initialize {
             thread_id: ThreadId::new(1),
+            workspace: "/tmp/ws".to_string(),
         });
         assert!(matches!(result, Err(CodexError::Cancelled)));
+    }
+
+    #[test]
+    fn parse_inbound_rejects_missing_or_invalid_identifiers() {
+        let runner = idle_runner(false);
+        assert!(matches!(
+            runner.parse_inbound(r#"{"type":"turn_completed"}"#),
+            Err(CodexError::MessageError { .. })
+        ));
+        assert!(matches!(
+            runner.parse_inbound(r#"{"type":"turn_completed","thread_id":"1","turn_id":2}"#),
+            Err(CodexError::MessageError { .. })
+        ));
+        assert!(matches!(
+            runner.parse_inbound(
+                r#"{"type":"approval_requested","thread_id":1,"turn_id":2,"tool_call_id":"","tool":"read"}"#
+            ),
+            Err(CodexError::MessageError { .. })
+        ));
+        assert!(matches!(
+            runner.parse_inbound(r#"{"type":"ready"}"#),
+            Err(CodexError::MessageError { .. })
+        ));
+        let parsed = runner
+            .parse_inbound(r#"{"type":"turn_completed","thread_id":1,"turn_id":2}"#)
+            .expect("valid completion should parse");
+        assert!(matches!(
+            parsed,
+            InboundMessage::TurnCompleted {
+                thread_id,
+                turn_id
+            } if thread_id.value() == 1 && turn_id.value() == 2
+        ));
     }
 
     #[test]
@@ -782,10 +1135,297 @@ mod tests {
         let msg = OutboundMessage::UserInput {
             thread_id: ThreadId::new(1),
             turn_id: TurnId::new(2),
+            workspace: "/tmp/ws".to_string(),
             input: "hello".to_string(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(parsed.get("UserInput").is_some());
+        let user_input = parsed.get("UserInput").expect("UserInput field");
+        assert_eq!(
+            user_input.get("input").and_then(|v| v.as_str()),
+            Some("hello")
+        );
+        assert_eq!(
+            user_input.get("workspace").and_then(|v| v.as_str()),
+            Some("/tmp/ws")
+        );
+    }
+
+    #[test]
+    fn start_resolves_path_executable_uses_args_workspace_and_cwd() {
+        let workspace = temp_workspace("start-cwd");
+        let script = r#"pwd > cwd.txt
+printf '{"type":"ready","version":"1.0.0"}\n'
+sleep 0.2
+"#;
+        let runner = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+            .expect("PATH executable with args should start");
+        let cwd = fs::read_to_string(workspace.join("cwd.txt")).expect("cwd.txt");
+        assert_eq!(
+            PathBuf::from(cwd.trim()).canonicalize().unwrap(),
+            workspace.canonicalize().unwrap()
+        );
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn start_reports_missing_executable() {
+        let workspace = temp_workspace("missing-exec");
+        let result = CodexRunner::start(
+            "__orc_missing_codex_binary__",
+            &[],
+            &workspace,
+            Duration::from_millis(200),
+        );
+        assert!(matches!(result, Err(CodexError::ExecutableNotFound { .. })));
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn start_discards_large_stderr_without_blocking() {
+        let workspace = temp_workspace("stderr");
+        let script = r#"head -c 1048576 /dev/zero >&2
+printf '{"type":"ready","version":"1.0.0"}\n'
+sleep 0.2
+"#;
+        let result = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2));
+        assert!(result.is_ok(), "stderr output should not block startup");
+        drop(result);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn startup_deadline_is_enforced_and_child_is_stopped() {
+        let workspace = temp_workspace("startup-timeout");
+        let start = Instant::now();
+        let result = CodexRunner::start(
+            "sh",
+            &["-c", "sleep 5"],
+            &workspace,
+            Duration::from_millis(100),
+        );
+        assert!(matches!(result, Err(CodexError::Timeout { .. })));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn receive_deadline_is_enforced_for_partial_line() {
+        let workspace = temp_workspace("receive-timeout");
+        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n{"type":"turn_compl'
+sleep 5
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("starting server should succeed");
+        let start = Instant::now();
+        let result = runner.receive(Duration::from_millis(100));
+        assert!(matches!(result, Err(CodexError::Timeout { .. })));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn run_turn_includes_workspace_and_matches_completion() {
+        let workspace = temp_workspace("run-turn");
+        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+printf '%s\n' "$line1" > initialize.txt
+printf '{"type":"turn_started","thread_id":1,"turn_id":2}\n'
+printf '{"type":"turn_completed","thread_id":1,"turn_id":99}\n'
+printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
+sleep 0.2
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        let result = runner
+            .run_turn(
+                ThreadId::new(1),
+                TurnId::new(2),
+                "hello",
+                Duration::from_secs(2),
+            )
+            .expect("turn should complete despite stale completion");
+        assert_eq!(result.thread_id.value(), 1);
+        assert_eq!(result.turn_id.value(), 2);
+        assert_eq!(result.messages.len(), 3);
+        let initialize = fs::read_to_string(workspace.join("initialize.txt")).unwrap();
+        assert!(
+            initialize.contains(
+                &workspace
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn run_turn_rejects_unsupported_approval_and_completes() {
+        let workspace = temp_workspace("approval-reject");
+        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+printf '{"type":"approval_requested","thread_id":1,"turn_id":2,"tool_call_id":"call-1","tool":"rm"}\n'
+IFS= read -r decision
+printf '%s\n' "$decision" > decision.txt
+case "$decision" in
+  *'"RejectTool"'*) printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n';;
+  *) printf '{"type":"error","message":"expected rejection"}\n';;
+esac
+sleep 0.2
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        let result = runner
+            .run_turn(
+                ThreadId::new(1),
+                TurnId::new(2),
+                "hello",
+                Duration::from_secs(2),
+            )
+            .expect("turn should complete after rejection");
+        assert!(matches!(
+            result.messages.first(),
+            Some(InboundMessage::ApprovalRequested { .. })
+        ));
+        let decision = fs::read_to_string(workspace.join("decision.txt")).unwrap();
+        assert!(decision.contains("RejectTool"));
+        assert!(!decision.contains("ApproveTool"));
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn run_turn_approves_supported_tool_and_completes() {
+        let workspace = temp_workspace("approval-approve");
+        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+printf '{"type":"approval_requested","thread_id":1,"turn_id":2,"tool_call_id":"call-2","tool":"read"}\n'
+IFS= read -r decision
+printf '%s\n' "$decision" > decision.txt
+case "$decision" in
+  *'"ApproveTool"'*) printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n';;
+  *) printf '{"type":"error","message":"expected approval"}\n';;
+esac
+sleep 0.2
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        runner
+            .run_turn(
+                ThreadId::new(1),
+                TurnId::new(2),
+                "hello",
+                Duration::from_secs(2),
+            )
+            .expect("turn should complete after approval");
+        let decision = fs::read_to_string(workspace.join("decision.txt")).unwrap();
+        assert!(decision.contains("ApproveTool"));
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn run_turn_surfaces_server_error_without_waiting_for_completion() {
+        let workspace = temp_workspace("server-error");
+        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+printf '{"type":"error","message":"boom"}\n'
+sleep 5
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        let start = Instant::now();
+        let result = runner.run_turn(
+            ThreadId::new(1),
+            TurnId::new(2),
+            "hello",
+            Duration::from_secs(2),
+        );
+        assert!(matches!(result, Err(CodexError::MessageError { .. })));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn run_turn_deadline_bounds_blocking_stdin_write() {
+        let workspace = temp_workspace("stdin-timeout");
+        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+sleep 5
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        let large_input = "x".repeat(1_048_576);
+        let start = Instant::now();
+        let result = runner.run_turn(
+            ThreadId::new(1),
+            TurnId::new(2),
+            &large_input,
+            Duration::from_millis(200),
+        );
+        assert!(matches!(result, Err(CodexError::Timeout { .. })));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn drop_terminates_process_group_descendants() {
+        let workspace = temp_workspace("process-group");
+        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+(sleep 0.4; echo leaked > leaked.txt) &
+sleep 5
+"#;
+        let runner = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+            .expect("mock server should start");
+        drop(runner);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(
+            !workspace.join("leaked.txt").exists(),
+            "descendant survived runner cleanup"
+        );
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn cancel_stops_child_and_prevents_further_operations() {
+        let workspace = temp_workspace("cancel");
+        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+sleep 5
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        let start = Instant::now();
+        runner.cancel();
+        assert!(runner.is_cancelled());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let result = runner.run_turn(
+            ThreadId::new(1),
+            TurnId::new(2),
+            "hello",
+            Duration::from_secs(1),
+        );
+        assert!(matches!(result, Err(CodexError::Cancelled)));
+        let _ = fs::remove_dir_all(&workspace);
     }
 }

@@ -29,12 +29,16 @@ It describes required controls, not measured results.
 canonical root (e.g. `../../../etc/passwd`) or a symlink pointing outside root.
 
 **Mitigation:**
-- `WorkspaceManager::create`/`remove`/`run_hook` canonicalize root once at
-  construction; workspace paths are `root.join(id)` where `id` is a plain
-  decimal `TaskId` — no `..` or separator injection possible.
-- `has_symlink_in_path` walks path components from root and rejects any
-  symlink component before create/remove/hook.
-- `canonicalize_and_contain` verifies resolved path starts with canonical root.
+- `WorkspaceManager::new` canonicalizes and validates the root once; every
+  `create`/`remove`/`run_hook` re-validates that the stored root still resolves
+  to itself. Workspace paths are `root.join(id)` where `id` is a plain decimal
+  `TaskId` — no `..` or separator injection possible.
+- `has_symlink_in_path` walks components below the canonical root without
+  resolving them and fails closed on symlinks, out-of-root paths, and
+  unverifiable components (relative inputs resolve against the current
+  directory).
+- `create` claims the workspace leaf atomically with `create_dir`; `remove`
+  and `run_hook` verify containment before acting.
 
 **Residual risk:** None identified for baseline path construction.
 
@@ -44,10 +48,15 @@ canonical root (e.g. `../../../etc/passwd`) or a symlink pointing outside root.
 Codex app-server or external agent child processes.
 
 **Mitigation:**
-- `CodexRunner::start` sanitizes the environment: `clear_env()` then re-adds
-  only non-secret variables (`PATH`, `HOME`, `USER`, etc.).
-- `is_secret_key` rejects keys containing TOKEN, SECRET, API_KEY, PASSWORD,
-  CREDENTIAL.
+- `CodexRunner::start` and `WorkspaceManager::run_hook` clear the child
+  environment and apply an explicit allowlist (`PATH`, `HOME`, `USER`,
+  `LOGNAME`, `TMPDIR`, locale and `TERM`) through `process::apply_sanitized_env`,
+  reading the host environment with non-panicking OS strings. Tracker
+  credentials and unrelated variables are not inherited.
+- `is_secret_key` provides an additional secret-name classification helper;
+  it is not relied on as a denylist for child environment isolation.
+- Hook stdout/stderr use null stdio, and child processes are launched without
+  shell interpolation.
 - `ProviderProfile.safe_repr()` omits `auth_token` from log output.
 - `#![forbid(unsafe_code)]` prevents bypassing environment controls via FFI.
 
@@ -62,8 +71,14 @@ starving the scheduler.
 
 **Mitigation:**
 - `Scheduler` enforces bounded concurrency slots (`max_slots`).
-- `CodexRunner::run_hook`/`receive`/`run_turn` enforce timeouts via polling
-  loop; child killed on timeout.
+- `WorkspaceManager::run_hook` bounds hook execution, runs the child in its
+  own process group, and kills and reaps the whole group on completion,
+  timeout, or error.
+- `CodexRunner` supervises child stdio with dedicated reader/writer threads,
+  a bounded reader queue and bounded line length, and monotonic deadlines on
+  every send, receive, startup, and turn operation. Timed-out or cancelled
+  work kills and reaps the child process group; stderr is discarded so it
+  cannot fill a pipe.
 - `RetryPolicy.max_retries` bounds retry attempts; terminal state prevents
   unbounded retries.
 - No unbounded queues or detached workers (per Rust Engineering Standard).

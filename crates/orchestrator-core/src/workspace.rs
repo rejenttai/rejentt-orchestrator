@@ -8,6 +8,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,18 @@ pub enum WorkspaceError {
         /// The exit code, if the process terminated with one.
         exit_code: Option<i32>,
     },
+    /// Hook execution was cancelled through the supplied cancellation flag.
+    HookCancelled {
+        /// The command that was cancelled.
+        command: String,
+    },
+    /// Hook process-group cleanup failed.
+    ProcessGroupCleanupFailed {
+        /// The command whose process group could not be cleaned up.
+        command: String,
+        /// Underlying cleanup failure details.
+        source: String,
+    },
 }
 
 impl std::fmt::Display for WorkspaceError {
@@ -100,6 +113,15 @@ impl std::fmt::Display for WorkspaceError {
                 Some(code) => write!(f, "hook execution failed with exit code {code}: {command}"),
                 None => write!(f, "hook execution failed: {command}"),
             },
+            WorkspaceError::HookCancelled { command } => {
+                write!(f, "hook execution cancelled: {command}")
+            }
+            WorkspaceError::ProcessGroupCleanupFailed { command, source } => {
+                write!(
+                    f,
+                    "hook process-group cleanup failed for {command}: {source}"
+                )
+            }
         }
     }
 }
@@ -145,15 +167,20 @@ pub fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
         return true;
     };
 
-    let mut current = base_canon;
+    let mut parts = Vec::new();
     for component in relative.components() {
         match component {
-            std::path::Component::Normal(part) => current.push(part),
+            std::path::Component::Normal(part) => parts.push(part),
             std::path::Component::CurDir => continue,
             std::path::Component::ParentDir
             | std::path::Component::RootDir
             | std::path::Component::Prefix(_) => return true,
         }
+    }
+
+    let mut current = base_canon;
+    for part in parts {
+        current.push(part);
         match current.symlink_metadata() {
             Ok(metadata) if metadata.file_type().is_symlink() => return true,
             Ok(_) => {}
@@ -266,14 +293,29 @@ impl WorkspaceManager {
     /// `timeout`. The working directory is the workspace directory. All
     /// stdio is discarded; no shell is invoked, so untrusted input cannot
     /// perform shell interpolation. The hook runs in its own process group
-    /// with a sanitized environment, and the whole group is terminated and
-    /// reaped on completion, timeout, or error.
+    /// with a sanitized environment. The whole group is signaled before the
+    /// leader is reaped on completion, timeout, cancellation, or error;
+    /// cleanup failures are reported rather than ignored.
     pub fn run_hook(
         &self,
         id: WorkspaceId,
         command: &str,
         args: &[&str],
         timeout: Duration,
+    ) -> Result<(), WorkspaceError> {
+        self.run_hook_cancellable(id, command, args, timeout, &AtomicBool::new(false))
+    }
+
+    /// Runs a workspace hook like [`WorkspaceManager::run_hook`], checking
+    /// `cancel` between bounded polling intervals. Cancellation terminates the
+    /// hook's process group and returns [`WorkspaceError::HookCancelled`].
+    pub fn run_hook_cancellable(
+        &self,
+        id: WorkspaceId,
+        command: &str,
+        args: &[&str],
+        timeout: Duration,
+        cancel: &AtomicBool,
     ) -> Result<(), WorkspaceError> {
         self.validate_root()?;
         let dir = self.workspace_dir(id);
@@ -304,37 +346,69 @@ impl WorkspaceManager {
         let start = Instant::now();
 
         loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    crate::process::kill_process_group(pid);
-                    if !status.success() {
-                        return Err(WorkspaceError::HookFailed {
+            if cancel.load(Ordering::Relaxed) {
+                let termination = crate::process::terminate_child_process(&mut child);
+                if let Some(source) = termination.cleanup_error {
+                    return Err(WorkspaceError::ProcessGroupCleanupFailed {
+                        command: command.to_string(),
+                        source: format!("hook cancelled but cleanup failed: {source}"),
+                    });
+                }
+                return Err(WorkspaceError::HookCancelled {
+                    command: command.to_string(),
+                });
+            }
+
+            match crate::process::unreaped_child_exited(pid) {
+                Ok(true) => {
+                    // The leader is an unreaped zombie, so its PID and process
+                    // group remain reserved while the group is signaled.
+                    let termination = crate::process::terminate_child_process(&mut child);
+                    if let Some(source) = termination.cleanup_error {
+                        return Err(WorkspaceError::ProcessGroupCleanupFailed {
                             command: command.to_string(),
-                            exit_code: status.code(),
+                            source,
                         });
                     }
-                    return Ok(());
+                    let Some(status) = termination.status else {
+                        return Err(WorkspaceError::IoError {
+                            path: PathBuf::from(command),
+                            source: "hook child status unavailable after wait".to_string(),
+                        });
+                    };
+                    if status.success() {
+                        return Ok(());
+                    }
+                    return Err(WorkspaceError::HookFailed {
+                        command: command.to_string(),
+                        exit_code: status.code(),
+                    });
                 }
-                Ok(None) => {
+                Ok(false) => {
                     if start.elapsed() >= timeout {
-                        if !crate::process::kill_process_group(pid) {
-                            let _ = child.kill();
+                        let termination = crate::process::terminate_child_process(&mut child);
+                        if let Some(source) = termination.cleanup_error {
+                            return Err(WorkspaceError::ProcessGroupCleanupFailed {
+                                command: command.to_string(),
+                                source: format!("hook timed out but cleanup failed: {source}"),
+                            });
                         }
-                        let _ = child.wait();
                         return Err(WorkspaceError::HookTimeout {
                             command: command.to_string(),
                         });
                     }
                     thread::sleep(Duration::from_millis(20));
                 }
-                Err(e) => {
-                    if !crate::process::kill_process_group(pid) {
-                        let _ = child.kill();
+                Err(error) => {
+                    let termination = crate::process::terminate_child_process(&mut child);
+                    let mut source = format!("failed to observe hook process: {error}");
+                    if let Some(cleanup_error) = termination.cleanup_error {
+                        source.push_str("; cleanup failed: ");
+                        source.push_str(&cleanup_error);
                     }
-                    let _ = child.wait();
                     return Err(WorkspaceError::IoError {
                         path: PathBuf::from(command),
-                        source: e.to_string(),
+                        source,
                     });
                 }
             }
@@ -346,10 +420,50 @@ impl WorkspaceManager {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn temp_root() -> PathBuf {
         std::env::temp_dir().join(format!("orc-workspace-test-{}", std::process::id()))
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if path.exists() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        path.exists()
+    }
+
+    fn read_pid_file(path: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(text) = fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pid file was not populated: {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !crate::process::process_is_running(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        !crate::process::process_is_running(pid)
     }
 
     #[test]
@@ -425,6 +539,10 @@ mod tests {
         assert!(has_symlink_in_path(&base, &link));
         assert!(has_symlink_in_path(&base, &link.join("child")));
         assert!(!has_symlink_in_path(&base, &base.join("missing")));
+        assert!(has_symlink_in_path(
+            &base,
+            &base.join("missing").join("..").join("child")
+        ));
 
         let cwd_fixture = tempfile::Builder::new()
             .prefix("orc-workspace-rel-")
@@ -441,6 +559,10 @@ mod tests {
         assert!(has_symlink_in_path(&rel_base, &rel_link));
         assert!(has_symlink_in_path(&rel_base, &rel_link.join("child")));
         assert!(!has_symlink_in_path(&rel_base, &rel_base.join("missing")));
+        assert!(has_symlink_in_path(
+            &rel_base,
+            &rel_base.join("missing").join("..").join("child")
+        ));
     }
 
     #[test]
@@ -548,27 +670,100 @@ mod tests {
 
     #[test]
     fn hook_timeout_terminates_process_group_descendants() {
-        let root = temp_root().join("process-group");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path()).unwrap();
         let id = WorkspaceId::new(1);
         let dir = manager.create(id).unwrap();
+        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+printf started > started.txt
+sleep 5
+"#;
 
-        let result = manager.run_hook(
-            id,
-            "/bin/sh",
-            &["-c", "(sleep 0.5; echo leaked > leaked.txt) & sleep 5"],
-            Duration::from_millis(100),
-        );
-        assert!(matches!(result, Err(WorkspaceError::HookTimeout { .. })));
-
-        std::thread::sleep(Duration::from_millis(800));
+        let manager_thread = manager.clone();
+        let handle = thread::spawn(move || {
+            manager_thread.run_hook(id, "/bin/sh", &["-c", script], Duration::from_millis(1200))
+        });
         assert!(
-            !dir.join("leaked.txt").exists(),
+            wait_for_file(&dir.join("started.txt"), Duration::from_secs(2)),
+            "hook descendant should start before timeout"
+        );
+        let descendant_pid = read_pid_file(&dir.join("descendant.pid"));
+        assert!(
+            crate::process::process_is_running(descendant_pid),
+            "descendant should be running before hook timeout"
+        );
+
+        let result = handle.join().expect("hook thread should not panic");
+        assert!(matches!(result, Err(WorkspaceError::HookTimeout { .. })));
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
             "descendant survived hook timeout"
         );
-        manager.remove(id).unwrap();
+    }
+
+    #[test]
+    fn hook_cancellation_terminates_process_group_descendants() {
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path()).unwrap();
+        let id = WorkspaceId::new(1);
+        let dir = manager.create(id).unwrap();
+        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+printf started > started.txt
+sleep 5
+"#;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let manager_thread = manager.clone();
+        let handle = thread::spawn(move || {
+            manager_thread.run_hook_cancellable(
+                id,
+                "/bin/sh",
+                &["-c", script],
+                Duration::from_secs(10),
+                &cancel_thread,
+            )
+        });
+        assert!(
+            wait_for_file(&dir.join("started.txt"), Duration::from_secs(2)),
+            "hook descendant should start before cancellation"
+        );
+        let descendant_pid = read_pid_file(&dir.join("descendant.pid"));
+        assert!(
+            crate::process::process_is_running(descendant_pid),
+            "descendant should be running before cancellation"
+        );
+
+        cancel.store(true, Ordering::SeqCst);
+        let result = handle.join().expect("hook thread should not panic");
+        assert!(matches!(result, Err(WorkspaceError::HookCancelled { .. })));
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "descendant survived hook cancellation"
+        );
+    }
+
+    #[test]
+    fn hook_completion_terminates_process_group_descendants() {
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path()).unwrap();
+        let id = WorkspaceId::new(1);
+        let dir = manager.create(id).unwrap();
+        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+exit 0
+"#;
+
+        manager
+            .run_hook(id, "/bin/sh", &["-c", script], Duration::from_secs(3))
+            .expect("hook should complete");
+        let descendant_pid = read_pid_file(&dir.join("descendant.pid"));
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "descendant survived hook completion"
+        );
     }
 
     #[test]

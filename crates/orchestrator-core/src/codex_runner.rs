@@ -7,9 +7,13 @@
 //! cleanup, and mock transcript tests for differential comparison.
 //! Safe Rust by default; all external inputs produce typed errors, never panics.
 
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +29,12 @@ const MAX_INBOUND_LINE_BYTES: usize = 1_048_576;
 
 /// Capacity of the supervised stdout event queue.
 const READER_QUEUE_CAPACITY: usize = 64;
+
+/// Timeout for each supervised socket read/write slice and shutdown check.
+const IO_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Maximum cumulative bytes retained in a single turn transcript.
+const MAX_TURN_TRANSCRIPT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Typed identifier for a Codex thread/session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
@@ -83,6 +93,11 @@ pub enum CodexError {
         /// The underlying error message.
         source: String,
     },
+    /// Child process cleanup failed.
+    CleanupFailed {
+        /// The underlying cleanup failure detail.
+        source: String,
+    },
     /// An operation exceeded its deadline.
     Timeout {
         /// The operation that timed out.
@@ -116,6 +131,9 @@ impl std::fmt::Display for CodexError {
             }
             CodexError::MessageError { source } => {
                 write!(f, "Codex message error: {source}")
+            }
+            CodexError::CleanupFailed { source } => {
+                write!(f, "Codex child cleanup failed: {source}")
             }
             CodexError::Timeout { operation } => {
                 write!(f, "Codex operation timed out: {operation}")
@@ -304,10 +322,115 @@ pub struct CodexRunner {
     reader_rx: Option<ReaderRx>,
     reader_thread: Option<thread::JoinHandle<()>>,
     writer_thread: Option<thread::JoinHandle<()>>,
+    shutdown: Arc<AtomicBool>,
     telemetry: Vec<TelemetryEvent>,
     cancelled: bool,
-    workspace: PathBuf,
+    workspace_protocol: String,
     active_turn: Option<(ThreadId, TurnId)>,
+}
+
+struct GuardParts {
+    child: Option<Child>,
+    writer_tx: Option<WriterTx>,
+    reader_rx: Option<ReaderRx>,
+    reader_thread: Option<thread::JoinHandle<()>>,
+    writer_thread: Option<thread::JoinHandle<()>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+    writer_tx: Option<WriterTx>,
+    reader_rx: Option<ReaderRx>,
+    reader_thread: Option<thread::JoinHandle<()>>,
+    writer_thread: Option<thread::JoinHandle<()>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl ChildGuard {
+    fn new(child: Child, shutdown: Arc<AtomicBool>) -> Self {
+        Self {
+            child: Some(child),
+            writer_tx: None,
+            reader_rx: None,
+            reader_thread: None,
+            writer_thread: None,
+            shutdown,
+        }
+    }
+
+    fn terminate(&mut self) -> Result<Option<ExitStatus>, String> {
+        terminate_resources(
+            &mut self.child,
+            &self.shutdown,
+            &mut self.writer_tx,
+            &mut self.reader_rx,
+            &mut self.reader_thread,
+            &mut self.writer_thread,
+        )
+    }
+
+    fn disarm(mut self) -> GuardParts {
+        GuardParts {
+            child: self.child.take(),
+            writer_tx: self.writer_tx.take(),
+            reader_rx: self.reader_rx.take(),
+            reader_thread: self.reader_thread.take(),
+            writer_thread: self.writer_thread.take(),
+            shutdown: Arc::clone(&self.shutdown),
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.child.is_some()
+            || self.writer_tx.is_some()
+            || self.reader_rx.is_some()
+            || self.reader_thread.is_some()
+            || self.writer_thread.is_some()
+        {
+            let _ = self.terminate();
+        }
+    }
+}
+
+fn terminate_resources(
+    child: &mut Option<Child>,
+    shutdown: &Arc<AtomicBool>,
+    writer_tx: &mut Option<WriterTx>,
+    reader_rx: &mut Option<ReaderRx>,
+    reader_thread: &mut Option<thread::JoinHandle<()>>,
+    writer_thread: &mut Option<thread::JoinHandle<()>>,
+) -> Result<Option<ExitStatus>, String> {
+    shutdown.store(true, Ordering::SeqCst);
+    *writer_tx = None;
+    let mut errors = Vec::new();
+    let status = if let Some(mut child) = child.take() {
+        let termination = crate::process::terminate_child_process(&mut child);
+        if let Some(error) = termination.cleanup_error {
+            errors.push(error);
+        }
+        termination.status
+    } else {
+        None
+    };
+    *reader_rx = None;
+    if let Some(handle) = reader_thread.take()
+        && handle.join().is_err()
+    {
+        errors.push("stdout reader thread panicked".to_string());
+    }
+    if let Some(handle) = writer_thread.take()
+        && handle.join().is_err()
+    {
+        errors.push("stdin writer thread panicked".to_string());
+    }
+    if errors.is_empty() {
+        Ok(status)
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 impl CodexRunner {
@@ -338,18 +461,33 @@ impl CodexRunner {
                 source: format!("workspace is not a directory: {}", workspace.display()),
             });
         }
+        let workspace_protocol = workspace
+            .to_str()
+            .ok_or_else(|| CodexError::StartError {
+                source: format!("workspace path is not valid UTF-8: {}", workspace.display()),
+            })?
+            .to_string();
+
+        let (stdin_parent, stdin_child) =
+            UnixStream::pair().map_err(|error| start_io_error("stdin socket", error))?;
+        let (stdout_parent, stdout_child) =
+            UnixStream::pair().map_err(|error| start_io_error("stdout socket", error))?;
+        configure_io_stream(&stdin_parent)
+            .map_err(|error| start_io_error("stdin socket timeout", error))?;
+        configure_io_stream(&stdout_parent)
+            .map_err(|error| start_io_error("stdout socket timeout", error))?;
 
         let mut command = Command::new(executable);
         command
             .args(args)
             .current_dir(&workspace)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(stdin_child)))
+            .stdout(Stdio::from(OwnedFd::from(stdout_child)))
             .stderr(Stdio::null());
         crate::process::start_process_group(&mut command);
         crate::process::apply_sanitized_env(&mut command);
 
-        let mut child = command.spawn().map_err(|e| {
+        let child = command.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 CodexError::ExecutableNotFound {
                     path: executable.to_string(),
@@ -360,46 +498,61 @@ impl CodexRunner {
                 }
             }
         })?;
+        drop(command);
 
-        let stdin = match child.stdin.take() {
-            Some(stdin) => stdin,
-            None => {
-                terminate_child_process(&mut child);
-                return Err(CodexError::StartError {
-                    source: "could not open stdin".to_string(),
-                });
-            }
-        };
-        let stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => {
-                terminate_child_process(&mut child);
-                return Err(CodexError::StartError {
-                    source: "could not open stdout".to_string(),
-                });
-            }
-        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut guard = ChildGuard::new(child, Arc::clone(&shutdown));
 
         let (writer_tx, writer_rx) = mpsc::sync_channel::<WriterRequest>(1);
-        let writer_thread = thread::spawn(move || writer_loop(stdin, writer_rx));
-        let (reader_tx, reader_rx) = mpsc::sync_channel::<ReaderEvent>(READER_QUEUE_CAPACITY);
-        let reader_thread = thread::spawn(move || reader_loop(stdout, reader_tx));
+        guard.writer_tx = Some(writer_tx);
+        let writer_shutdown = Arc::clone(&shutdown);
+        match thread::Builder::new()
+            .name("codex-stdin-writer".to_string())
+            .spawn(move || writer_loop(stdin_parent, writer_rx, writer_shutdown))
+        {
+            Ok(handle) => guard.writer_thread = Some(handle),
+            Err(error) => {
+                let cleanup = guard.terminate();
+                return Err(start_error_with_cleanup(
+                    format!("failed to spawn stdin writer thread: {error}"),
+                    cleanup,
+                ));
+            }
+        }
 
+        let (reader_tx, reader_rx) = mpsc::sync_channel::<ReaderEvent>(READER_QUEUE_CAPACITY);
+        guard.reader_rx = Some(reader_rx);
+        let reader_shutdown = Arc::clone(&shutdown);
+        match thread::Builder::new()
+            .name("codex-stdout-reader".to_string())
+            .spawn(move || reader_loop(stdout_parent, reader_tx, reader_shutdown))
+        {
+            Ok(handle) => guard.reader_thread = Some(handle),
+            Err(error) => {
+                let cleanup = guard.terminate();
+                return Err(start_error_with_cleanup(
+                    format!("failed to spawn stdout reader thread: {error}"),
+                    cleanup,
+                ));
+            }
+        }
+
+        let parts = guard.disarm();
         let mut runner = Self {
-            child: Some(child),
-            writer_tx: Some(writer_tx),
-            reader_rx: Some(reader_rx),
-            reader_thread: Some(reader_thread),
-            writer_thread: Some(writer_thread),
+            child: parts.child,
+            writer_tx: parts.writer_tx,
+            reader_rx: parts.reader_rx,
+            reader_thread: parts.reader_thread,
+            writer_thread: parts.writer_thread,
+            shutdown: parts.shutdown,
             telemetry: vec![TelemetryEvent::Started],
             cancelled: false,
-            workspace,
+            workspace_protocol,
             active_turn: None,
         };
 
         if let Err(error) = runner.wait_for_message(startup_timeout) {
-            runner.terminate_child();
-            return Err(error);
+            return Err(runner.terminate_with_error(error));
         }
 
         Ok(runner)
@@ -413,21 +566,36 @@ impl CodexRunner {
     /// Requests cancellation and stops/reaps the supervised child process.
     ///
     /// The runner is left in a cancelled state; subsequent operations return
-    /// `CodexError::Cancelled`. Repeated calls are safe.
-    pub fn cancel(&mut self) {
+    /// `CodexError::Cancelled`. Repeated calls are safe. Returns a typed
+    /// cleanup error if the process group or child could not be fully cleaned
+    /// up.
+    pub fn cancel(&mut self) -> Result<(), CodexError> {
         if self.cancelled {
-            return;
+            return Ok(());
         }
+        let mut cleanup_errors = Vec::new();
         if let Some((thread_id, turn_id)) = self.active_turn {
-            let _ = self.send_until(
+            let result = self.send_until(
                 OutboundMessage::CancelTurn { thread_id, turn_id },
                 deadline_from(Duration::from_millis(100)),
                 "cancel",
             );
+            if let Err(CodexError::CleanupFailed { source }) = result {
+                cleanup_errors.push(source);
+            }
         }
         self.cancelled = true;
         self.active_turn = None;
-        self.terminate_child();
+        if let Err(source) = self.terminate_child() {
+            cleanup_errors.push(source);
+        }
+        if cleanup_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(CodexError::CleanupFailed {
+                source: cleanup_errors.join("; "),
+            })
+        }
     }
 
     /// Returns telemetry events recorded so far.
@@ -455,18 +623,19 @@ impl CodexRunner {
         })?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            self.terminate_child();
-            return Err(CodexError::Timeout {
+            let error = CodexError::Timeout {
                 operation: operation.to_string(),
-            });
+            };
+            return Err(self.terminate_with_error(error));
         }
-        let writer_tx = self
-            .writer_tx
-            .as_ref()
-            .ok_or_else(|| CodexError::StartError {
-                source: "stdin not available".to_string(),
-            })?
-            .clone();
+        let writer_tx = match self.writer_tx.as_ref() {
+            Some(writer_tx) => writer_tx.clone(),
+            None => {
+                return Err(CodexError::MessageError {
+                    source: "stdin writer unavailable".to_string(),
+                });
+            }
+        };
         let (done_tx, done_rx) = mpsc::channel();
         writer_tx
             .send(WriterRequest::Line {
@@ -484,10 +653,10 @@ impl CodexRunner {
             }
             Ok(Err(source)) => Err(CodexError::MessageError { source }),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.terminate_child();
-                Err(CodexError::Timeout {
+                let error = CodexError::Timeout {
                     operation: operation.to_string(),
-                })
+                };
+                Err(self.terminate_with_error(error))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(CodexError::MessageError {
                 source: "stdin writer disconnected".to_string(),
@@ -519,8 +688,8 @@ impl CodexRunner {
             let receiver = self
                 .reader_rx
                 .as_ref()
-                .ok_or_else(|| CodexError::StartError {
-                    source: "stdout not available".to_string(),
+                .ok_or_else(|| CodexError::MessageError {
+                    source: "stdout reader unavailable".to_string(),
                 })?;
             receiver.recv_timeout(remaining)
         };
@@ -529,33 +698,98 @@ impl CodexRunner {
                 self.telemetry.push(TelemetryEvent::MessageReceived);
                 self.parse_inbound(&line)
             }
-            Ok(ReaderEvent::Eof) => {
-                let code = self.poll_status().and_then(|status| status.code());
-                Err(CodexError::ProcessExited { code })
+            Ok(ReaderEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(self.transport_closed_error())
             }
-            Ok(ReaderEvent::IoError(source)) => Err(CodexError::MessageError { source }),
+            Ok(ReaderEvent::IoError(source)) => match self.terminate_child() {
+                Ok(_) => Err(CodexError::MessageError { source }),
+                Err(cleanup) => Err(CodexError::CleanupFailed {
+                    source: format!("{source}; cleanup failed: {cleanup}"),
+                }),
+            },
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(status) = self.poll_status() {
-                    Err(CodexError::ProcessExited {
-                        code: status.code(),
-                    })
+                if self.child_exited_unreaped() {
+                    match self.terminate_child() {
+                        Ok(Some(status)) => Err(CodexError::ProcessExited {
+                            code: status.code(),
+                        }),
+                        Ok(None) => Err(CodexError::MessageError {
+                            source: "child exited without a wait status".to_string(),
+                        }),
+                        Err(source) => Err(CodexError::CleanupFailed { source }),
+                    }
                 } else {
                     Err(CodexError::Timeout {
                         operation: operation.to_string(),
                     })
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let code = self.poll_status().and_then(|status| status.code());
-                Err(CodexError::ProcessExited { code })
+        }
+    }
+
+    fn child_exited_unreaped(&self) -> bool {
+        self.child.as_ref().is_some_and(|child| {
+            matches!(crate::process::unreaped_child_exited(child.id()), Ok(true))
+        })
+    }
+
+    fn child_exited_with_grace(&self) -> io::Result<bool> {
+        let Some(child) = self.child.as_ref() else {
+            return Ok(true);
+        };
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            if crate::process::unreaped_child_exited(pid)? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn transport_closed_error(&mut self) -> CodexError {
+        match self.child_exited_with_grace() {
+            Ok(true) => match self.terminate_child() {
+                Ok(Some(status)) => CodexError::ProcessExited {
+                    code: status.code(),
+                },
+                Ok(None) => CodexError::MessageError {
+                    source: "child transport closed without an exit status".to_string(),
+                },
+                Err(source) => CodexError::CleanupFailed { source },
+            },
+            Ok(false) => match self.terminate_child() {
+                Ok(_) => CodexError::MessageError {
+                    source: "child transport closed while process still running".to_string(),
+                },
+                Err(source) => CodexError::CleanupFailed {
+                    source: format!(
+                        "child transport closed while process still running; cleanup failed: {source}"
+                    ),
+                },
+            },
+            Err(error) => {
+                let base = format!("child transport closed and process state unavailable: {error}");
+                match self.terminate_child() {
+                    Ok(_) => CodexError::MessageError { source: base },
+                    Err(source) => CodexError::CleanupFailed {
+                        source: format!("{base}; cleanup failed: {source}"),
+                    },
+                }
             }
         }
     }
 
-    fn poll_status(&mut self) -> Option<std::process::ExitStatus> {
-        self.child
-            .as_mut()
-            .and_then(|child| child.try_wait().ok().flatten())
+    fn terminate_with_error(&mut self, error: CodexError) -> CodexError {
+        match self.terminate_child() {
+            Ok(_) => error,
+            Err(source) => CodexError::CleanupFailed {
+                source: format!("{error}; cleanup failed: {source}"),
+            },
+        }
     }
 
     /// Waits for the initial `Ready` message within `timeout`.
@@ -616,15 +850,15 @@ impl CodexRunner {
         }
     }
 
-    fn workspace_string(&self) -> String {
-        self.workspace.to_string_lossy().into_owned()
+    fn workspace_string(&self) -> &str {
+        &self.workspace_protocol
     }
 
     /// Initializes a thread on the server.
     pub fn initialize_thread(&mut self, thread_id: ThreadId) -> Result<(), CodexError> {
         self.send(OutboundMessage::Initialize {
             thread_id,
-            workspace: self.workspace_string(),
+            workspace: self.workspace_string().to_string(),
         })
     }
 
@@ -633,7 +867,7 @@ impl CodexRunner {
         self.send(OutboundMessage::StartTurn {
             thread_id,
             turn_id,
-            workspace: self.workspace_string(),
+            workspace: self.workspace_string().to_string(),
         })
     }
 
@@ -647,7 +881,7 @@ impl CodexRunner {
         self.send(OutboundMessage::UserInput {
             thread_id,
             turn_id,
-            workspace: self.workspace_string(),
+            workspace: self.workspace_string().to_string(),
             input,
         })
     }
@@ -703,10 +937,12 @@ impl CodexRunner {
 
     /// Runs a complete turn: initialize, start, input, wait for completion.
     ///
-    /// The deadline covers outbound writes, approval responses, and inbound
-    /// reads. Unrelated completion messages are retained but do not finish
-    /// the turn. Server errors return a typed `MessageError`. Tool approval
-    /// requests are answered according to the tool allowlist.
+    /// The deadline covers outbound writes and inbound reads. Unrelated
+    /// completion messages are retained but do not finish the turn. Approval
+    /// requests are recorded without an automatic decision, and server errors
+    /// return a typed `MessageError` after the child session is stopped. Any
+    /// error stops the supervised child so a later call cannot overlap an
+    /// unfinished turn.
     pub fn run_turn(
         &mut self,
         thread_id: ThreadId,
@@ -714,19 +950,39 @@ impl CodexRunner {
         input: &str,
         timeout: Duration,
     ) -> Result<TurnResult, CodexError> {
+        self.run_turn_with_limit(
+            thread_id,
+            turn_id,
+            input,
+            timeout,
+            MAX_TURN_TRANSCRIPT_BYTES,
+        )
+    }
+
+    fn run_turn_with_limit(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        input: &str,
+        timeout: Duration,
+        transcript_limit: usize,
+    ) -> Result<TurnResult, CodexError> {
         if self.cancelled {
             return Err(CodexError::Cancelled);
         }
         self.active_turn = Some((thread_id, turn_id));
-        let result = self.run_turn_until(thread_id, turn_id, input, deadline_from(timeout));
+        let result = self.run_turn_until(
+            thread_id,
+            turn_id,
+            input,
+            deadline_from(timeout),
+            transcript_limit,
+        );
         self.active_turn = None;
-        if matches!(
-            result,
-            Err(CodexError::Timeout { .. } | CodexError::Cancelled)
-        ) {
-            self.terminate_child();
+        match result {
+            Ok(turn) => Ok(turn),
+            Err(error) => Err(self.terminate_with_error(error)),
         }
-        result
     }
 
     fn run_turn_until(
@@ -735,8 +991,9 @@ impl CodexRunner {
         turn_id: TurnId,
         input: &str,
         deadline: Instant,
+        transcript_limit: usize,
     ) -> Result<TurnResult, CodexError> {
-        let workspace = self.workspace_string();
+        let workspace = self.workspace_string().to_string();
         self.send_until(
             OutboundMessage::Initialize {
                 thread_id,
@@ -766,17 +1023,21 @@ impl CodexRunner {
         )?;
 
         let mut messages = Vec::new();
+        let mut retained_bytes = 0usize;
         loop {
-            match self.receive_until(deadline, "run_turn")? {
+            let message = self.receive_until(deadline, "run_turn")?;
+            match message {
                 InboundMessage::TurnCompleted {
                     thread_id: completed_thread,
                     turn_id: completed_turn,
                 } => {
                     let matched = completed_thread == thread_id && completed_turn == turn_id;
-                    messages.push(InboundMessage::TurnCompleted {
+                    let completed = InboundMessage::TurnCompleted {
                         thread_id: completed_thread,
                         turn_id: completed_turn,
-                    });
+                    };
+                    note_transcript_message(&mut retained_bytes, transcript_limit, &completed)?;
+                    messages.push(completed);
                     if matched {
                         return Ok(TurnResult {
                             thread_id,
@@ -791,68 +1052,46 @@ impl CodexRunner {
                     tool_call_id,
                     tool,
                 } => {
-                    let supported = Self::is_tool_supported(&tool);
-                    let matches_current = request_thread == thread_id && request_turn == turn_id;
-                    messages.push(InboundMessage::ApprovalRequested {
+                    let request = InboundMessage::ApprovalRequested {
                         thread_id: request_thread,
                         turn_id: request_turn,
-                        tool_call_id: tool_call_id.clone(),
-                        tool: tool.clone(),
-                    });
-                    if matches_current {
+                        tool_call_id,
+                        tool,
+                    };
+                    note_transcript_message(&mut retained_bytes, transcript_limit, &request)?;
+                    if request_thread == thread_id && request_turn == turn_id {
                         self.telemetry.push(TelemetryEvent::ApprovalRequested);
-                        if supported {
-                            self.send_until(
-                                OutboundMessage::ApproveTool {
-                                    thread_id: request_thread,
-                                    turn_id: request_turn,
-                                    tool_call_id,
-                                },
-                                deadline,
-                                "run_turn",
-                            )?;
-                        } else {
-                            self.telemetry.push(TelemetryEvent::UnsupportedToolBlocked);
-                            self.send_until(
-                                OutboundMessage::RejectTool {
-                                    thread_id: request_thread,
-                                    turn_id: request_turn,
-                                    tool_call_id,
-                                },
-                                deadline,
-                                "run_turn",
-                            )?;
-                        }
                     }
+                    messages.push(request);
                 }
                 InboundMessage::Error { message } => {
                     return Err(CodexError::MessageError {
                         source: format!("server error: {message}"),
                     });
                 }
-                other => messages.push(other),
+                other => {
+                    note_transcript_message(&mut retained_bytes, transcript_limit, &other)?;
+                    messages.push(other);
+                }
             }
         }
     }
 
-    fn terminate_child(&mut self) {
-        self.writer_tx = None;
-        if let Some(mut child) = self.child.take() {
-            terminate_child_process(&mut child);
-        }
-        self.reader_rx = None;
-        if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.writer_thread.take() {
-            let _ = handle.join();
-        }
+    fn terminate_child(&mut self) -> Result<Option<ExitStatus>, String> {
+        terminate_resources(
+            &mut self.child,
+            &self.shutdown,
+            &mut self.writer_tx,
+            &mut self.reader_rx,
+            &mut self.reader_thread,
+            &mut self.writer_thread,
+        )
     }
 }
 
 impl Drop for CodexRunner {
     fn drop(&mut self) {
-        self.terminate_child();
+        let _ = self.terminate_child();
     }
 }
 
@@ -862,77 +1101,231 @@ fn deadline_from(timeout: Duration) -> Instant {
         .unwrap_or_else(Instant::now)
 }
 
-fn terminate_child_process(child: &mut Child) {
-    let pid = child.id();
-    if !crate::process::kill_process_group(pid) {
-        let _ = child.kill();
+fn start_io_error(context: &str, error: io::Error) -> CodexError {
+    CodexError::StartError {
+        source: format!("{context}: {error}"),
     }
-    let _ = child.wait();
 }
 
-fn writer_loop(mut stdin: ChildStdin, rx: mpsc::Receiver<WriterRequest>) {
-    while let Ok(WriterRequest::Line { line, done }) = rx.recv() {
-        let result = writeln!(stdin, "{line}")
-            .and_then(|_| stdin.flush())
-            .map_err(|e| e.to_string());
+fn start_error_with_cleanup(
+    message: String,
+    cleanup: Result<Option<ExitStatus>, String>,
+) -> CodexError {
+    match cleanup {
+        Ok(_) => CodexError::StartError { source: message },
+        Err(cleanup_error) => CodexError::StartError {
+            source: format!("{message}; cleanup failed: {cleanup_error}"),
+        },
+    }
+}
+
+fn configure_io_stream(stream: &UnixStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(IO_POLL_INTERVAL))?;
+    stream.set_write_timeout(Some(IO_POLL_INTERVAL))?;
+    Ok(())
+}
+
+fn inbound_message_bytes(message: &InboundMessage) -> usize {
+    let heap_bytes = match message {
+        InboundMessage::Ready { version } => version.len(),
+        InboundMessage::TurnStarted { .. } | InboundMessage::TurnCompleted { .. } => 0,
+        InboundMessage::ApprovalRequested {
+            tool_call_id, tool, ..
+        } => tool_call_id.len().saturating_add(tool.len()),
+        InboundMessage::Telemetry { event } => event.len(),
+        InboundMessage::Error { message } => message.len(),
+    };
+    std::mem::size_of::<InboundMessage>().saturating_add(heap_bytes)
+}
+
+fn note_transcript_message(
+    retained_bytes: &mut usize,
+    limit: usize,
+    message: &InboundMessage,
+) -> Result<(), CodexError> {
+    let next = retained_bytes.saturating_add(inbound_message_bytes(message));
+    if next > limit {
+        return Err(CodexError::MessageError {
+            source: format!("turn transcript exceeds {limit} bytes"),
+        });
+    }
+    *retained_bytes = next;
+    Ok(())
+}
+
+fn writer_loop(
+    mut stdin: UnixStream,
+    rx: mpsc::Receiver<WriterRequest>,
+    shutdown: Arc<AtomicBool>,
+) {
+    while !shutdown.load(Ordering::Relaxed) {
+        let request = match rx.recv_timeout(IO_POLL_INTERVAL) {
+            Ok(request) => request,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let WriterRequest::Line { line, done } = request;
+        let result = write_line_interruptible(&mut stdin, &line, &shutdown);
         let failed = result.is_err();
         let _ = done.send(result);
-        if failed {
+        if failed || shutdown.load(Ordering::Relaxed) {
             break;
         }
     }
 }
 
-fn reader_loop(stdout: ChildStdout, tx: mpsc::SyncSender<ReaderEvent>) {
-    let mut reader = BufReader::new(stdout);
+fn write_line_interruptible(
+    stream: &mut UnixStream,
+    line: &str,
+    shutdown: &AtomicBool,
+) -> Result<(), String> {
+    write_all_interruptible(stream, line.as_bytes(), shutdown)?;
+    write_all_interruptible(stream, b"\n", shutdown)
+}
+
+fn write_all_interruptible(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    shutdown: &AtomicBool,
+) -> Result<(), String> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        if shutdown.load(Ordering::Relaxed) {
+            return Err("stdin writer shut down".to_string());
+        }
+        match stream.write(&bytes[offset..]) {
+            Ok(0) => return Err("stdin write returned zero bytes".to_string()),
+            Ok(written) => offset += written,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn reader_loop(stdout: UnixStream, tx: mpsc::SyncSender<ReaderEvent>, shutdown: Arc<AtomicBool>) {
+    let mut reader = InterruptibleLineReader::new(stdout, MAX_INBOUND_LINE_BYTES);
     loop {
-        match read_bounded_line(&mut reader, MAX_INBOUND_LINE_BYTES) {
-            Ok(None) => {
-                let _ = tx.send(ReaderEvent::Eof);
+        match reader.next_line(&shutdown) {
+            LineRead::Shutdown => break,
+            LineRead::Eof => {
+                if !shutdown.load(Ordering::Relaxed) {
+                    let _ = tx.send(ReaderEvent::Eof);
+                }
                 break;
             }
-            Ok(Some(bytes)) => {
+            LineRead::Error(source) => {
+                if !shutdown.load(Ordering::Relaxed) {
+                    let _ = tx.send(ReaderEvent::IoError(source));
+                }
+                break;
+            }
+            LineRead::Line(bytes) => {
                 let line = match String::from_utf8(bytes) {
                     Ok(line) => line,
-                    Err(e) => {
-                        let _ = tx.send(ReaderEvent::IoError(format!(
-                            "invalid UTF-8 from child: {e}"
-                        )));
+                    Err(error) => {
+                        if !shutdown.load(Ordering::Relaxed) {
+                            let _ = tx.send(ReaderEvent::IoError(format!(
+                                "invalid UTF-8 from child: {error}"
+                            )));
+                        }
                         break;
                     }
                 };
                 let trimmed = line.trim_end();
-                if !trimmed.is_empty() && tx.send(ReaderEvent::Line(trimmed.to_string())).is_err() {
+                if !trimmed.is_empty()
+                    && !shutdown.load(Ordering::Relaxed)
+                    && tx.send(ReaderEvent::Line(trimmed.to_string())).is_err()
+                {
                     break;
                 }
-            }
-            Err(e) => {
-                let _ = tx.send(ReaderEvent::IoError(e.to_string()));
-                break;
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
             }
         }
     }
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Ok(if line.is_empty() { None } else { Some(line) });
+enum LineRead {
+    Line(Vec<u8>),
+    Eof,
+    Shutdown,
+    Error(String),
+}
+
+struct InterruptibleLineReader {
+    stream: UnixStream,
+    buffered: Vec<u8>,
+    start: usize,
+    limit: usize,
+}
+
+impl InterruptibleLineReader {
+    fn new(stream: UnixStream, limit: usize) -> Self {
+        Self {
+            stream,
+            buffered: Vec::new(),
+            start: 0,
+            limit,
         }
-        let newline = available.iter().position(|&byte| byte == b'\n');
-        let chunk_len = newline.map_or(available.len(), |position| position + 1);
-        if line.len() + chunk_len > limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("inbound line exceeds {limit} bytes"),
-            ));
-        }
-        line.extend_from_slice(&available[..chunk_len]);
-        reader.consume(chunk_len);
-        if newline.is_some() {
-            return Ok(Some(line));
+    }
+
+    fn next_line(&mut self, shutdown: &AtomicBool) -> LineRead {
+        let mut line = Vec::new();
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
+                return LineRead::Shutdown;
+            }
+            if self.start < self.buffered.len() {
+                let available = &self.buffered[self.start..];
+                let (take, complete) = match available.iter().position(|&byte| byte == b'\n') {
+                    Some(position) => (position + 1, true),
+                    None => (available.len(), false),
+                };
+                if line.len().saturating_add(take) > self.limit {
+                    return LineRead::Error(format!("inbound line exceeds {} bytes", self.limit));
+                }
+                line.extend_from_slice(&available[..take]);
+                self.start += take;
+                if self.start == self.buffered.len() {
+                    self.buffered.clear();
+                    self.start = 0;
+                }
+                if complete {
+                    return LineRead::Line(line);
+                }
+                continue;
+            }
+            let mut chunk = [0u8; 8192];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    return if line.is_empty() {
+                        LineRead::Eof
+                    } else {
+                        LineRead::Line(line)
+                    };
+                }
+                Ok(count) => self.buffered.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return LineRead::Error(error.to_string()),
+            }
         }
     }
 }
@@ -982,6 +1375,7 @@ pub fn is_secret_key(key: &str) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
 
     fn idle_runner(cancelled: bool) -> CodexRunner {
         CodexRunner {
@@ -990,9 +1384,10 @@ mod tests {
             reader_rx: None,
             reader_thread: None,
             writer_thread: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
             telemetry: Vec::new(),
             cancelled,
-            workspace: PathBuf::new(),
+            workspace_protocol: String::new(),
             active_turn: None,
         }
     }
@@ -1005,6 +1400,45 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp workspace");
         dir
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if path.exists() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        path.exists()
+    }
+
+    fn read_pid_file(path: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(text) = fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pid file was not populated: {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !crate::process::process_is_running(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        !crate::process::process_is_running(pid)
     }
 
     #[test]
@@ -1170,6 +1604,29 @@ sleep 0.2
     }
 
     #[test]
+    fn start_rejects_non_utf8_workspace_before_spawning() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let workspace = root
+            .path()
+            .join(std::ffi::OsString::from_vec(vec![b'w', 0xff]));
+        fs::create_dir(&workspace).expect("create non-UTF-8 workspace");
+        let result = CodexRunner::start(
+            "sh",
+            &[
+                "-c",
+                "printf '{\"type\":\"ready\",\"version\":\"1.0.0\"}\n'",
+            ],
+            &workspace,
+            Duration::from_millis(200),
+        );
+        assert!(matches!(
+            result,
+            Err(CodexError::StartError { source }) if source.contains("UTF-8")
+        ));
+    }
+
+    #[test]
     fn start_reports_missing_executable() {
         let workspace = temp_workspace("missing-exec");
         let result = CodexRunner::start(
@@ -1196,17 +1653,26 @@ sleep 0.2
     }
 
     #[test]
-    fn startup_deadline_is_enforced_and_child_is_stopped() {
+    fn startup_deadline_is_enforced_and_descendant_is_stopped() {
         let workspace = temp_workspace("startup-timeout");
+        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+sleep 5
+"#;
         let start = Instant::now();
         let result = CodexRunner::start(
             "sh",
-            &["-c", "sleep 5"],
+            &["-c", script],
             &workspace,
-            Duration::from_millis(100),
+            Duration::from_millis(800),
         );
         assert!(matches!(result, Err(CodexError::Timeout { .. })));
         assert!(start.elapsed() < Duration::from_secs(2));
+        let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "descendant survived startup timeout cleanup"
+        );
         let _ = fs::remove_dir_all(&workspace);
     }
 
@@ -1269,19 +1735,15 @@ sleep 0.2
     }
 
     #[test]
-    fn run_turn_rejects_unsupported_approval_and_completes() {
-        let workspace = temp_workspace("approval-reject");
+    fn run_turn_records_approval_requests_without_deciding() {
+        let workspace = temp_workspace("approval-record");
         let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
 IFS= read -r line1
 IFS= read -r line2
 IFS= read -r line3
 printf '{"type":"approval_requested","thread_id":1,"turn_id":2,"tool_call_id":"call-1","tool":"rm"}\n'
-IFS= read -r decision
-printf '%s\n' "$decision" > decision.txt
-case "$decision" in
-  *'"RejectTool"'*) printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n';;
-  *) printf '{"type":"error","message":"expected rejection"}\n';;
-esac
+printf '{"type":"approval_requested","thread_id":1,"turn_id":2,"tool_call_id":"call-2","tool":"read"}\n'
+printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
 sleep 0.2
 "#;
         let mut runner =
@@ -1294,55 +1756,41 @@ sleep 0.2
                 "hello",
                 Duration::from_secs(2),
             )
-            .expect("turn should complete after rejection");
+            .expect("turn should complete with approval requests retained");
+        assert_eq!(result.messages.len(), 3);
         assert!(matches!(
-            result.messages.first(),
-            Some(InboundMessage::ApprovalRequested { .. })
+            result.messages[0],
+            InboundMessage::ApprovalRequested { .. }
         ));
-        let decision = fs::read_to_string(workspace.join("decision.txt")).unwrap();
-        assert!(decision.contains("RejectTool"));
-        assert!(!decision.contains("ApproveTool"));
+        assert!(matches!(
+            result.messages[1],
+            InboundMessage::ApprovalRequested { .. }
+        ));
+        assert!(
+            runner
+                .telemetry()
+                .iter()
+                .filter(|event| matches!(event, TelemetryEvent::ApprovalRequested))
+                .count()
+                == 2
+        );
+        assert!(
+            !runner
+                .telemetry()
+                .iter()
+                .any(|event| matches!(event, TelemetryEvent::UnsupportedToolBlocked))
+        );
         drop(runner);
         let _ = fs::remove_dir_all(&workspace);
     }
 
     #[test]
-    fn run_turn_approves_supported_tool_and_completes() {
-        let workspace = temp_workspace("approval-approve");
-        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
-IFS= read -r line1
-IFS= read -r line2
-IFS= read -r line3
-printf '{"type":"approval_requested","thread_id":1,"turn_id":2,"tool_call_id":"call-2","tool":"read"}\n'
-IFS= read -r decision
-printf '%s\n' "$decision" > decision.txt
-case "$decision" in
-  *'"ApproveTool"'*) printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n';;
-  *) printf '{"type":"error","message":"expected approval"}\n';;
-esac
-sleep 0.2
-"#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
-        runner
-            .run_turn(
-                ThreadId::new(1),
-                TurnId::new(2),
-                "hello",
-                Duration::from_secs(2),
-            )
-            .expect("turn should complete after approval");
-        let decision = fs::read_to_string(workspace.join("decision.txt")).unwrap();
-        assert!(decision.contains("ApproveTool"));
-        drop(runner);
-        let _ = fs::remove_dir_all(&workspace);
-    }
-
-    #[test]
-    fn run_turn_surfaces_server_error_without_waiting_for_completion() {
+    fn run_turn_surfaces_server_error_and_terminates_child() {
         let workspace = temp_workspace("server-error");
-        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+        let script = r#"echo $$ > leader.pid
+(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+printf '{"type":"ready","version":"1.0.0"}\n'
 IFS= read -r line1
 IFS= read -r line2
 IFS= read -r line3
@@ -1360,15 +1808,25 @@ sleep 5
             Duration::from_secs(2),
         );
         assert!(matches!(result, Err(CodexError::MessageError { .. })));
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
+        assert!(wait_for_process_exit(
+            descendant_pid,
+            Duration::from_secs(2)
+        ));
         drop(runner);
         let _ = fs::remove_dir_all(&workspace);
     }
 
     #[test]
-    fn run_turn_deadline_bounds_blocking_stdin_write() {
+    fn run_turn_deadline_bounds_blocking_stdin_write_and_cleans_group() {
         let workspace = temp_workspace("stdin-timeout");
-        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+        let script = r#"echo $$ > leader.pid
+(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+printf '{"type":"ready","version":"1.0.0"}\n'
 sleep 5
 "#;
         let mut runner =
@@ -1384,41 +1842,203 @@ sleep 5
         );
         assert!(matches!(result, Err(CodexError::Timeout { .. })));
         assert!(start.elapsed() < Duration::from_secs(2));
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
+        assert!(wait_for_process_exit(
+            descendant_pid,
+            Duration::from_secs(2)
+        ));
         drop(runner);
         let _ = fs::remove_dir_all(&workspace);
     }
 
     #[test]
-    fn drop_terminates_process_group_descendants() {
-        let workspace = temp_workspace("process-group");
-        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
-(sleep 0.4; echo leaked > leaked.txt) &
-sleep 5
-"#;
-        let runner = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-            .expect("mock server should start");
-        drop(runner);
-        std::thread::sleep(Duration::from_millis(700));
-        assert!(
-            !workspace.join("leaked.txt").exists(),
-            "descendant survived runner cleanup"
-        );
-        let _ = fs::remove_dir_all(&workspace);
-    }
-
-    #[test]
-    fn cancel_stops_child_and_prevents_further_operations() {
-        let workspace = temp_workspace("cancel");
-        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+    fn turn_transcript_budget_terminates_unfinished_turn() {
+        let workspace = temp_workspace("transcript-budget");
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+printf '{"type":"telemetry","event":"abc"}\n'
+printf '{"type":"telemetry","event":"def"}\n'
+printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
 sleep 5
 "#;
         let mut runner =
             CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
                 .expect("mock server should start");
+        let limit = std::mem::size_of::<InboundMessage>() * 2 + 6;
         let start = Instant::now();
-        runner.cancel();
+        let result = runner.run_turn_with_limit(
+            ThreadId::new(1),
+            TurnId::new(2),
+            "hello",
+            Duration::from_secs(2),
+            limit,
+        );
+        assert!(matches!(
+            result,
+            Err(CodexError::MessageError { source }) if source.contains("transcript")
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn transport_close_while_child_live_reports_error_and_terminates() {
+        let workspace = temp_workspace("transport-close");
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+exec 1>&-
+exec sleep 5
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        let start = Instant::now();
+        let result = runner.receive(Duration::from_secs(1));
+        assert!(matches!(
+            result,
+            Err(CodexError::MessageError { source }) if source.contains("transport closed")
+        ));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn process_exit_reports_exit_code() {
+        let workspace = temp_workspace("process-exit");
+        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+exit 7
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        let result = runner.receive(Duration::from_secs(2));
+        assert!(matches!(
+            result,
+            Err(CodexError::ProcessExited { code: Some(7) })
+        ));
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn drop_terminates_process_group_descendants_and_settles() {
+        let workspace = temp_workspace("process-group");
+        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+printf '{"type":"ready","version":"1.0.0"}\n'
+sleep 5
+"#;
+        let runner = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+            .expect("mock server should start");
+        let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert!(
+            crate::process::process_is_running(descendant_pid),
+            "descendant should be running before drop"
+        );
+        let start = Instant::now();
+        drop(runner);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "descendant survived runner drop"
+        );
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn drop_settles_while_escaped_process_holds_stdout_open() {
+        let workspace = temp_workspace("escaped-pipe");
+        let script = r#"setsid sh -c 'echo $$ > escaped.pid; exec sleep 5' &
+while [ ! -s escaped.pid ]; do sleep 0.01; done
+printf '{"type":"ready","version":"1.0.0"}\n'
+sleep 5
+"#;
+        let runner = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+            .expect("mock server should start");
+        assert!(
+            wait_for_file(&workspace.join("escaped.pid"), Duration::from_secs(2)),
+            "escaped process should start"
+        );
+        let escaped_pid = read_pid_file(&workspace.join("escaped.pid"));
+        assert!(crate::process::process_is_running(escaped_pid));
+        let start = Instant::now();
+        drop(runner);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cleanup should settle while escaped process holds stdout"
+        );
+        assert!(
+            crate::process::process_is_running(escaped_pid),
+            "escaped process should still hold stdout after drop"
+        );
+        let status = Command::new("kill")
+            .args(["-KILL", &escaped_pid.to_string()])
+            .status()
+            .expect("kill escaped process");
+        assert!(status.success());
+        assert!(wait_for_process_exit(escaped_pid, Duration::from_secs(2)));
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn writer_loop_stops_while_peer_never_reads() {
+        let (blocked, peer) = UnixStream::pair().expect("socket pair");
+        configure_io_stream(&blocked).expect("configure socket");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let handle = thread::Builder::new()
+            .name("writer-test".to_string())
+            .spawn(move || writer_loop(blocked, rx, thread_shutdown))
+            .expect("spawn writer thread");
+        let (done_tx, done_rx) = mpsc::channel();
+        tx.send(WriterRequest::Line {
+            line: "x".repeat(1_048_576),
+            done: done_tx,
+        })
+        .expect("queue writer request");
+        thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        shutdown.store(true, Ordering::SeqCst);
+        drop(tx);
+        handle.join().expect("writer thread should stop");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(done_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        drop(peer);
+    }
+
+    #[test]
+    fn cancel_stops_child_and_prevents_further_operations() {
+        let workspace = temp_workspace("cancel");
+        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+printf '{"type":"ready","version":"1.0.0"}\n'
+sleep 5
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert!(crate::process::process_is_running(descendant_pid));
+        let start = Instant::now();
+        runner.cancel().expect("cancel should clean up");
         assert!(runner.is_cancelled());
         assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "descendant survived cancellation"
+        );
         let result = runner.run_turn(
             ThreadId::new(1),
             TurnId::new(2),

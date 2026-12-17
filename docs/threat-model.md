@@ -33,10 +33,11 @@ canonical root (e.g. `../../../etc/passwd`) or a symlink pointing outside root.
   `create`/`remove`/`run_hook` re-validates that the stored root still resolves
   to itself. Workspace paths are `root.join(id)` where `id` is a plain decimal
   `TaskId` — no `..` or separator injection possible.
-- `has_symlink_in_path` walks components below the canonical root without
-  resolving them and fails closed on symlinks, out-of-root paths, and
-  unverifiable components (relative inputs resolve against the current
-  directory).
+- `has_symlink_in_path` validates the full path suffix for disallowed components
+  (`..`, root, prefixes) before consulting filesystem metadata, then walks
+  components below the canonical root without resolving them and fails closed
+  on symlinks, out-of-root paths, and unverifiable components (relative inputs
+  resolve against the current directory).
 - `create` claims the workspace leaf atomically with `create_dir`; `remove`
   and `run_hook` verify containment before acting.
 
@@ -62,7 +63,11 @@ Codex app-server or external agent child processes.
 
 **Residual risk:** Callers must not inject secrets through args/stdin; CLI
 args are visible in `/proc` on some systems — avoid passing secrets as CLI
-arguments.
+arguments. The allowlist does not inherit and remap arbitrary non-secret
+worker configuration variables: there is no per-launch environment override in
+the baseline API, so a hook or app-server that depends on a variable outside
+the allowlist must receive its non-secret configuration through another channel
+(explicit command arguments or files inside the workspace).
 
 ### T3 — Unbounded resource consumption (DoS)
 
@@ -71,20 +76,32 @@ starving the scheduler.
 
 **Mitigation:**
 - `Scheduler` enforces bounded concurrency slots (`max_slots`).
-- `WorkspaceManager::run_hook` bounds hook execution, runs the child in its
-  own process group, and kills and reaps the whole group on completion,
-  timeout, or error.
-- `CodexRunner` supervises child stdio with dedicated reader/writer threads,
-  a bounded reader queue and bounded line length, and monotonic deadlines on
-  every send, receive, startup, and turn operation. Timed-out or cancelled
-  work kills and reaps the child process group; stderr is discarded so it
-  cannot fill a pipe.
+- `WorkspaceManager::run_hook` bounds hook execution, runs the child in its own
+  process group with null stdio, observes leader exit without reaping so the
+  PID and process-group ID stay reserved, signals the whole group before
+  reaping, and supports cooperative cancellation. Group signal or reap
+  failures return typed `ProcessGroupCleanupFailed` errors instead of silently
+  claiming cleanup.
+- `CodexRunner` supervises child stdin/stdout over local sockets with bounded
+  read/write timeouts and a shared shutdown flag, so cleanup can interrupt
+  blocked I/O workers and join them even if a process outside the group still
+  holds a socket open. It applies a bounded reader queue, maximum inbound line
+  length, cumulative per-turn transcript byte budget, and monotonic deadlines
+  on every send, receive, startup, and turn operation. Timed-out, cancelled,
+  errored, or malformed exchanges terminate and reap the child process group;
+  group-signal or reap failures return typed `CleanupFailed` errors, and `kill`
+  helpers are preferred from absolute paths and bounded by a timeout. Stderr is
+  discarded so it cannot fill a pipe.
 - `RetryPolicy.max_retries` bounds retry attempts; terminal state prevents
   unbounded retries.
 - No unbounded queues or detached workers (per Rust Engineering Standard).
 
 **Residual risk:** Per-task memory limits not enforced at OS level; future
-cgroups/ulimit integration may be needed.
+cgroups/ulimit integration may be needed. Process-group signaling only reaches
+processes that remain in the child's group; a process that creates a new
+session or process group can escape termination (cleanup still reports success
+for the group it could signal, bounds shutdown of I/O workers, and does not
+claim the escaped process exited).
 
 ### T4 — Unsafe code / FFI vulnerabilities
 
@@ -149,8 +166,9 @@ task execution.
 3. **Bounded concurrency:** Slot count is fixed; no unbounded queues.
 4. **Bounded retries:** Max retries enforced; terminal state prevents loops.
 5. **Safe Rust:** `#![forbid(unsafe_code)]`; no first-party unsafe code.
-6. **Deterministic cleanup:** Child processes killed on timeout; slots released
-   on complete/fail/cancel.
+6. **Deterministic cleanup:** Child process groups are signaled before leader
+   reaping on timeout, cancellation, error, or completion; cleanup failures
+   return typed errors; slots are released on complete/fail/cancel.
 
 ## Out of Scope (Baseline)
 

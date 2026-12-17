@@ -77,21 +77,25 @@ starving the scheduler.
 **Mitigation:**
 - `Scheduler` enforces bounded concurrency slots (`max_slots`).
 - `WorkspaceManager::run_hook` bounds hook execution, runs the child in its own
-  process group with null stdio, observes leader exit without reaping so the
-  PID and process-group ID stay reserved, signals the whole group before
-  reaping, and supports cooperative cancellation. Group signal or reap
-  failures return typed `ProcessGroupCleanupFailed` errors instead of silently
-  claiming cleanup.
+  process group with null stdio, checks cancellation and readable process-state
+  observation before spawning, observes leader exit without reaping so the PID
+  and process-group ID stay reserved, signals the whole group before reaping,
+  and supports cooperative cancellation. Group signal or reap failures return
+  typed `ProcessGroupCleanupFailed` errors instead of silently claiming
+  cleanup. A hook leader may already have exited, including successfully, before
+  cleanup fails, so callers must not treat that error as proof the hook had no
+  effect or blindly replay it.
 - `CodexRunner` supervises child stdin/stdout over local sockets with bounded
   read/write timeouts and a shared shutdown flag, so cleanup can interrupt
   blocked I/O workers and join them even if a process outside the group still
   holds a socket open. It applies a bounded reader queue, maximum inbound line
   length, cumulative per-turn transcript byte budget, and monotonic deadlines
-  on every send, receive, startup, and turn operation. Timed-out, cancelled,
-  errored, or malformed exchanges terminate and reap the child process group;
-  group-signal or reap failures return typed `CleanupFailed` errors, and `kill`
-  helpers are preferred from absolute paths and bounded by a timeout. Stderr is
-  discarded so it cannot fill a pipe.
+  on every send, receive, startup, and turn operation; EOF diagnosis grace is
+  capped by the caller's remaining deadline. Timed-out, cancelled, errored, or
+  malformed exchanges terminate and reap the child process group; group-signal
+  or reap failures return typed `CleanupFailed` errors and are retained across
+  repeated cancellation, and `kill` helpers are preferred from absolute paths
+  and bounded by a timeout. Stderr is discarded so it cannot fill a pipe.
 - `RetryPolicy.max_retries` bounds retry attempts; terminal state prevents
   unbounded retries.
 - No unbounded queues or detached workers (per Rust Engineering Standard).

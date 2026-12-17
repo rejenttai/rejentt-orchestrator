@@ -325,6 +325,7 @@ pub struct CodexRunner {
     shutdown: Arc<AtomicBool>,
     telemetry: Vec<TelemetryEvent>,
     cancelled: bool,
+    cleanup_failure: Option<String>,
     workspace_protocol: String,
     active_turn: Option<(ThreadId, TurnId)>,
 }
@@ -468,6 +469,12 @@ impl CodexRunner {
             })?
             .to_string();
 
+        if let Err(error) = crate::process::ensure_process_observation() {
+            return Err(CodexError::StartError {
+                source: format!("process state observation unavailable: {error}"),
+            });
+        }
+
         let (stdin_parent, stdin_child) =
             UnixStream::pair().map_err(|error| start_io_error("stdin socket", error))?;
         let (stdout_parent, stdout_child) =
@@ -547,6 +554,7 @@ impl CodexRunner {
             shutdown: parts.shutdown,
             telemetry: vec![TelemetryEvent::Started],
             cancelled: false,
+            cleanup_failure: None,
             workspace_protocol,
             active_turn: None,
         };
@@ -566,12 +574,17 @@ impl CodexRunner {
     /// Requests cancellation and stops/reaps the supervised child process.
     ///
     /// The runner is left in a cancelled state; subsequent operations return
-    /// `CodexError::Cancelled`. Repeated calls are safe. Returns a typed
-    /// cleanup error if the process group or child could not be fully cleaned
-    /// up.
+    /// `CodexError::Cancelled`. Repeated calls are safe. A cleanup failure is
+    /// retained and reported again on later `cancel` calls rather than being
+    /// replaced by success; a successful cleanup reports `Ok(())` afterwards.
     pub fn cancel(&mut self) -> Result<(), CodexError> {
         if self.cancelled {
-            return Ok(());
+            return match self.cleanup_failure.as_deref() {
+                Some(source) => Err(CodexError::CleanupFailed {
+                    source: source.to_string(),
+                }),
+                None => Ok(()),
+            };
         }
         let mut cleanup_errors = Vec::new();
         if let Some((thread_id, turn_id)) = self.active_turn {
@@ -589,12 +602,17 @@ impl CodexRunner {
         if let Err(source) = self.terminate_child() {
             cleanup_errors.push(source);
         }
+        self.finish_cancel(cleanup_errors)
+    }
+
+    fn finish_cancel(&mut self, cleanup_errors: Vec<String>) -> Result<(), CodexError> {
         if cleanup_errors.is_empty() {
+            self.cleanup_failure = None;
             Ok(())
         } else {
-            Err(CodexError::CleanupFailed {
-                source: cleanup_errors.join("; "),
-            })
+            let source = cleanup_errors.join("; ");
+            self.cleanup_failure = Some(source.clone());
+            Err(CodexError::CleanupFailed { source })
         }
     }
 
@@ -699,7 +717,7 @@ impl CodexRunner {
                 self.parse_inbound(&line)
             }
             Ok(ReaderEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(self.transport_closed_error())
+                Err(self.transport_closed_error(deadline))
             }
             Ok(ReaderEvent::IoError(source)) => match self.terminate_child() {
                 Ok(_) => Err(CodexError::MessageError { source }),
@@ -733,25 +751,26 @@ impl CodexRunner {
         })
     }
 
-    fn child_exited_with_grace(&self) -> io::Result<bool> {
+    fn child_exited_with_grace(&self, deadline: Instant) -> io::Result<bool> {
         let Some(child) = self.child.as_ref() else {
             return Ok(true);
         };
         let pid = child.id();
-        let deadline = Instant::now() + Duration::from_millis(100);
+        let grace_deadline = deadline.min(Instant::now() + Duration::from_millis(100));
         loop {
             if crate::process::unreaped_child_exited(pid)? {
                 return Ok(true);
             }
-            if Instant::now() >= deadline {
+            let remaining = grace_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Ok(false);
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(5).min(remaining));
         }
     }
 
-    fn transport_closed_error(&mut self) -> CodexError {
-        match self.child_exited_with_grace() {
+    fn transport_closed_error(&mut self, deadline: Instant) -> CodexError {
+        match self.child_exited_with_grace(deadline) {
             Ok(true) => match self.terminate_child() {
                 Ok(Some(status)) => CodexError::ProcessExited {
                     code: status.code(),
@@ -1091,7 +1110,12 @@ impl CodexRunner {
 
 impl Drop for CodexRunner {
     fn drop(&mut self) {
-        let _ = self.terminate_child();
+        if let Err(source) = self.terminate_child() {
+            let _ = writeln!(
+                io::stderr(),
+                "codex runner cleanup failed during drop: {source}"
+            );
+        }
     }
 }
 
@@ -1387,6 +1411,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             telemetry: Vec::new(),
             cancelled,
+            cleanup_failure: None,
             workspace_protocol: String::new(),
             active_turn: None,
         }
@@ -1432,13 +1457,21 @@ mod tests {
 
     fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if !crate::process::process_is_running(pid) {
-                return true;
+        loop {
+            match crate::process::process_status(pid) {
+                Ok(
+                    crate::process::ProcessStatus::Exited | crate::process::ProcessStatus::Missing,
+                ) => {
+                    return true;
+                }
+                Ok(crate::process::ProcessStatus::Running) | Err(_) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
-            thread::sleep(Duration::from_millis(10));
         }
-        !crate::process::process_is_running(pid)
     }
 
     #[test]
@@ -1655,23 +1688,48 @@ sleep 0.2
     #[test]
     fn startup_deadline_is_enforced_and_descendant_is_stopped() {
         let workspace = temp_workspace("startup-timeout");
-        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
-while [ ! -s descendant.pid ]; do sleep 0.01; done
+        let script = r#"echo $$ > leader.pid
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
+printf started > started.txt
 sleep 5
 "#;
+        let thread_workspace = workspace.clone();
         let start = Instant::now();
-        let result = CodexRunner::start(
-            "sh",
-            &["-c", script],
-            &workspace,
-            Duration::from_millis(800),
+        let handle = thread::spawn(move || {
+            CodexRunner::start(
+                "sh",
+                &["-c", script],
+                &thread_workspace,
+                Duration::from_millis(1200),
+            )
+            .map(|_| ())
+        });
+        assert!(
+            wait_for_file(&workspace.join("started.txt"), Duration::from_secs(2)),
+            "descendant should start before startup timeout"
         );
-        assert!(matches!(result, Err(CodexError::Timeout { .. })));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the runner leader"
+        );
+        assert!(
+            crate::process::process_is_running(descendant_pid),
+            "descendant should be running before startup timeout cleanup"
+        );
+        let result = handle.join().expect("startup thread should not panic");
+        assert!(matches!(result, Err(CodexError::Timeout { .. })));
+        assert!(start.elapsed() < Duration::from_secs(3));
         assert!(
             wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
             "descendant survived startup timeout cleanup"
+        );
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "runner leader survived startup timeout cleanup"
         );
         let _ = fs::remove_dir_all(&workspace);
     }
@@ -1788,8 +1846,9 @@ sleep 0.2
     fn run_turn_surfaces_server_error_and_terminates_child() {
         let workspace = temp_workspace("server-error");
         let script = r#"echo $$ > leader.pid
-(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
-while [ ! -s descendant.pid ]; do sleep 0.01; done
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
 IFS= read -r line1
 IFS= read -r line2
@@ -1800,6 +1859,16 @@ sleep 5
         let mut runner =
             CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
                 .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the runner leader"
+        );
+        assert!(
+            crate::process::process_is_running(descendant_pid),
+            "descendant should be running before server error cleanup"
+        );
         let start = Instant::now();
         let result = runner.run_turn(
             ThreadId::new(1),
@@ -1809,8 +1878,6 @@ sleep 5
         );
         assert!(matches!(result, Err(CodexError::MessageError { .. })));
         assert!(start.elapsed() < Duration::from_secs(2));
-        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
-        let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
         assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
         assert!(wait_for_process_exit(
             descendant_pid,
@@ -1824,14 +1891,25 @@ sleep 5
     fn run_turn_deadline_bounds_blocking_stdin_write_and_cleans_group() {
         let workspace = temp_workspace("stdin-timeout");
         let script = r#"echo $$ > leader.pid
-(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
-while [ ! -s descendant.pid ]; do sleep 0.01; done
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
 sleep 5
 "#;
         let mut runner =
             CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
                 .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the runner leader"
+        );
+        assert!(
+            crate::process::process_is_running(descendant_pid),
+            "descendant should be running before blocked-write timeout cleanup"
+        );
         let large_input = "x".repeat(1_048_576);
         let start = Instant::now();
         let result = runner.run_turn(
@@ -1842,8 +1920,6 @@ sleep 5
         );
         assert!(matches!(result, Err(CodexError::Timeout { .. })));
         assert!(start.elapsed() < Duration::from_secs(2));
-        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
-        let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
         assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
         assert!(wait_for_process_exit(
             descendant_pid,
@@ -1914,6 +1990,32 @@ exec sleep 5
     }
 
     #[test]
+    fn eof_grace_is_capped_by_caller_timeout() {
+        let workspace = temp_workspace("eof-deadline");
+        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
+exec 1>&-
+exec sleep 5
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        let result = runner.receive(Duration::from_millis(5));
+        let elapsed = start.elapsed();
+        assert!(matches!(
+            result,
+            Err(CodexError::MessageError { source }) if source.contains("transport closed")
+        ));
+        assert!(
+            elapsed < Duration::from_millis(90),
+            "EOF grace should be capped by the caller timeout, took {elapsed:?}"
+        );
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
     fn process_exit_reports_exit_code() {
         let workspace = temp_workspace("process-exit");
         let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
@@ -1934,14 +2036,21 @@ exit 7
     #[test]
     fn drop_terminates_process_group_descendants_and_settles() {
         let workspace = temp_workspace("process-group");
-        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
-while [ ! -s descendant.pid ]; do sleep 0.01; done
+        let script = r#"echo $$ > leader.pid
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
 sleep 5
 "#;
         let runner = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
             .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the runner leader"
+        );
         assert!(
             crate::process::process_is_running(descendant_pid),
             "descendant should be running before drop"
@@ -1952,6 +2061,10 @@ sleep 5
         assert!(
             wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
             "descendant survived runner drop"
+        );
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "runner leader survived drop"
         );
         let _ = fs::remove_dir_all(&workspace);
     }
@@ -2021,23 +2134,35 @@ sleep 5
     #[test]
     fn cancel_stops_child_and_prevents_further_operations() {
         let workspace = temp_workspace("cancel");
-        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
-while [ ! -s descendant.pid ]; do sleep 0.01; done
+        let script = r#"echo $$ > leader.pid
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
 sleep 5
 "#;
         let mut runner =
             CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
                 .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the runner leader"
+        );
         assert!(crate::process::process_is_running(descendant_pid));
         let start = Instant::now();
         runner.cancel().expect("cancel should clean up");
         assert!(runner.is_cancelled());
+        assert!(runner.cancel().is_ok(), "repeated cancel should stay ok");
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(
             wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
             "descendant survived cancellation"
+        );
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "runner leader survived cancellation"
         );
         let result = runner.run_turn(
             ThreadId::new(1),
@@ -2047,5 +2172,47 @@ sleep 5
         );
         assert!(matches!(result, Err(CodexError::Cancelled)));
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn repeated_cancel_preserves_cleanup_failure() {
+        let mut runner = idle_runner(false);
+        runner.cancelled = true;
+        let first = runner.finish_cancel(vec!["process group signal failed".to_string()]);
+        assert!(matches!(
+            first,
+            Err(CodexError::CleanupFailed { ref source })
+                if source.contains("process group signal failed")
+        ));
+        let repeated = runner.cancel();
+        assert!(matches!(
+            repeated,
+            Err(CodexError::CleanupFailed { ref source })
+                if source.contains("process group signal failed")
+        ));
+        let result = runner.run_turn(
+            ThreadId::new(1),
+            TurnId::new(2),
+            "hello",
+            Duration::from_secs(1),
+        );
+        assert!(matches!(result, Err(CodexError::Cancelled)));
+    }
+
+    #[test]
+    fn repeated_cancel_after_success_stays_ok() {
+        let mut runner = idle_runner(true);
+        runner
+            .finish_cancel(Vec::new())
+            .expect("successful cleanup should clear failure");
+        assert!(runner.cancel().is_ok());
+        assert!(runner.cleanup_failure.is_none());
+        let result = runner.run_turn(
+            ThreadId::new(1),
+            TurnId::new(2),
+            "hello",
+            Duration::from_secs(1),
+        );
+        assert!(matches!(result, Err(CodexError::Cancelled)));
     }
 }

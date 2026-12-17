@@ -21,6 +21,9 @@ const KILL_HELPER_TIMEOUT: Duration = Duration::from_millis(500);
 /// Poll interval while waiting for the bounded `kill` helper to exit.
 const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+/// Ordered candidates for the system `kill` utility.
+const KILL_PROGRAMS: &[&str] = &["/usr/bin/kill", "/bin/kill", "kill"];
+
 /// Filters environment pairs down to the explicit worker allowlist.
 pub(crate) fn sanitized_env_from<I>(vars: I) -> Vec<(OsString, OsString)>
 where
@@ -109,10 +112,15 @@ fn run_kill_helper(program: &str, target: &str) -> io::Result<HelperOutcome> {
 /// The wait for the helper is bounded. A missing group is reported as
 /// `AlreadyExited`; helper failures are reported as `Failed` so callers do not
 /// silently treat surviving descendants as cleaned up.
+#[cfg(test)]
 pub(crate) fn kill_process_group(pid: u32) -> GroupSignalResult {
+    kill_process_group_with(pid, KILL_PROGRAMS)
+}
+
+fn kill_process_group_with(pid: u32, programs: &[&str]) -> GroupSignalResult {
     let target = format!("-{pid}");
     let mut last_spawn_error = None;
-    for program in ["/usr/bin/kill", "/bin/kill", "kill"] {
+    for program in programs.iter().copied() {
         match run_kill_helper(program, &target) {
             Ok(HelperOutcome::Exited(status, _)) if status.success() => {
                 return GroupSignalResult::Signaled;
@@ -160,9 +168,16 @@ pub(crate) struct ProcessTermination {
 /// The child handle must not have been reaped yet: an unreaped zombie keeps
 /// the PID and process-group ID reserved until the group signal is issued.
 pub(crate) fn terminate_child_process(child: &mut Child) -> ProcessTermination {
+    terminate_child_process_with_programs(child, KILL_PROGRAMS)
+}
+
+fn terminate_child_process_with_programs(
+    child: &mut Child,
+    programs: &[&str],
+) -> ProcessTermination {
     let pid = child.id();
     let mut errors = Vec::new();
-    match kill_process_group(pid) {
+    match kill_process_group_with(pid, programs) {
         GroupSignalResult::Signaled => {}
         GroupSignalResult::AlreadyExited => {
             // Confirm the leader actually exited; otherwise fall back to a
@@ -199,33 +214,91 @@ pub(crate) fn terminate_child_process(child: &mut Child) -> ProcessTermination {
 
 /// Returns true when an unreaped child has exited and is waiting to be reaped.
 ///
-/// Reads Linux `/proc/<pid>/stat` without reaping the child so that its PID
-/// and process-group ID stay reserved until the group has been signaled.
+/// Reads Linux `/proc/<pid>/stat` without decoding the executable name or
+/// reaping the child so that its PID and process-group ID stay reserved until
+/// the group has been signaled.
 pub(crate) fn unreaped_child_exited(pid: u32) -> io::Result<bool> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let after_comm = stat.rfind(')').ok_or_else(|| {
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    let state = parse_proc_stat_state(&stat)?;
+    Ok(matches!(state, b'Z' | b'X' | b'x'))
+}
+
+/// Extracts the process state byte from a raw `/proc/<pid>/stat` record.
+fn parse_proc_stat_state(stat: &[u8]) -> io::Result<u8> {
+    let after_comm = stat.iter().rposition(|&byte| byte == b')').ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "malformed /proc process stat entry",
         )
     })?;
-    let state = stat[after_comm + 1..]
-        .trim_start()
-        .chars()
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing /proc process state"))?;
-    Ok(matches!(state, 'Z' | 'X' | 'x'))
+    stat.get(after_comm + 1..)
+        .and_then(|suffix| {
+            suffix
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+                .copied()
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing /proc process state"))
 }
 
-/// Test helper: true when a process exists and has not exited or become a zombie.
+/// Verifies that Linux process-state observation is readable before spawning.
+///
+/// The supervisor uses `/proc/<pid>/stat` to observe child exit without
+/// reaping; failing closed before spawn keeps a restricted host from applying
+/// hook effects before discovering the observation prerequisite.
+pub(crate) fn ensure_process_observation() -> io::Result<()> {
+    unreaped_child_exited(std::process::id()).map(|_| ())
+}
+
+/// Test helper classification for a process PID.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessStatus {
+    /// The process exists and has not exited.
+    Running,
+    /// The process exists as an unreaped exit or zombie.
+    Exited,
+    /// The process no longer exists on the host.
+    Missing,
+}
+
+/// Test helper: returns the observed process status, distinguishing a missing
+/// process from an observation error.
+#[cfg(test)]
+pub(crate) fn process_status(pid: u32) -> io::Result<ProcessStatus> {
+    match unreaped_child_exited(pid) {
+        Ok(true) => Ok(ProcessStatus::Exited),
+        Ok(false) => Ok(ProcessStatus::Running),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ProcessStatus::Missing),
+        Err(error) => Err(error),
+    }
+}
+
+/// Test helper: true only when the process is confirmed present and running.
 #[cfg(test)]
 pub(crate) fn process_is_running(pid: u32) -> bool {
-    matches!(unreaped_child_exited(pid), Ok(false))
+    matches!(process_status(pid), Ok(ProcessStatus::Running))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+
+    fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match process_status(pid) {
+                Ok(ProcessStatus::Exited | ProcessStatus::Missing) => return true,
+                Ok(ProcessStatus::Running) | Err(_) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
 
     #[test]
     fn sanitized_env_from_keeps_allowlist_and_drops_secrets() {
@@ -310,7 +383,24 @@ mod tests {
         let termination = terminate_child_process(&mut child);
         assert_eq!(termination.cleanup_error, None);
         assert_eq!(termination.status.and_then(|status| status.code()), Some(7));
-        assert!(!process_is_running(pid));
+        assert!(matches!(
+            process_status(pid),
+            Ok(ProcessStatus::Exited | ProcessStatus::Missing)
+        ));
+    }
+
+    #[test]
+    fn proc_stat_state_parses_non_utf8_comm_and_parentheses() {
+        assert_eq!(
+            parse_proc_stat_state(b"1234 (bad\xffname) Z 1 2 3").expect("state"),
+            b'Z'
+        );
+        assert_eq!(
+            parse_proc_stat_state(b"1234 (name with ) paren) R 1 2 3").expect("state"),
+            b'R'
+        );
+        assert!(parse_proc_stat_state(b"1234 (unterminated").is_err());
+        assert!(parse_proc_stat_state(b"1234 (name) ").is_err());
     }
 
     #[test]
@@ -318,6 +408,53 @@ mod tests {
         assert_eq!(
             kill_process_group(4_000_000_000),
             GroupSignalResult::AlreadyExited
+        );
+    }
+
+    #[test]
+    fn helper_launch_failure_is_reported_and_leader_reaped() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "(exec sleep 5) &\ndescendant=$!\nprintf '%s\\n' \"$descendant\"\nprintf started > started.txt\nsleep 5\n",
+            ])
+            .stdout(Stdio::piped());
+        let workdir = tempfile::tempdir().expect("temp workdir");
+        command.current_dir(workdir.path());
+        start_process_group(&mut command);
+        let mut child = command.spawn().expect("shell should spawn");
+        let child_pid = child.id();
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("descendant pid line");
+        let descendant_pid: u32 = line.trim().parse().expect("numeric descendant pid");
+        assert_ne!(child_pid, descendant_pid);
+        assert!(
+            process_is_running(descendant_pid),
+            "descendant should be running before cleanup"
+        );
+
+        let termination =
+            terminate_child_process_with_programs(&mut child, &["/nonexistent/orc-kill-helper"]);
+        assert!(termination.status.is_some(), "leader should be reaped");
+        let cleanup_error = termination
+            .cleanup_error
+            .expect("helper launch failure must be reported");
+        assert!(
+            cleanup_error.contains("process group signal failed")
+                && cleanup_error.contains("kill utility not found"),
+            "unexpected cleanup error: {cleanup_error}"
+        );
+        assert!(
+            process_is_running(descendant_pid),
+            "failed group signaling leaves same-group descendants running"
+        );
+
+        assert_eq!(kill_process_group(child_pid), GroupSignalResult::Signaled);
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "test cleanup should stop descendant"
         );
     }
 }

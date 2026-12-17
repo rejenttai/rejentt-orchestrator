@@ -76,10 +76,20 @@ pub enum WorkspaceError {
         command: String,
     },
     /// Hook process-group cleanup failed.
+    ///
+    /// The hook leader may already have exited, including successfully, before
+    /// cleanup failed. Callers must not treat this error as evidence that the
+    /// hook had no effect or blindly replay non-idempotent hooks; descendants
+    /// in the process group may still be running.
     ProcessGroupCleanupFailed {
         /// The command whose process group could not be cleaned up.
         command: String,
         /// Underlying cleanup failure details.
+        source: String,
+    },
+    /// Linux process-state observation required for supervision is unavailable.
+    ProcessObservationUnavailable {
+        /// Underlying observation failure details.
         source: String,
     },
 }
@@ -121,6 +131,9 @@ impl std::fmt::Display for WorkspaceError {
                     f,
                     "hook process-group cleanup failed for {command}: {source}"
                 )
+            }
+            WorkspaceError::ProcessObservationUnavailable { source } => {
+                write!(f, "process state observation unavailable: {source}")
             }
         }
     }
@@ -307,8 +320,10 @@ impl WorkspaceManager {
     }
 
     /// Runs a workspace hook like [`WorkspaceManager::run_hook`], checking
-    /// `cancel` between bounded polling intervals. Cancellation terminates the
-    /// hook's process group and returns [`WorkspaceError::HookCancelled`].
+    /// `cancel` before spawning and between bounded polling intervals.
+    /// Cancellation terminates the hook's process group and returns
+    /// [`WorkspaceError::HookCancelled`]; an already-set flag avoids starting
+    /// the hook at all.
     pub fn run_hook_cancellable(
         &self,
         id: WorkspaceId,
@@ -326,6 +341,18 @@ impl WorkspaceManager {
 
         if has_symlink_in_path(&self.root, &dir) {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(WorkspaceError::HookCancelled {
+                command: command.to_string(),
+            });
+        }
+
+        if let Err(source) = crate::process::ensure_process_observation() {
+            return Err(WorkspaceError::ProcessObservationUnavailable {
+                source: source.to_string(),
+            });
         }
 
         let mut process = Command::new(command);
@@ -457,13 +484,21 @@ mod tests {
 
     fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if !crate::process::process_is_running(pid) {
-                return true;
+        loop {
+            match crate::process::process_status(pid) {
+                Ok(
+                    crate::process::ProcessStatus::Exited | crate::process::ProcessStatus::Missing,
+                ) => {
+                    return true;
+                }
+                Ok(crate::process::ProcessStatus::Running) | Err(_) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
-            thread::sleep(Duration::from_millis(10));
         }
-        !crate::process::process_is_running(pid)
     }
 
     #[test]
@@ -669,13 +704,37 @@ mod tests {
     }
 
     #[test]
+    fn hook_already_cancelled_does_not_spawn() {
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path()).unwrap();
+        let id = WorkspaceId::new(1);
+        let dir = manager.create(id).unwrap();
+        let cancel = AtomicBool::new(true);
+
+        let result = manager.run_hook_cancellable(
+            id,
+            "/bin/sh",
+            &["-c", "echo ran > marker.txt"],
+            Duration::from_secs(1),
+            &cancel,
+        );
+        assert!(matches!(result, Err(WorkspaceError::HookCancelled { .. })));
+        assert!(
+            !dir.join("marker.txt").exists(),
+            "already-cancelled hook should not spawn"
+        );
+    }
+
+    #[test]
     fn hook_timeout_terminates_process_group_descendants() {
         let root = tempfile::tempdir().expect("temp root fixture");
         let manager = WorkspaceManager::new(root.path()).unwrap();
         let id = WorkspaceId::new(1);
         let dir = manager.create(id).unwrap();
-        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
-while [ ! -s descendant.pid ]; do sleep 0.01; done
+        let script = r#"echo $$ > leader.pid
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
 printf started > started.txt
 sleep 5
 "#;
@@ -688,7 +747,12 @@ sleep 5
             wait_for_file(&dir.join("started.txt"), Duration::from_secs(2)),
             "hook descendant should start before timeout"
         );
+        let leader_pid = read_pid_file(&dir.join("leader.pid"));
         let descendant_pid = read_pid_file(&dir.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the hook leader"
+        );
         assert!(
             crate::process::process_is_running(descendant_pid),
             "descendant should be running before hook timeout"
@@ -700,6 +764,10 @@ sleep 5
             wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
             "descendant survived hook timeout"
         );
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "hook leader survived timeout cleanup"
+        );
     }
 
     #[test]
@@ -708,8 +776,10 @@ sleep 5
         let manager = WorkspaceManager::new(root.path()).unwrap();
         let id = WorkspaceId::new(1);
         let dir = manager.create(id).unwrap();
-        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
-while [ ! -s descendant.pid ]; do sleep 0.01; done
+        let script = r#"echo $$ > leader.pid
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
 printf started > started.txt
 sleep 5
 "#;
@@ -730,7 +800,12 @@ sleep 5
             wait_for_file(&dir.join("started.txt"), Duration::from_secs(2)),
             "hook descendant should start before cancellation"
         );
+        let leader_pid = read_pid_file(&dir.join("leader.pid"));
         let descendant_pid = read_pid_file(&dir.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the hook leader"
+        );
         assert!(
             crate::process::process_is_running(descendant_pid),
             "descendant should be running before cancellation"
@@ -743,6 +818,10 @@ sleep 5
             wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
             "descendant survived hook cancellation"
         );
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "hook leader survived cancellation cleanup"
+        );
     }
 
     #[test]
@@ -751,15 +830,22 @@ sleep 5
         let manager = WorkspaceManager::new(root.path()).unwrap();
         let id = WorkspaceId::new(1);
         let dir = manager.create(id).unwrap();
-        let script = r#"(printf '%s\n' "$$" > descendant.pid; exec sleep 5) &
-while [ ! -s descendant.pid ]; do sleep 0.01; done
+        let script = r#"echo $$ > leader.pid
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
 exit 0
 "#;
 
         manager
             .run_hook(id, "/bin/sh", &["-c", script], Duration::from_secs(3))
             .expect("hook should complete");
+        let leader_pid = read_pid_file(&dir.join("leader.pid"));
         let descendant_pid = read_pid_file(&dir.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the hook leader"
+        );
         assert!(
             wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
             "descendant survived hook completion"

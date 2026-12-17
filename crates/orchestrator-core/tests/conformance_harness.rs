@@ -7,7 +7,7 @@
 //! Safe Rust by default; all external inputs produce typed errors.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 /// Pinned reference commit for conformance.
@@ -240,13 +240,8 @@ pub fn normalize_trace(raw: Vec<TraceEvent>) -> Result<Vec<TraceEvent>, Conforma
         }
     }
 
-    // Sort by (task_id, turn_id, seq) for deterministic ordering
-    normalized.sort_by(|a, b| {
-        a.task_id
-            .cmp(&b.task_id)
-            .then_with(|| a.turn_id.cmp(&b.turn_id))
-            .then_with(|| a.seq.cmp(&b.seq))
-    });
+    // Sort by (task_id, seq) so per-task causal order is preserved across turns
+    normalized.sort_by(|a, b| a.task_id.cmp(&b.task_id).then_with(|| a.seq.cmp(&b.seq)));
 
     // Re-sequence after sorting
     for (i, event) in normalized.iter_mut().enumerate() {
@@ -292,79 +287,107 @@ pub fn compare_traces(
     reference: Vec<TraceEvent>,
     approved_deviations: &[String],
 ) -> Result<DifferentialResult, ConformanceError> {
-    type StreamKey = (u64, Option<u64>);
-
-    // Group events into ordered causal streams keyed by (task_id, turn_id).
-    let mut product_streams: std::collections::BTreeMap<StreamKey, Vec<TraceEvent>> =
-        std::collections::BTreeMap::new();
+    // Group events into ordered per-task streams. Turn identity is compared as
+    // event data so causal ordering is preserved across turn boundaries.
+    let mut product_streams: BTreeMap<u64, Vec<TraceEvent>> = BTreeMap::new();
     for event in product {
         product_streams
-            .entry((event.task_id, event.turn_id))
+            .entry(event.task_id)
             .or_default()
             .push(event);
     }
-    let mut reference_streams: std::collections::BTreeMap<StreamKey, Vec<TraceEvent>> =
-        std::collections::BTreeMap::new();
+    let mut reference_streams: BTreeMap<u64, Vec<TraceEvent>> = BTreeMap::new();
     for event in reference {
         reference_streams
-            .entry((event.task_id, event.turn_id))
+            .entry(event.task_id)
             .or_default()
             .push(event);
     }
 
-    let mut stream_keys: Vec<StreamKey> = product_streams
+    let mut task_ids: Vec<u64> = product_streams
         .keys()
         .chain(reference_streams.keys())
         .copied()
         .collect();
-    stream_keys.sort_unstable();
-    stream_keys.dedup();
+    task_ids.sort_unstable();
+    task_ids.dedup();
 
     let mut extra_events = Vec::new();
     let mut missing_events = Vec::new();
     let mut mismatched_events = Vec::new();
     let mut matched = 0usize;
 
-    for key in stream_keys {
-        let product_events = product_streams.remove(&key).unwrap_or_default();
-        let reference_events = reference_streams.remove(&key).unwrap_or_default();
-        let common = product_events.len().min(reference_events.len());
+    for task_id in task_ids {
+        let product_events = product_streams.remove(&task_id).unwrap_or_default();
+        let reference_events = reference_streams.remove(&task_id).unwrap_or_default();
+        let n = product_events.len();
+        let m = reference_events.len();
 
-        for i in 0..common {
-            let prod_event = &product_events[i];
-            let ref_event = &reference_events[i];
-            if prod_event.kind != ref_event.kind {
-                mismatched_events.push(MismatchDetail {
-                    product_seq: prod_event.seq,
-                    reference_seq: ref_event.seq,
-                    kind: prod_event.kind.clone(),
-                    field: "kind".to_string(),
-                    product_value: serde_json::Value::String(prod_event.kind.clone()),
-                    reference_value: serde_json::Value::String(ref_event.kind.clone()),
-                });
-            } else if !payloads_equivalent(
-                &prod_event.payload,
-                &ref_event.payload,
-                approved_deviations,
-            ) {
-                mismatched_events.push(MismatchDetail {
-                    product_seq: prod_event.seq,
-                    reference_seq: ref_event.seq,
-                    kind: prod_event.kind.clone(),
-                    field: "payload".to_string(),
-                    product_value: prod_event.payload.clone(),
-                    reference_value: ref_event.payload.clone(),
-                });
-            } else {
-                matched += 1;
+        // Order-preserving LCS alignment on event kind.
+        let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            let mut j = m;
+            while j > 0 {
+                j -= 1;
+                lcs[i][j] = if product_events[i].kind == reference_events[j].kind {
+                    1 + lcs[i + 1][j + 1]
+                } else {
+                    lcs[i + 1][j].max(lcs[i][j + 1])
+                };
             }
         }
 
-        for event in &product_events[common..] {
-            extra_events.push(event.clone());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n && j < m {
+            if product_events[i].kind == reference_events[j].kind
+                && lcs[i][j] == 1 + lcs[i + 1][j + 1]
+            {
+                let prod_event = &product_events[i];
+                let ref_event = &reference_events[j];
+                if prod_event.turn_id != ref_event.turn_id {
+                    mismatched_events.push(MismatchDetail {
+                        product_seq: prod_event.seq,
+                        reference_seq: ref_event.seq,
+                        kind: prod_event.kind.clone(),
+                        field: "turn_id".to_string(),
+                        product_value: serde_json::json!(prod_event.turn_id),
+                        reference_value: serde_json::json!(ref_event.turn_id),
+                    });
+                } else if !payloads_equivalent(
+                    &prod_event.payload,
+                    &ref_event.payload,
+                    approved_deviations,
+                ) {
+                    mismatched_events.push(MismatchDetail {
+                        product_seq: prod_event.seq,
+                        reference_seq: ref_event.seq,
+                        kind: prod_event.kind.clone(),
+                        field: "payload".to_string(),
+                        product_value: prod_event.payload.clone(),
+                        reference_value: ref_event.payload.clone(),
+                    });
+                } else {
+                    matched += 1;
+                }
+                i += 1;
+                j += 1;
+            } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+                extra_events.push(product_events[i].clone());
+                i += 1;
+            } else {
+                missing_events.push(reference_events[j].clone());
+                j += 1;
+            }
         }
-        for event in &reference_events[common..] {
-            missing_events.push(event.clone());
+        while i < n {
+            extra_events.push(product_events[i].clone());
+            i += 1;
+        }
+        while j < m {
+            missing_events.push(reference_events[j].clone());
+            j += 1;
         }
     }
 
@@ -767,8 +790,73 @@ mod tests {
 
         let result = compare_traces(product, reference, &[]).unwrap();
         assert!(!result.equivalent);
-        assert_eq!(result.summary.matched, 0);
-        assert_eq!(result.summary.mismatched, 2);
+        assert_eq!(result.summary.matched, 1);
+        assert_eq!(result.summary.extra, 1);
+        assert_eq!(result.summary.missing, 1);
+    }
+
+    #[test]
+    fn compare_traces_cross_turn_order_is_preserved() {
+        let reference_raw = vec![
+            test_event(1, "task_started", 1, None, 1),
+            test_event(2, "tool_invoked", 1, Some(1), 1),
+            test_event(3, "task_completed", 1, None, 1),
+        ];
+        let product_raw = vec![
+            test_event(1, "task_started", 1, None, 1),
+            test_event(2, "task_completed", 1, None, 1),
+            test_event(3, "tool_invoked", 1, Some(1), 1),
+        ];
+
+        let product = normalize_trace(product_raw).unwrap();
+        let reference = normalize_trace(reference_raw).unwrap();
+        assert_eq!(product[1].kind, "task_completed");
+        assert_eq!(reference[1].kind, "tool_invoked");
+
+        let result = compare_traces(product, reference, &[]).unwrap();
+        assert!(!result.equivalent);
+    }
+
+    #[test]
+    fn compare_traces_inserted_event_reports_only_extra() {
+        let product = vec![
+            test_event(1, "extra_event", 1, Some(1), 1),
+            test_event(2, "task_started", 1, Some(1), 1),
+            test_event(3, "task_completed", 1, Some(1), 1),
+        ];
+        let reference = vec![
+            test_event(1, "task_started", 1, Some(1), 1),
+            test_event(2, "task_completed", 1, Some(1), 1),
+        ];
+
+        let result = compare_traces(product, reference, &[]).unwrap();
+        assert!(!result.equivalent);
+        assert_eq!(result.summary.matched, 2);
+        assert_eq!(result.summary.extra, 1);
+        assert_eq!(result.summary.missing, 0);
+        assert_eq!(result.summary.mismatched, 0);
+        assert_eq!(result.extra_events[0].kind, "extra_event");
+    }
+
+    #[test]
+    fn compare_traces_deleted_event_reports_only_missing() {
+        let product = vec![
+            test_event(1, "task_started", 1, Some(1), 1),
+            test_event(2, "task_completed", 1, Some(1), 1),
+        ];
+        let reference = vec![
+            test_event(1, "missing_event", 1, Some(1), 1),
+            test_event(2, "task_started", 1, Some(1), 1),
+            test_event(3, "task_completed", 1, Some(1), 1),
+        ];
+
+        let result = compare_traces(product, reference, &[]).unwrap();
+        assert!(!result.equivalent);
+        assert_eq!(result.summary.matched, 2);
+        assert_eq!(result.summary.extra, 0);
+        assert_eq!(result.summary.missing, 1);
+        assert_eq!(result.summary.mismatched, 0);
+        assert_eq!(result.missing_events[0].kind, "missing_event");
     }
 
     #[test]

@@ -8,8 +8,11 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod codex_cloud;
 pub mod codex_runner;
 pub mod config;
+pub mod github_gateway;
+pub mod roles;
 pub mod scheduler;
 pub mod tracker;
 pub mod workspace;

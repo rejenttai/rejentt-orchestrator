@@ -404,11 +404,34 @@ fn terminate_resources(
     reader_thread: &mut Option<thread::JoinHandle<()>>,
     writer_thread: &mut Option<thread::JoinHandle<()>>,
 ) -> Result<Option<ExitStatus>, String> {
+    terminate_resources_with(
+        child,
+        shutdown,
+        writer_tx,
+        reader_rx,
+        reader_thread,
+        writer_thread,
+        crate::process::terminate_child_process,
+    )
+}
+
+fn terminate_resources_with<F>(
+    child: &mut Option<Child>,
+    shutdown: &Arc<AtomicBool>,
+    writer_tx: &mut Option<WriterTx>,
+    reader_rx: &mut Option<ReaderRx>,
+    reader_thread: &mut Option<thread::JoinHandle<()>>,
+    writer_thread: &mut Option<thread::JoinHandle<()>>,
+    terminate_child: F,
+) -> Result<Option<ExitStatus>, String>
+where
+    F: FnOnce(&mut Child) -> crate::process::ProcessTermination,
+{
     shutdown.store(true, Ordering::SeqCst);
     *writer_tx = None;
     let mut errors = Vec::new();
     let status = if let Some(mut child) = child.take() {
-        let termination = crate::process::terminate_child_process(&mut child);
+        let termination = terminate_child(&mut child);
         if let Some(error) = termination.cleanup_error {
             errors.push(error);
         }
@@ -574,45 +597,33 @@ impl CodexRunner {
     /// Requests cancellation and stops/reaps the supervised child process.
     ///
     /// The runner is left in a cancelled state; subsequent operations return
-    /// `CodexError::Cancelled`. Repeated calls are safe. A cleanup failure is
-    /// retained and reported again on later `cancel` calls rather than being
-    /// replaced by success; a successful cleanup reports `Ok(())` afterwards.
+    /// `CodexError::Cancelled`. Repeated calls are safe. A cleanup failure
+    /// recorded by any earlier teardown path is retained and reported again on
+    /// later `cancel` calls rather than being replaced by success; successful
+    /// cleanup reports `Ok(())` afterwards.
     pub fn cancel(&mut self) -> Result<(), CodexError> {
         if self.cancelled {
-            return match self.cleanup_failure.as_deref() {
-                Some(source) => Err(CodexError::CleanupFailed {
-                    source: source.to_string(),
-                }),
-                None => Ok(()),
-            };
+            return self.cleanup_result();
         }
-        let mut cleanup_errors = Vec::new();
         if let Some((thread_id, turn_id)) = self.active_turn {
-            let result = self.send_until(
+            let _ = self.send_until(
                 OutboundMessage::CancelTurn { thread_id, turn_id },
                 deadline_from(Duration::from_millis(100)),
                 "cancel",
             );
-            if let Err(CodexError::CleanupFailed { source }) = result {
-                cleanup_errors.push(source);
-            }
         }
         self.cancelled = true;
         self.active_turn = None;
-        if let Err(source) = self.terminate_child() {
-            cleanup_errors.push(source);
-        }
-        self.finish_cancel(cleanup_errors)
+        let _ = self.terminate_child();
+        self.cleanup_result()
     }
 
-    fn finish_cancel(&mut self, cleanup_errors: Vec<String>) -> Result<(), CodexError> {
-        if cleanup_errors.is_empty() {
-            self.cleanup_failure = None;
-            Ok(())
-        } else {
-            let source = cleanup_errors.join("; ");
-            self.cleanup_failure = Some(source.clone());
-            Err(CodexError::CleanupFailed { source })
+    fn cleanup_result(&self) -> Result<(), CodexError> {
+        match self.cleanup_failure.as_deref() {
+            Some(source) => Err(CodexError::CleanupFailed {
+                source: source.to_string(),
+            }),
+            None => Ok(()),
         }
     }
 
@@ -655,30 +666,40 @@ impl CodexRunner {
             }
         };
         let (done_tx, done_rx) = mpsc::channel();
-        writer_tx
+        if writer_tx
             .send(WriterRequest::Line {
                 line,
                 done: done_tx,
             })
-            .map_err(|_| CodexError::MessageError {
+            .is_err()
+        {
+            let error = CodexError::MessageError {
                 source: "stdin writer unavailable".to_string(),
-            })?;
+            };
+            return Err(self.terminate_with_error(error));
+        }
         drop(writer_tx);
         match done_rx.recv_timeout(remaining) {
             Ok(Ok(())) => {
                 self.telemetry.push(TelemetryEvent::MessageSent);
                 Ok(())
             }
-            Ok(Err(source)) => Err(CodexError::MessageError { source }),
+            Ok(Err(source)) => {
+                let error = CodexError::MessageError { source };
+                Err(self.terminate_with_error(error))
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let error = CodexError::Timeout {
                     operation: operation.to_string(),
                 };
                 Err(self.terminate_with_error(error))
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CodexError::MessageError {
-                source: "stdin writer disconnected".to_string(),
-            }),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let error = CodexError::MessageError {
+                    source: "stdin writer disconnected".to_string(),
+                };
+                Err(self.terminate_with_error(error))
+            }
         }
     }
 
@@ -698,9 +719,10 @@ impl CodexRunner {
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(CodexError::Timeout {
+            let error = CodexError::Timeout {
                 operation: operation.to_string(),
-            });
+            };
+            return Err(self.terminate_with_error(error));
         }
         let event = {
             let receiver = self
@@ -714,7 +736,10 @@ impl CodexRunner {
         match event {
             Ok(ReaderEvent::Line(line)) => {
                 self.telemetry.push(TelemetryEvent::MessageReceived);
-                self.parse_inbound(&line)
+                match self.parse_inbound(&line) {
+                    Ok(message) => Ok(message),
+                    Err(error) => Err(self.terminate_with_error(error)),
+                }
             }
             Ok(ReaderEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(self.transport_closed_error(deadline))
@@ -737,9 +762,10 @@ impl CodexRunner {
                         Err(source) => Err(CodexError::CleanupFailed { source }),
                     }
                 } else {
-                    Err(CodexError::Timeout {
+                    let error = CodexError::Timeout {
                         operation: operation.to_string(),
-                    })
+                    };
+                    Err(self.terminate_with_error(error))
                 }
             }
         }
@@ -1096,15 +1122,47 @@ impl CodexRunner {
         }
     }
 
+    fn has_supervised_resources(&self) -> bool {
+        self.child.is_some()
+            || self.writer_tx.is_some()
+            || self.reader_rx.is_some()
+            || self.reader_thread.is_some()
+            || self.writer_thread.is_some()
+    }
+
     fn terminate_child(&mut self) -> Result<Option<ExitStatus>, String> {
-        terminate_resources(
+        self.terminate_child_with(crate::process::terminate_child_process)
+    }
+
+    fn terminate_child_with<F>(&mut self, terminate: F) -> Result<Option<ExitStatus>, String>
+    where
+        F: FnOnce(&mut Child) -> crate::process::ProcessTermination,
+    {
+        if !self.has_supervised_resources() {
+            return Ok(None);
+        }
+        match terminate_resources_with(
             &mut self.child,
             &self.shutdown,
             &mut self.writer_tx,
             &mut self.reader_rx,
             &mut self.reader_thread,
             &mut self.writer_thread,
-        )
+            terminate,
+        ) {
+            Ok(status) => {
+                self.cleanup_failure = None;
+                Ok(status)
+            }
+            Err(source) => {
+                let stored = match self.cleanup_failure.take() {
+                    Some(existing) => format!("{existing}; {source}"),
+                    None => source.clone(),
+                };
+                self.cleanup_failure = Some(stored);
+                Err(source)
+            }
+        }
     }
 }
 
@@ -1737,16 +1795,44 @@ sleep 5
     #[test]
     fn receive_deadline_is_enforced_for_partial_line() {
         let workspace = temp_workspace("receive-timeout");
-        let script = r#"printf '{"type":"ready","version":"1.0.0"}\n{"type":"turn_compl'
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n{"type":"turn_compl'
 sleep 5
 "#;
         let mut runner =
             CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
                 .expect("starting server should succeed");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let start = Instant::now();
         let result = runner.receive(Duration::from_millis(100));
         assert!(matches!(result, Err(CodexError::Timeout { .. })));
         assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "standalone receive timeout should stop the child"
+        );
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn receive_malformed_message_terminates_child() {
+        let workspace = temp_workspace("malformed");
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+printf 'not-json\n'
+sleep 5
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("starting server should succeed");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let result = runner.receive(Duration::from_secs(1));
+        assert!(matches!(result, Err(CodexError::MessageError { .. })));
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "malformed inbound message should stop the child"
+        );
         drop(runner);
         let _ = fs::remove_dir_all(&workspace);
     }
@@ -2177,19 +2263,31 @@ sleep 5
     #[test]
     fn repeated_cancel_preserves_cleanup_failure() {
         let mut runner = idle_runner(false);
-        runner.cancelled = true;
-        let first = runner.finish_cancel(vec!["process group signal failed".to_string()]);
+        let child = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .spawn()
+            .expect("spawn test child");
+        runner.child = Some(child);
+        let first = runner.terminate_child_with(|child| {
+            let _ = child.kill();
+            let status = child.wait().ok();
+            crate::process::ProcessTermination {
+                status,
+                cleanup_error: Some("simulated process group signal failure".to_string()),
+            }
+        });
         assert!(matches!(
             first,
-            Err(CodexError::CleanupFailed { ref source })
-                if source.contains("process group signal failed")
+            Err(ref source) if source.contains("simulated process group signal failure")
         ));
-        let repeated = runner.cancel();
-        assert!(matches!(
-            repeated,
-            Err(CodexError::CleanupFailed { ref source })
-                if source.contains("process group signal failed")
-        ));
+        for _ in 0..2 {
+            let repeated = runner.cancel();
+            assert!(matches!(
+                repeated,
+                Err(CodexError::CleanupFailed { ref source })
+                    if source.contains("simulated process group signal failure")
+            ));
+        }
         let result = runner.run_turn(
             ThreadId::new(1),
             TurnId::new(2),
@@ -2201,10 +2299,22 @@ sleep 5
 
     #[test]
     fn repeated_cancel_after_success_stays_ok() {
-        let mut runner = idle_runner(true);
-        runner
-            .finish_cancel(Vec::new())
-            .expect("successful cleanup should clear failure");
+        let mut runner = idle_runner(false);
+        let child = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .spawn()
+            .expect("spawn test child");
+        runner.child = Some(child);
+        let cleanup = runner.terminate_child_with(|child| {
+            let _ = child.kill();
+            let status = child.wait().ok();
+            crate::process::ProcessTermination {
+                status,
+                cleanup_error: None,
+            }
+        });
+        assert!(cleanup.is_ok());
+        assert!(runner.cancel().is_ok());
         assert!(runner.cancel().is_ok());
         assert!(runner.cleanup_failure.is_none());
         let result = runner.run_turn(

@@ -6,6 +6,8 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +22,15 @@ const KILL_HELPER_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Poll interval while waiting for the bounded `kill` helper to exit.
 const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Maximum diagnostics read from the bounded `kill` helper.
+const HELPER_DIAGNOSTIC_LIMIT: usize = 1024;
+
+/// Overall bound for reading `kill` helper diagnostics after it exits.
+const HELPER_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Bound for reaping the `kill` helper after forcing termination.
+const HELPER_REAP_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Ordered candidates for the system `kill` utility.
 const KILL_PROGRAMS: &[&str] = &["/usr/bin/kill", "/bin/kill", "kill"];
@@ -68,23 +79,19 @@ enum HelperOutcome {
 
 /// Runs the system `kill` utility with a bounded wait and captured stderr.
 fn run_kill_helper(program: &str, target: &str) -> io::Result<HelperOutcome> {
+    let (stderr_parent, stderr_child) = UnixStream::pair()?;
     let mut helper = Command::new(program)
         .args(["-KILL", "--", target])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(OwnedFd::from(stderr_child)))
         .spawn()?;
-    let mut stderr = helper
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("kill helper stderr unavailable"))?;
     let deadline = Instant::now() + KILL_HELPER_TIMEOUT;
     loop {
         match helper.try_wait() {
             Ok(Some(status)) => {
-                let mut bytes = Vec::new();
-                let _ = stderr.by_ref().take(1024).read_to_end(&mut bytes);
+                let bytes = read_helper_diagnostics(stderr_parent);
                 return Ok(HelperOutcome::Exited(
                     status,
                     String::from_utf8_lossy(&bytes).into_owned(),
@@ -92,17 +99,63 @@ fn run_kill_helper(program: &str, target: &str) -> io::Result<HelperOutcome> {
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = helper.kill();
-                    let _ = helper.wait();
+                    kill_and_reap_helper(&mut helper, HELPER_REAP_TIMEOUT);
                     return Ok(HelperOutcome::TimedOut);
                 }
                 thread::sleep(HELPER_POLL_INTERVAL);
             }
             Err(error) => {
-                let _ = helper.kill();
-                let _ = helper.wait();
+                kill_and_reap_helper(&mut helper, HELPER_REAP_TIMEOUT);
                 return Err(error);
             }
+        }
+    }
+}
+
+/// Reads bounded helper diagnostics without waiting indefinitely for EOF.
+fn read_helper_diagnostics(mut stream: UnixStream) -> Vec<u8> {
+    let deadline = Instant::now() + HELPER_DIAGNOSTIC_TIMEOUT;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 256];
+    while bytes.len() < HELPER_DIAGNOSTIC_LIMIT {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if stream
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(10))))
+            .is_err()
+        {
+            break;
+        }
+        let limit = buffer.len().min(HELPER_DIAGNOSTIC_LIMIT - bytes.len());
+        match stream.read(&mut buffer[..limit]) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    bytes
+}
+
+/// Forces the helper down and waits only for the bounded reap interval.
+fn kill_and_reap_helper(helper: &mut Child, timeout: Duration) {
+    let _ = helper.kill();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match helper.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(HELPER_POLL_INTERVAL),
+            _ => return,
         }
     }
 }
@@ -401,6 +454,23 @@ mod tests {
         );
         assert!(parse_proc_stat_state(b"1234 (unterminated").is_err());
         assert!(parse_proc_stat_state(b"1234 (name) ").is_err());
+    }
+
+    #[test]
+    fn helper_diagnostics_read_is_bounded_when_peer_stays_open() {
+        use std::io::Write;
+
+        let (parent, mut peer) = UnixStream::pair().expect("socket pair");
+        peer.write_all(b"No such process")
+            .expect("write diagnostics");
+        let start = Instant::now();
+        let bytes = read_helper_diagnostics(parent);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "diagnostic read should be bounded while peer holds the socket open"
+        );
+        assert_eq!(String::from_utf8_lossy(&bytes), "No such process");
+        drop(peer);
     }
 
     #[test]

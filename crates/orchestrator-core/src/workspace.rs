@@ -428,14 +428,17 @@ impl WorkspaceManager {
                 }
                 Err(error) => {
                     let termination = crate::process::terminate_child_process(&mut child);
-                    let mut source = format!("failed to observe hook process: {error}");
                     if let Some(cleanup_error) = termination.cleanup_error {
-                        source.push_str("; cleanup failed: ");
-                        source.push_str(&cleanup_error);
+                        return Err(WorkspaceError::ProcessGroupCleanupFailed {
+                            command: command.to_string(),
+                            source: format!(
+                                "hook observation failed: {error}; cleanup failed: {cleanup_error}"
+                            ),
+                        });
                     }
                     return Err(WorkspaceError::IoError {
                         path: PathBuf::from(command),
-                        source,
+                        source: format!("failed to observe hook process: {error}"),
                     });
                 }
             }

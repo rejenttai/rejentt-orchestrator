@@ -503,15 +503,24 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex_encode(&hasher.finalize())
 }
 
-/// Returns true when text contains `@rejentt` as a whole word.
+/// Returns true for characters that continue a GitHub username token.
+fn is_mention_continuation(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '-'
+}
+
+/// Returns true when text contains `@rejentt` as a whole mention token.
 fn contains_mention(text: &str) -> bool {
     const MENTION: &str = "@rejentt";
     text.match_indices(MENTION).any(|(start, matched)| {
-        let rest = &text[start + matched.len()..];
-        match rest.chars().next() {
-            None => true,
-            Some(ch) => !(ch.is_alphanumeric() || ch == '_'),
-        }
+        let preceded_by_word = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(is_mention_continuation);
+        let followed_by_word = text[start + matched.len()..]
+            .chars()
+            .next()
+            .is_some_and(is_mention_continuation);
+        !preceded_by_word && !followed_by_word
     })
 }
 
@@ -652,6 +661,25 @@ mod tests {
             .route_event("issue_comment", body.as_bytes())
             .unwrap();
         assert_eq!(decision, RoutingDecision::Ignore);
+    }
+
+    #[test]
+    fn route_event_requires_mention_token_boundaries() {
+        let mut gateway = GitHubGateway::new(b"secret".to_vec());
+        gateway.enable_extensions();
+        for comment in ["@rejentt-bot help", "email@rejentt help", "@rejentt_ help"] {
+            let body = comment_body("created", comment, "", "user");
+            let decision = gateway
+                .route_event("issue_comment", body.as_bytes())
+                .unwrap();
+            assert_eq!(decision, RoutingDecision::Ignore, "comment: {comment}");
+        }
+
+        let body = comment_body("created", "hello @rejentt, please", "", "user");
+        let decision = gateway
+            .route_event("issue_comment", body.as_bytes())
+            .unwrap();
+        assert_eq!(decision, RoutingDecision::RouteToScheduler);
     }
 
     #[test]

@@ -26,8 +26,11 @@ pub const CODEX_PROTOCOL_VERSION: &str = "1.0.0";
 /// Timeout applied to standalone outbound message writes.
 const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum accepted inbound protocol line length (bounded buffering).
+/// Maximum accepted inbound protocol line length, including its delimiter.
 const MAX_INBOUND_LINE_BYTES: usize = 1_048_576;
+
+/// Maximum number of telemetry events retained in the runner's event history.
+const MAX_TELEMETRY_EVENTS: usize = 256;
 
 /// Capacity of the supervised stdout event queue.
 const READER_QUEUE_CAPACITY: usize = 64;
@@ -124,6 +127,12 @@ pub enum CodexError {
         /// The tool name that was rejected.
         tool: String,
     },
+    /// The workspace path is quarantined while a deferred cleanup leader is
+    /// not yet confirmed exited by the shared reaper.
+    WorkspaceCleanupPending {
+        /// The workspace path whose previous cleanup is still pending.
+        workspace: String,
+    },
 }
 
 impl std::fmt::Display for CodexError {
@@ -162,6 +171,9 @@ impl std::fmt::Display for CodexError {
             }
             CodexError::UnsupportedTool { tool } => {
                 write!(f, "unsupported tool: {tool}")
+            }
+            CodexError::WorkspaceCleanupPending { workspace } => {
+                write!(f, "workspace cleanup is still pending: {workspace}")
             }
         }
     }
@@ -310,8 +322,24 @@ pub struct TurnResult {
     pub thread_id: ThreadId,
     /// The turn identifier.
     pub turn_id: TurnId,
-    /// Inbound messages received during the turn.
+    /// Inbound messages retained during the turn.
+    ///
+    /// Non-completion messages are retained until the cumulative transcript
+    /// byte budget is exhausted; the matching completion is always retained.
     pub messages: Vec<InboundMessage>,
+    /// Number of non-completion messages omitted from `messages` because the
+    /// transcript budget was exhausted or because an oversized inbound frame
+    /// was skipped.
+    pub omitted_messages: usize,
+    /// Number of matching approval requests omitted from `messages` by the
+    /// transcript budget or an oversized frame.
+    ///
+    /// Oversized frames are drained and skipped without retaining their
+    /// contents, so each such frame is counted conservatively here because its
+    /// type cannot be inspected. When this is non-zero, the caller has
+    /// incomplete approval records for the turn and must not treat the
+    /// transcript as complete for approval decisions.
+    pub omitted_approval_requests: usize,
 }
 
 enum WriterRequest {
@@ -323,6 +351,7 @@ enum WriterRequest {
 
 enum ReaderEvent {
     Line(String),
+    Oversized,
     Eof,
     IoError(String),
 }
@@ -340,8 +369,11 @@ pub struct CodexRunner {
     shutdown: Arc<AtomicBool>,
     reaper: ProcessReaper,
     telemetry: Vec<TelemetryEvent>,
+    telemetry_dropped: usize,
+    omitted_inbound_frames: usize,
     cancelled: bool,
     cleanup_failure: Option<String>,
+    workspace_path: PathBuf,
     workspace_protocol: String,
     active_turn: Option<(ThreadId, TurnId)>,
     cancel_flag: Arc<AtomicBool>,
@@ -364,10 +396,16 @@ struct ChildGuard {
     writer_thread: Option<thread::JoinHandle<()>>,
     shutdown: Arc<AtomicBool>,
     reaper: ProcessReaper,
+    workspace: PathBuf,
 }
 
 impl ChildGuard {
-    fn new(child: Child, shutdown: Arc<AtomicBool>, reaper: ProcessReaper) -> Self {
+    fn new(
+        child: Child,
+        shutdown: Arc<AtomicBool>,
+        reaper: ProcessReaper,
+        workspace: PathBuf,
+    ) -> Self {
         Self {
             child: Some(child),
             writer_tx: None,
@@ -376,18 +414,27 @@ impl ChildGuard {
             writer_thread: None,
             shutdown,
             reaper,
+            workspace,
         }
     }
 
     fn terminate(&mut self) -> Result<Option<ExitStatus>, String> {
-        terminate_resources(
+        let reaper = self.reaper.clone();
+        let workspace = self.workspace.clone();
+        terminate_resources_with(
             &mut self.child,
             &self.shutdown,
             &mut self.writer_tx,
             &mut self.reader_rx,
             &mut self.reader_thread,
             &mut self.writer_thread,
-            &self.reaper,
+            |owned| {
+                crate::process::terminate_child_process_for_workspace(
+                    owned,
+                    &reaper,
+                    Some(&workspace),
+                )
+            },
         )
     }
 
@@ -396,7 +443,11 @@ impl ChildGuard {
         self.shutdown.store(true, Ordering::SeqCst);
         let status = match self.child.take() {
             Some(child) => {
-                let termination = crate::process::defer_live_child_for_test(child, &self.reaper);
+                let termination = crate::process::defer_live_child_for_test(
+                    child,
+                    &self.reaper,
+                    Some(&self.workspace),
+                );
                 if let Some(error) = termination.cleanup_error {
                     return Err(error);
                 }
@@ -430,26 +481,6 @@ impl Drop for ChildGuard {
             let _ = self.terminate();
         }
     }
-}
-
-fn terminate_resources(
-    child: &mut Option<Child>,
-    shutdown: &Arc<AtomicBool>,
-    writer_tx: &mut Option<WriterTx>,
-    reader_rx: &mut Option<ReaderRx>,
-    reader_thread: &mut Option<thread::JoinHandle<()>>,
-    writer_thread: &mut Option<thread::JoinHandle<()>>,
-    reaper: &ProcessReaper,
-) -> Result<Option<ExitStatus>, String> {
-    terminate_resources_with(
-        child,
-        shutdown,
-        writer_tx,
-        reader_rx,
-        reader_thread,
-        writer_thread,
-        |owned| crate::process::terminate_child_process(owned, reaper),
-    )
 }
 
 fn terminate_resources_with<F>(
@@ -502,16 +533,28 @@ impl CodexRunner {
     ///
     /// `executable` is resolved against the caller's working directory and
     /// the allowlisted host `PATH` before the child changes into `workspace`,
-    /// and only that pinned absolute path is launched. Relative executable
-    /// paths and relative `PATH` entries therefore cannot be selected from the
-    /// task workspace. `args` are passed as separate arguments (for example
-    /// `app-server`). The child runs in the validated `workspace` directory.
-    /// Its environment is replaced with an explicit non-secret allowlist so
-    /// tracker credentials cannot reach it. `stderr` is discarded to prevent
-    /// pipe backpressure from blocking the child. Deferred child cleanup is
-    /// owned by `supervisor`, which must remain alive for the runner's
-    /// lifetime so failed startup and component teardown do not join the
-    /// shared reaper.
+    /// and only an absolute pathname selected from that host lookup is
+    /// launched. Resolving before changing directory prevents lookup from
+    /// implicitly using the child's working directory, but it does not exclude
+    /// task-controlled executables: callers must supply a trusted host working
+    /// directory, `PATH`, and executable location outside task-controlled
+    /// locations. Metadata checks do not establish a trusted location or pin
+    /// executable identity; the selected value is an absolute pathname, not a
+    /// pinned executable identity. Bare commands continue past earlier `PATH`
+    /// candidates that cannot be inspected or launched (including scripts
+    /// with missing interpreters); an explicitly named broken executable
+    /// returns `StartError` without substituting another candidate. `args`
+    /// are passed as separate arguments (for example `app-server`). The child
+    /// runs in the validated `workspace` directory and its environment is
+    /// replaced with an explicit non-secret allowlist so tracker credentials
+    /// cannot reach it. `stderr` is discarded to prevent pipe backpressure
+    /// from blocking the child. Deferred child cleanup is owned by
+    /// `supervisor`, which must remain alive for the runner's lifetime so
+    /// failed startup and component teardown do not join the shared reaper.
+    /// Startup fails with `WorkspaceCleanupPending` while the shared
+    /// supervisor quarantines `workspace` after deferring an earlier leader;
+    /// [`ProcessSupervisor::wait_for_workspace_cleanup`] acknowledges when the
+    /// deferred leader has been reaped.
     pub fn start(
         executable: &str,
         args: &[&str],
@@ -556,13 +599,18 @@ impl CodexRunner {
                 source: format!("workspace path is not valid UTF-8: {}", workspace.display()),
             })?
             .to_string();
+        if supervisor.is_workspace_cleanup_pending(&workspace) {
+            return Err(CodexError::WorkspaceCleanupPending {
+                workspace: workspace_protocol,
+            });
+        }
 
         if let Err(error) = crate::process::ensure_process_observation() {
             return Err(CodexError::StartError {
                 source: format!("process state observation unavailable: {error}"),
             });
         }
-        let executable_path = resolve_codex_executable(executable)?;
+        let executable_candidates = resolve_codex_executable_candidates(executable)?;
         let reaper = supervisor.reaper();
 
         let (stdin_parent, stdin_child) =
@@ -574,23 +622,50 @@ impl CodexRunner {
         configure_io_stream(&stdout_parent)
             .map_err(|error| start_io_error("stdout socket timeout", error))?;
 
-        let mut command = Command::new(&executable_path);
-        command
-            .args(args)
-            .current_dir(&workspace)
-            .stdin(Stdio::from(OwnedFd::from(stdin_child)))
-            .stdout(Stdio::from(OwnedFd::from(stdout_child)))
-            .stderr(Stdio::null());
-        crate::process::start_process_group(&mut command);
-        crate::process::apply_sanitized_env(&mut command);
-
-        let child = command.spawn().map_err(|error| CodexError::StartError {
-            source: format!("failed to launch {}: {error}", executable_path.display()),
+        let mut child = None;
+        let mut launch_errors = Vec::new();
+        for candidate in &executable_candidates {
+            let stdin_child = stdin_child
+                .try_clone()
+                .map_err(|error| start_io_error("stdin socket clone", error))?;
+            let stdout_child = stdout_child
+                .try_clone()
+                .map_err(|error| start_io_error("stdout socket clone", error))?;
+            let mut command = Command::new(candidate);
+            command
+                .args(args)
+                .current_dir(&workspace)
+                .stdin(Stdio::from(OwnedFd::from(stdin_child)))
+                .stdout(Stdio::from(OwnedFd::from(stdout_child)))
+                .stderr(Stdio::null());
+            crate::process::start_process_group(&mut command);
+            crate::process::apply_sanitized_env(&mut command);
+            match command.spawn() {
+                Ok(spawned) => {
+                    child = Some(spawned);
+                    drop(command);
+                    break;
+                }
+                Err(error) => {
+                    launch_errors
+                        .push(format!("failed to launch {}: {error}", candidate.display()));
+                    drop(command);
+                }
+            }
+        }
+        drop(stdin_child);
+        drop(stdout_child);
+        let child = child.ok_or_else(|| CodexError::StartError {
+            source: launch_errors.join("; "),
         })?;
-        drop(command);
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let mut guard = ChildGuard::new(child, Arc::clone(&shutdown), reaper.clone());
+        let mut guard = ChildGuard::new(
+            child,
+            Arc::clone(&shutdown),
+            reaper.clone(),
+            workspace.clone(),
+        );
         post_spawn(&mut guard)?;
 
         let (writer_tx, writer_rx) = mpsc::sync_channel::<WriterRequest>(1);
@@ -637,8 +712,11 @@ impl CodexRunner {
             shutdown: parts.shutdown,
             reaper,
             telemetry: vec![TelemetryEvent::Started],
+            telemetry_dropped: 0,
+            omitted_inbound_frames: 0,
             cancelled: false,
             cleanup_failure: None,
+            workspace_path: workspace,
             workspace_protocol,
             active_turn: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -704,6 +782,26 @@ impl CodexRunner {
         self.cleanup_result()
     }
 
+    fn record_telemetry(&mut self, event: TelemetryEvent) {
+        if self.telemetry.len() >= MAX_TELEMETRY_EVENTS {
+            self.telemetry_dropped = self.telemetry_dropped.saturating_add(1);
+        } else {
+            self.telemetry.push(event);
+        }
+    }
+
+    /// Returns the number of telemetry events dropped after the retained
+    /// event history reached its capacity.
+    pub fn telemetry_dropped(&self) -> usize {
+        self.telemetry_dropped
+    }
+
+    /// Returns the cumulative number of oversized inbound frames that were
+    /// drained and skipped without tearing down the session.
+    pub fn omitted_inbound_frames(&self) -> usize {
+        self.omitted_inbound_frames
+    }
+
     fn cleanup_result(&self) -> Result<(), CodexError> {
         match self.cleanup_failure.as_deref() {
             Some(source) => Err(CodexError::CleanupFailed {
@@ -720,13 +818,13 @@ impl CodexRunner {
 
     /// Sends an outbound message to the Codex server within a bounded timeout.
     ///
-    /// Messages carrying a workspace selector must name this runner's
-    /// canonical launch workspace; other workspaces are rejected with
-    /// `WorkspaceMismatch` before serialization or I/O.
+    /// A pending cancellation is observed first and stops the supervised child
+    /// before returning `Cancelled`. Otherwise, messages carrying a workspace
+    /// selector must name this runner's canonical launch workspace; other
+    /// workspaces are rejected with `WorkspaceMismatch` before serialization or
+    /// I/O.
     pub fn send(&mut self, msg: OutboundMessage) -> Result<(), CodexError> {
-        if self.cancelled {
-            return Err(CodexError::Cancelled);
-        }
+        self.cancel_if_requested()?;
         self.validate_message_workspace(&msg)?;
         self.send_until(msg, deadline_from(DEFAULT_SEND_TIMEOUT), "send")
     }
@@ -802,7 +900,7 @@ impl CodexRunner {
             let wait = remaining.min(IO_POLL_INTERVAL);
             match done_rx.recv_timeout(wait) {
                 Ok(Ok(())) => {
-                    self.telemetry.push(TelemetryEvent::MessageSent);
+                    self.record_telemetry(TelemetryEvent::MessageSent);
                     return Ok(());
                 }
                 Ok(Err(source)) => {
@@ -824,8 +922,9 @@ impl CodexRunner {
     ///
     /// A timeout returns `CodexError::Timeout` without terminating the child
     /// or discarding transport state, so callers can poll again and receive a
-    /// late reply. Protocol errors and transport closure still retire the
-    /// child.
+    /// late reply. A cancellation request observed in the timeout path stops
+    /// the child and returns `CodexError::Cancelled`. Protocol errors and
+    /// transport closure still retire the child.
     pub fn receive(&mut self, timeout: Duration) -> Result<InboundMessage, CodexError> {
         self.receive_until(deadline_from(timeout), "receive", false)
     }
@@ -867,11 +966,16 @@ impl CodexRunner {
             match event {
                 Ok(ReaderEvent::Line(line)) => {
                     self.cancel_if_requested()?;
-                    self.telemetry.push(TelemetryEvent::MessageReceived);
+                    self.record_telemetry(TelemetryEvent::MessageReceived);
                     return match self.parse_inbound(&line) {
                         Ok(message) => Ok(message),
                         Err(error) => Err(self.terminate_with_error(error)),
                     };
+                }
+                Ok(ReaderEvent::Oversized) => {
+                    self.cancel_if_requested()?;
+                    self.omitted_inbound_frames = self.omitted_inbound_frames.saturating_add(1);
+                    continue;
                 }
                 Ok(ReaderEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.cancel_if_requested()?;
@@ -887,6 +991,7 @@ impl CodexRunner {
                     };
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.cancel_if_requested()?;
                     if Instant::now() < deadline {
                         continue;
                     }
@@ -1107,7 +1212,7 @@ impl CodexRunner {
         if Self::is_tool_supported(tool) {
             return Ok(());
         }
-        self.telemetry.push(TelemetryEvent::UnsupportedToolBlocked);
+        self.record_telemetry(TelemetryEvent::UnsupportedToolBlocked);
         Err(CodexError::UnsupportedTool {
             tool: tool.to_string(),
         })
@@ -1117,13 +1222,15 @@ impl CodexRunner {
     ///
     /// The deadline covers outbound writes and inbound reads. Non-completion
     /// messages are retained until the cumulative transcript budget is
-    /// reached; later over-budget messages are omitted from the result
-    /// without stopping the session. Unrelated completion messages do not
-    /// finish the turn, while a matching completion is always returned.
-    /// Approval requests are recorded without an automatic decision, and
-    /// server errors return a typed `MessageError` after the child session is
-    /// stopped. Any error stops the supervised child so a later call cannot
-    /// overlap an unfinished turn.
+    /// reached; later over-budget messages and skipped oversized inbound frames
+    /// are counted in `TurnResult` instead of stopping the session. Unrelated
+    /// completion messages do not finish the turn, while a matching completion
+    /// is always returned. Approval requests are recorded without an automatic
+    /// decision, and `TurnResult` reports when matching approval records were
+    /// omitted so callers do not treat the transcript as complete. Server
+    /// errors return a typed `MessageError` after the child session is stopped.
+    /// Any error stops the supervised child so a later call cannot overlap an
+    /// unfinished turn.
     pub fn run_turn(
         &mut self,
         thread_id: ThreadId,
@@ -1203,8 +1310,20 @@ impl CodexRunner {
 
         let mut messages = Vec::new();
         let mut retained_bytes = 0usize;
+        let mut omitted_messages = 0usize;
+        let mut omitted_approval_requests = 0usize;
         loop {
+            let before_receive = self.omitted_inbound_frames;
             let message = self.receive_until(deadline, "run_turn", true)?;
+            let skipped_oversized = self.omitted_inbound_frames.saturating_sub(before_receive);
+            if skipped_oversized > 0 {
+                omitted_messages = omitted_messages.saturating_add(skipped_oversized);
+                // An oversized frame cannot be inspected without buffering
+                // beyond the inbound limit, so conservatively report that
+                // matching approval records may have been omitted as well.
+                omitted_approval_requests =
+                    omitted_approval_requests.saturating_add(skipped_oversized);
+            }
             match message {
                 InboundMessage::TurnCompleted {
                     thread_id: completed_thread,
@@ -1224,11 +1343,15 @@ impl CodexRunner {
                             thread_id,
                             turn_id,
                             messages,
+                            omitted_messages,
+                            omitted_approval_requests,
                         });
                     }
                     if retain_transcript_message(&mut retained_bytes, transcript_limit, &completed)
                     {
                         messages.push(completed);
+                    } else {
+                        omitted_messages = omitted_messages.saturating_add(1);
                     }
                 }
                 InboundMessage::ApprovalRequested {
@@ -1237,6 +1360,7 @@ impl CodexRunner {
                     tool_call_id,
                     tool,
                 } => {
+                    let matching = request_thread == thread_id && request_turn == turn_id;
                     let request = InboundMessage::ApprovalRequested {
                         thread_id: request_thread,
                         turn_id: request_turn,
@@ -1245,11 +1369,16 @@ impl CodexRunner {
                     };
                     let retained =
                         retain_transcript_message(&mut retained_bytes, transcript_limit, &request);
-                    if request_thread == thread_id && request_turn == turn_id {
-                        self.telemetry.push(TelemetryEvent::ApprovalRequested);
+                    if matching {
+                        self.record_telemetry(TelemetryEvent::ApprovalRequested);
                     }
                     if retained {
                         messages.push(request);
+                    } else {
+                        omitted_messages = omitted_messages.saturating_add(1);
+                        if matching {
+                            omitted_approval_requests = omitted_approval_requests.saturating_add(1);
+                        }
                     }
                 }
                 InboundMessage::Error { message } => {
@@ -1260,6 +1389,8 @@ impl CodexRunner {
                 other => {
                     if retain_transcript_message(&mut retained_bytes, transcript_limit, &other) {
                         messages.push(other);
+                    } else {
+                        omitted_messages = omitted_messages.saturating_add(1);
                     }
                 }
             }
@@ -1276,8 +1407,9 @@ impl CodexRunner {
 
     fn terminate_child(&mut self) -> Result<Option<ExitStatus>, String> {
         let reaper = self.reaper.clone();
+        let workspace = self.workspace_path.clone();
         self.terminate_child_with(move |child| {
-            crate::process::terminate_child_process(child, &reaper)
+            crate::process::terminate_child_process_for_workspace(child, &reaper, Some(&workspace))
         })
     }
 
@@ -1353,19 +1485,19 @@ fn wait_for_child_exit_with_grace_limit(
 }
 
 /// Resolves an executable against the caller's working directory and PATH.
-fn resolve_codex_executable(executable: &str) -> Result<PathBuf, CodexError> {
+fn resolve_codex_executable_candidates(executable: &str) -> Result<Vec<PathBuf>, CodexError> {
     let cwd = std::env::current_dir().map_err(|error| CodexError::StartError {
         source: format!("current directory unavailable for executable lookup: {error}"),
     })?;
     let path_var = std::env::var_os("PATH");
-    resolve_codex_executable_in(executable, &cwd, path_var.as_deref())
+    resolve_codex_executable_candidates_in(executable, &cwd, path_var.as_deref())
 }
 
-fn resolve_codex_executable_in(
+fn resolve_codex_executable_candidates_in(
     executable: &str,
     host_cwd: &Path,
     path_var: Option<&OsStr>,
-) -> Result<PathBuf, CodexError> {
+) -> Result<Vec<PathBuf>, CodexError> {
     if executable.is_empty() {
         return Err(CodexError::ExecutableNotFound {
             path: executable.to_string(),
@@ -1379,17 +1511,17 @@ fn resolve_codex_executable_in(
             host_cwd.join(path)
         };
         return match std::fs::metadata(&candidate) {
-            Ok(_) => Ok(candidate),
+            Ok(_) => Ok(vec![candidate]),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 Err(CodexError::ExecutableNotFound {
                     path: executable.to_string(),
                 })
             }
-            Err(_) => Ok(candidate),
+            Err(_) => Ok(vec![candidate]),
         };
     }
     let path_var = path_var.unwrap_or_else(|| OsStr::new("/bin:/usr/bin"));
-    let mut existing_non_executable = None;
+    let mut candidates = Vec::new();
     for entry in std::env::split_paths(path_var) {
         let base = if entry.as_os_str().is_empty() {
             host_cwd.to_path_buf()
@@ -1402,32 +1534,26 @@ fn resolve_codex_executable_in(
         match std::fs::metadata(&candidate) {
             Ok(metadata) => {
                 if metadata.is_file() {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata.permissions().mode() & 0o111 != 0 {
-                        return Ok(candidate);
-                    }
-                }
-                if existing_non_executable.is_none() {
-                    existing_non_executable = Some(candidate);
+                    // Include non-executable files as candidates too so a
+                    // later PATH entry can still launch; if none do, the
+                    // per-candidate spawn errors retain a useful diagnostic.
+                    candidates.push(candidate);
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(CodexError::StartError {
-                    source: format!(
-                        "failed to inspect executable candidate {}: {error}",
-                        candidate.display()
-                    ),
-                });
+            Err(_) => {
+                // Continue past metadata errors to later PATH entries; if no
+                // candidate launches, the spawn errors retain context.
+                candidates.push(candidate);
             }
         }
     }
-    if let Some(candidate) = existing_non_executable {
-        return Ok(candidate);
+    if candidates.is_empty() {
+        return Err(CodexError::ExecutableNotFound {
+            path: executable.to_string(),
+        });
     }
-    Err(CodexError::ExecutableNotFound {
-        path: executable.to_string(),
-    })
+    Ok(candidates)
 }
 
 fn start_io_error(context: &str, error: io::Error) -> CodexError {
@@ -1555,6 +1681,14 @@ fn reader_loop(stdout: UnixStream, tx: mpsc::SyncSender<ReaderEvent>, shutdown: 
                 }
                 break;
             }
+            LineRead::Oversized => {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                if tx.send(ReaderEvent::Oversized).is_err() {
+                    break;
+                }
+            }
             LineRead::Line(bytes) => {
                 let line = match String::from_utf8(bytes) {
                     Ok(line) => line,
@@ -1584,6 +1718,7 @@ fn reader_loop(stdout: UnixStream, tx: mpsc::SyncSender<ReaderEvent>, shutdown: 
 
 enum LineRead {
     Line(Vec<u8>),
+    Oversized,
     Eof,
     Shutdown,
     Error(String),
@@ -1606,35 +1741,73 @@ impl InterruptibleLineReader {
         }
     }
 
+    fn advance_buffered(&mut self, count: usize) {
+        self.start = self.start.saturating_add(count);
+        if self.start >= self.buffered.len() {
+            self.buffered.clear();
+            self.start = 0;
+        }
+    }
+
     fn next_line(&mut self, shutdown: &AtomicBool) -> LineRead {
         let mut line = Vec::new();
+        let mut discarding = false;
         loop {
             if shutdown.load(Ordering::Relaxed) {
                 return LineRead::Shutdown;
             }
             if self.start < self.buffered.len() {
-                let available = &self.buffered[self.start..];
-                let (take, complete) = match available.iter().position(|&byte| byte == b'\n') {
-                    Some(position) => (position + 1, true),
-                    None => (available.len(), false),
-                };
-                if line.len().saturating_add(take) > self.limit {
-                    return LineRead::Error(format!("inbound line exceeds {} bytes", self.limit));
+                let newline = self.buffered[self.start..]
+                    .iter()
+                    .position(|&byte| byte == b'\n');
+                if discarding {
+                    match newline {
+                        Some(position) => {
+                            self.advance_buffered(position + 1);
+                            return LineRead::Oversized;
+                        }
+                        None => {
+                            self.buffered.clear();
+                            self.start = 0;
+                            continue;
+                        }
+                    }
                 }
-                line.extend_from_slice(&available[..take]);
-                self.start += take;
-                if self.start == self.buffered.len() {
-                    self.buffered.clear();
-                    self.start = 0;
+                match newline {
+                    Some(position) => {
+                        let take = position + 1;
+                        if line.len().saturating_add(take) > self.limit {
+                            self.advance_buffered(take);
+                            return LineRead::Oversized;
+                        }
+                        line.extend_from_slice(&self.buffered[self.start..self.start + take]);
+                        self.advance_buffered(take);
+                        return LineRead::Line(line);
+                    }
+                    None => {
+                        let available_len = self.buffered.len() - self.start;
+                        if line.len().saturating_add(available_len) > self.limit {
+                            // The line can no longer fit within the limit even
+                            // before its delimiter; discard through newline.
+                            line.clear();
+                            discarding = true;
+                            self.buffered.clear();
+                            self.start = 0;
+                            continue;
+                        }
+                        line.extend_from_slice(&self.buffered[self.start..]);
+                        self.buffered.clear();
+                        self.start = 0;
+                        continue;
+                    }
                 }
-                if complete {
-                    return LineRead::Line(line);
-                }
-                continue;
             }
             let mut chunk = [0u8; 8192];
             match self.stream.read(&mut chunk) {
                 Ok(0) => {
+                    if discarding {
+                        return LineRead::Oversized;
+                    }
                     return if line.is_empty() {
                         LineRead::Eof
                     } else {
@@ -1714,8 +1887,11 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             reaper: ProcessReaper::new().expect("create test process reaper"),
             telemetry: Vec::new(),
+            telemetry_dropped: 0,
+            omitted_inbound_frames: 0,
             cancelled,
             cleanup_failure: None,
+            workspace_path: PathBuf::new(),
             workspace_protocol: String::new(),
             active_turn: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -1896,10 +2072,14 @@ mod tests {
                 thread_id: ThreadId::new(1),
                 turn_id: TurnId::new(2),
             }],
+            omitted_messages: 0,
+            omitted_approval_requests: 0,
         };
         assert_eq!(result.thread_id.value(), 1);
         assert_eq!(result.turn_id.value(), 2);
         assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.omitted_messages, 0);
+        assert_eq!(result.omitted_approval_requests, 0);
     }
 
     #[test]
@@ -1965,15 +2145,16 @@ sleep 0.2
         fs::set_permissions(&workspace_tool, fs::Permissions::from_mode(0o755))
             .expect("make workspace tool executable");
 
-        let bare = resolve_codex_executable_in("codex", &host_cwd, Some(OsStr::new("relbin")))
-            .expect("bare command should resolve through relative PATH entry");
-        assert_eq!(bare, host_tool);
-        let relative = resolve_codex_executable_in("relbin/codex", &host_cwd, None)
+        let bare =
+            resolve_codex_executable_candidates_in("codex", &host_cwd, Some(OsStr::new("relbin")))
+                .expect("bare command should resolve through relative PATH entry");
+        assert_eq!(bare, vec![host_tool]);
+        let relative = resolve_codex_executable_candidates_in("relbin/codex", &host_cwd, None)
             .expect("relative executable path should resolve");
-        assert_eq!(relative, host_cwd.join("relbin").join("codex"));
-        assert_ne!(relative, workspace_tool);
+        assert_eq!(relative, vec![host_cwd.join("relbin").join("codex")]);
+        assert_ne!(relative[0], workspace_tool);
 
-        let missing_bare = resolve_codex_executable_in(
+        let missing_bare = resolve_codex_executable_candidates_in(
             "__orc_missing_binary__",
             &host_cwd,
             Some(OsStr::new("relbin")),
@@ -1982,17 +2163,52 @@ sleep 0.2
             missing_bare,
             Err(CodexError::ExecutableNotFound { .. })
         ));
-        let missing_path = resolve_codex_executable_in("relbin/missing", &host_cwd, None);
+        let missing_path =
+            resolve_codex_executable_candidates_in("relbin/missing", &host_cwd, None);
         assert!(matches!(
             missing_path,
             Err(CodexError::ExecutableNotFound { .. })
         ));
-        let missing_absolute =
-            resolve_codex_executable_in("/nonexistent/orc-missing-codex", &host_cwd, None);
+        let missing_absolute = resolve_codex_executable_candidates_in(
+            "/nonexistent/orc-missing-codex",
+            &host_cwd,
+            None,
+        );
         assert!(matches!(
             missing_absolute,
             Err(CodexError::ExecutableNotFound { .. })
         ));
+
+        // A non-directory PATH entry produces a metadata error and an
+        // executable script with a missing interpreter still resolves as a
+        // candidate; later PATH entries remain reachable.
+        fs::write(host_cwd.join("blocked"), b"not a directory").expect("write blocked entry");
+        let broken_dir = host_cwd.join("broken");
+        fs::create_dir_all(&broken_dir).expect("create broken dir");
+        let broken_tool = broken_dir.join("codex");
+        fs::write(&broken_tool, "#!/nonexistent/orc-interpreter\n").expect("write broken tool");
+        fs::set_permissions(&broken_tool, fs::Permissions::from_mode(0o755))
+            .expect("make broken tool executable");
+        let good_dir = host_cwd.join("good");
+        fs::create_dir_all(&good_dir).expect("create good dir");
+        let good_tool = good_dir.join("codex");
+        fs::write(&good_tool, "#!/bin/sh\n").expect("write good tool");
+        fs::set_permissions(&good_tool, fs::Permissions::from_mode(0o755))
+            .expect("make good tool executable");
+        let candidates = resolve_codex_executable_candidates_in(
+            "codex",
+            &host_cwd,
+            Some(OsStr::new("blocked:broken:good")),
+        )
+        .expect("bare lookup should retain later PATH candidates");
+        assert_eq!(
+            candidates,
+            vec![
+                host_cwd.join("blocked").join("codex"),
+                broken_tool,
+                good_tool
+            ]
+        );
     }
 
     #[test]
@@ -2056,6 +2272,66 @@ sleep 0.2
     }
 
     #[test]
+    fn start_bare_command_continues_past_unusable_path_candidates() {
+        const FIXTURE_ENV: &str = "ORC_CODEX_PATH_FIXTURE_WORKSPACE";
+        if let Some(workspace) = std::env::var_os(FIXTURE_ENV) {
+            let workspace = PathBuf::from(workspace);
+            let supervisor = ProcessSupervisor::new().expect("create supervisor");
+            let runner = CodexRunner::start(
+                "codex",
+                &[],
+                &workspace,
+                Duration::from_secs(2),
+                &supervisor,
+            )
+            .expect("bare command should launch a later usable PATH candidate");
+            drop(runner);
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let host = fixture.path().join("host");
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir_all(&host).expect("create host dir");
+        fs::create_dir_all(&workspace).expect("create workspace dir");
+        fs::write(host.join("blocked"), b"not a directory").expect("write blocked PATH entry");
+        let broken_dir = host.join("broken");
+        fs::create_dir_all(&broken_dir).expect("create broken dir");
+        let broken_tool = broken_dir.join("codex");
+        fs::write(&broken_tool, "#!/nonexistent/orc-interpreter\n").expect("write broken script");
+        fs::set_permissions(&broken_tool, fs::Permissions::from_mode(0o755))
+            .expect("make broken script executable");
+        let good_dir = host.join("good");
+        fs::create_dir_all(&good_dir).expect("create good dir");
+        let good_tool = good_dir.join("codex");
+        fs::write(
+            &good_tool,
+            "#!/bin/sh\nprintf 'path-ran' > path.marker\nprintf '{\"type\":\"ready\",\"version\":\"1.0.0\"}\\n'\n/bin/sleep 0.1\n",
+        )
+        .expect("write good script");
+        fs::set_permissions(&good_tool, fs::Permissions::from_mode(0o755))
+            .expect("make good script executable");
+
+        let status = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "--exact",
+                "codex_runner::tests::start_bare_command_continues_past_unusable_path_candidates",
+                "--nocapture",
+            ])
+            .env(FIXTURE_ENV, &workspace)
+            .env("PATH", "blocked:broken:good")
+            .current_dir(&host)
+            .status()
+            .expect("launch fixture test process");
+        assert!(status.success(), "fixture test process should pass");
+        assert!(
+            workspace.join("path.marker").exists(),
+            "later usable PATH candidate should run in the task workspace"
+        );
+    }
+
+    #[test]
     fn start_reports_existing_script_with_missing_interpreter_as_start_error() {
         use std::os::unix::fs::PermissionsExt;
         let supervisor = ProcessSupervisor::new().expect("create supervisor");
@@ -2101,24 +2377,54 @@ sleep 0.2
         ));
     }
 
+    struct ReleaseFileGuard {
+        path: PathBuf,
+        released: bool,
+    }
+
+    impl ReleaseFileGuard {
+        fn new(path: PathBuf) -> Self {
+            Self {
+                path,
+                released: false,
+            }
+        }
+
+        fn release(&mut self) {
+            if !self.released {
+                let _ = fs::write(&self.path, b"release");
+                self.released = true;
+            }
+        }
+    }
+
+    impl Drop for ReleaseFileGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    const DEFERRED_STARTUP_SCRIPT: &str = r#"echo $$ > leader.pid
+while [ ! -e "$1" ]; do sleep 0.01; done
+exit 0
+"#;
+
     #[test]
     fn failed_startup_returns_while_supervisor_owns_deferred_reaper_work() {
-        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let fixture = tempfile::tempdir().expect("temp fixture");
         let workspace = fixture.path().join("workspace");
         fs::create_dir_all(&workspace).expect("create workspace");
         let release = fixture.path().join("release");
-        let script = format!(
-            "echo $$ > leader.pid\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexit 0\n",
-            release.display()
-        );
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let mut release_guard = ReleaseFileGuard::new(release.clone());
+        let release_arg = release.to_str().expect("release path UTF-8").to_string();
         let workspace_for_start = workspace.clone();
         let supervisor_for_start = supervisor.clone();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let start_thread = thread::spawn(move || {
             let result = CodexRunner::start_with_post_spawn_hook(
                 "sh",
-                &["-c", &script],
+                &["-c", DEFERRED_STARTUP_SCRIPT, "sh", &release_arg],
                 &workspace_for_start,
                 Duration::from_millis(200),
                 &supervisor_for_start,
@@ -2147,6 +2453,24 @@ sleep 0.2
             ),
             "deferred startup child should remain held by the supervisor"
         );
+        assert!(
+            supervisor.is_workspace_cleanup_pending(&workspace),
+            "deferred startup leader should quarantine the workspace"
+        );
+        let blocked = CodexRunner::start(
+            "sh",
+            &[
+                "-c",
+                "printf '{\"type\":\"ready\",\"version\":\"1.0.0\"}\n'; sleep 0.1",
+            ],
+            &workspace,
+            Duration::from_millis(200),
+            &supervisor,
+        );
+        assert!(matches!(
+            blocked,
+            Err(CodexError::WorkspaceCleanupPending { .. })
+        ));
 
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
         let shutdown_thread = thread::spawn(move || {
@@ -2158,7 +2482,7 @@ sleep 0.2
             shutdown_rx.try_recv().is_err(),
             "supervisor shutdown should wait for the held startup child"
         );
-        fs::write(&release, b"release").expect("release startup child");
+        release_guard.release();
         shutdown_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("supervisor shutdown should return after reaping the startup child");
@@ -2172,6 +2496,67 @@ sleep 0.2
             ),
             "failed startup child should be reaped by supervisor shutdown"
         );
+    }
+
+    #[test]
+    fn deferred_codex_cleanup_quarantines_workspace_until_acknowledged() {
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let release = fixture.path().join("release");
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let mut release_guard = ReleaseFileGuard::new(release.clone());
+        let release_arg = release.to_str().expect("release path UTF-8").to_string();
+        let start_result = CodexRunner::start_with_post_spawn_hook(
+            "sh",
+            &["-c", DEFERRED_STARTUP_SCRIPT, "sh", &release_arg],
+            &workspace,
+            Duration::from_millis(200),
+            &supervisor,
+            |guard| {
+                let Err(source) = guard.terminate_deferring_live_child() else {
+                    panic!("release-gated child should outlive the reap deadline");
+                };
+                Err(CodexError::StartError { source })
+            },
+        )
+        .map(|_| ());
+        assert!(matches!(start_result, Err(CodexError::StartError { .. })));
+        assert!(supervisor.is_workspace_cleanup_pending(&workspace));
+        assert!(matches!(
+            CodexRunner::start(
+                "sh",
+                &[
+                    "-c",
+                    "printf '{\"type\":\"ready\",\"version\":\"1.0.0\"}\n'; sleep 0.1",
+                ],
+                &workspace,
+                Duration::from_millis(200),
+                &supervisor,
+            ),
+            Err(CodexError::WorkspaceCleanupPending { .. })
+        ));
+        assert!(
+            !supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_millis(20)),
+            "quarantine must remain until the deferred leader exits"
+        );
+        release_guard.release();
+        assert!(
+            supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_secs(2)),
+            "reaper should acknowledge deferred workspace cleanup"
+        );
+        let reusable = CodexRunner::start(
+            "sh",
+            &[
+                "-c",
+                "printf '{\"type\":\"ready\",\"version\":\"1.0.0\"}\n'; sleep 0.1",
+            ],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("workspace should be reusable after cleanup acknowledgment");
+        drop(reusable);
     }
 
     #[test]
@@ -2306,6 +2691,56 @@ sleep 5
     }
 
     #[test]
+    fn standalone_receive_cancellation_in_final_timeout_slice_stops_child() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let workspace = temp_workspace("receive-cancel-timeout");
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+sleep 5
+"#;
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let cancel_flag = runner.cancellation_flag();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let receive_thread = thread::spawn(move || {
+            let _ = entered_tx.send(());
+            let result = runner.receive(Duration::from_millis(20));
+            let _ = done_tx.send((result, runner));
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive thread should start");
+        thread::sleep(Duration::from_millis(10));
+        cancel_flag.store(true, Ordering::SeqCst);
+        let (result, mut runner) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive should return after observing cancellation");
+        receive_thread
+            .join()
+            .expect("receive thread should not panic");
+        assert!(matches!(result, Err(CodexError::Cancelled)));
+        assert!(runner.is_cancelled());
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "cancellation during the timeout slice must stop the child"
+        );
+        assert!(matches!(
+            runner.receive(Duration::from_millis(50)),
+            Err(CodexError::Cancelled)
+        ));
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
     fn receive_malformed_message_terminates_child() {
         let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("malformed");
@@ -2407,6 +2842,45 @@ sleep 5
             received.contains(&canonical_str) && received.contains("\"ok\""),
             "unexpected received message: {received}"
         );
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn send_observes_pending_cancellation_before_workspace_validation() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let workspace = temp_workspace("send-cancel-workspace");
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+sleep 5
+"#;
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        runner.cancellation_flag().store(true, Ordering::SeqCst);
+        let result = runner.send(OutboundMessage::Initialize {
+            thread_id: ThreadId::new(1),
+            workspace: "/tmp/other-workspace".to_string(),
+        });
+        assert!(matches!(result, Err(CodexError::Cancelled)));
+        assert!(runner.is_cancelled());
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "pending cancellation must stop the child even when workspace validation fails"
+        );
+        assert!(matches!(
+            runner.send(OutboundMessage::Initialize {
+                thread_id: ThreadId::new(1),
+                workspace: "any".to_string(),
+            }),
+            Err(CodexError::Cancelled)
+        ));
         drop(runner);
         let _ = fs::remove_dir_all(&workspace);
     }
@@ -2529,7 +3003,124 @@ sleep 0.2
                 .iter()
                 .any(|event| matches!(event, TelemetryEvent::UnsupportedToolBlocked))
         );
+        assert_eq!(result.omitted_messages, 0);
+        assert_eq!(result.omitted_approval_requests, 0);
         drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn run_turn_reports_omitted_approval_requests() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let workspace = temp_workspace("approval-omitted");
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+printf '{"type":"approval_requested","thread_id":1,"turn_id":2,"tool_call_id":"call-1","tool":"rm"}\n'
+printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
+sleep 5
+"#;
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let result = runner
+            .run_turn_with_limit(
+                ThreadId::new(1),
+                TurnId::new(2),
+                "hello",
+                Duration::from_secs(2),
+                1,
+            )
+            .expect("turn should complete while reporting omitted approval records");
+        assert_eq!(result.messages.len(), 1);
+        assert!(matches!(
+            result.messages.last(),
+            Some(InboundMessage::TurnCompleted {
+                thread_id,
+                turn_id,
+            }) if thread_id.value() == 1 && turn_id.value() == 2
+        ));
+        assert_eq!(result.omitted_messages, 1);
+        assert_eq!(result.omitted_approval_requests, 1);
+        assert!(
+            runner
+                .telemetry()
+                .iter()
+                .any(|event| matches!(event, TelemetryEvent::ApprovalRequested)),
+            "matching approval request telemetry should still be recorded"
+        );
+        assert!(
+            crate::process::process_is_running(leader_pid),
+            "session should remain running while reporting omitted approvals"
+        );
+        drop(runner);
+        assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn telemetry_history_is_bounded_for_omitted_frames() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let workspace = temp_workspace("telemetry-bound");
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+i=0
+while [ "$i" -lt 300 ]; do
+  printf '{"type":"telemetry","event":"abc"}\n'
+  i=$((i + 1))
+done
+printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
+sleep 5
+"#;
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let result = runner
+            .run_turn_with_limit(
+                ThreadId::new(1),
+                TurnId::new(2),
+                "hello",
+                Duration::from_secs(2),
+                1,
+            )
+            .expect("turn should complete with bounded telemetry");
+        assert_eq!(result.omitted_messages, 300);
+        assert_eq!(result.omitted_approval_requests, 0);
+        assert_eq!(runner.telemetry().len(), MAX_TELEMETRY_EVENTS);
+        assert!(
+            runner.telemetry_dropped() > 0,
+            "events beyond the telemetry cap should be counted as dropped"
+        );
+        assert!(matches!(
+            result.messages.last(),
+            Some(InboundMessage::TurnCompleted {
+                thread_id,
+                turn_id,
+            }) if thread_id.value() == 1 && turn_id.value() == 2
+        ));
+        assert!(
+            crate::process::process_is_running(leader_pid),
+            "session should remain running after high-volume omitted frames"
+        );
+        drop(runner);
+        assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
         let _ = fs::remove_dir_all(&workspace);
     }
 
@@ -2682,9 +3273,68 @@ sleep 5
                 turn_id
             }) if thread_id.value() == 1 && turn_id.value() == 2
         ));
+        assert_eq!(result.omitted_messages, 1);
+        assert_eq!(result.omitted_approval_requests, 0);
         assert!(
             crate::process::process_is_running(leader_pid),
             "session should remain running after transcript overflow"
+        );
+        drop(runner);
+        assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn oversized_inbound_frame_is_skipped_and_completion_is_returned() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let workspace = temp_workspace("oversized-frame");
+        let huge_event = "x".repeat(MAX_INBOUND_LINE_BYTES);
+        let oversized = format!("{{\"type\":\"telemetry\",\"event\":\"{huge_event}\"}}");
+        fs::write(workspace.join("oversized.frame"), oversized).expect("write oversized frame");
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+cat oversized.frame
+printf '\n'
+printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
+sleep 5
+"#;
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let result = runner
+            .run_turn(
+                ThreadId::new(1),
+                TurnId::new(2),
+                "hello",
+                Duration::from_secs(2),
+            )
+            .expect("oversized inbound frame should not tear down the session");
+        assert_eq!(result.messages.len(), 1);
+        assert!(matches!(
+            result.messages.last(),
+            Some(InboundMessage::TurnCompleted {
+                thread_id,
+                turn_id,
+            }) if thread_id.value() == 1 && turn_id.value() == 2
+        ));
+        assert_eq!(result.omitted_messages, 1);
+        assert_eq!(
+            result.omitted_approval_requests, 1,
+            "oversized frames are conservatively counted as possibly hiding approvals"
+        );
+        assert_eq!(runner.omitted_inbound_frames(), 1);
+        assert!(
+            crate::process::process_is_running(leader_pid),
+            "session should remain running after skipping an oversized frame"
         );
         drop(runner);
         assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
@@ -2732,6 +3382,8 @@ sleep 5
                 turn_id
             }) if thread_id.value() == 1 && turn_id.value() == 2
         ));
+        assert_eq!(result.omitted_messages, 0);
+        assert_eq!(result.omitted_approval_requests, 0);
         assert!(
             crate::process::process_is_running(leader_pid),
             "session should remain running after an accepted completion"

@@ -42,13 +42,15 @@ canonical root (e.g. `../../../etc/passwd`) or a symlink pointing outside root.
   and `run_hook` verify containment before acting.
 
 **Residual risk:** Containment checks and pathname operations are separate and
-are not bound to an open directory handle, so a TOCTOU race is possible if an
-untrusted process can replace the stored canonical root, an ancestor, or a
-workspace leaf between check and use. The baseline trust boundary requires
-deployed workers to run without write access to the workspace root and its
-ancestors. Path construction itself prevents `..` and separator injection;
-binding operations to directory handles would require OS support outside the
-safe baseline API and dependencies.
+are not bound to an open directory handle, so a TOCTOU race (CWE-367) is
+possible if an untrusted process can replace the stored canonical root, any
+ancestor, or a workspace leaf between check and use. The baseline trust
+boundary therefore requires deployed workers to run without write access to
+the canonical root, its ancestors, and workspace leaves (including the ability
+to unlink or replace a leaf); this deployment prerequisite is not verified by
+`WorkspaceManager` or `CodexRunner`. Path construction itself prevents `..`
+and separator injection; binding operations to directory handles would require
+OS support outside the safe baseline API and dependencies.
 
 ### T2 — Credential leakage into child process environment
 
@@ -86,6 +88,9 @@ starving the scheduler.
 
 **Mitigation:**
 - `Scheduler` enforces bounded concurrency slots (`max_slots`).
+  `Scheduler::enqueue` accepts distinct task IDs without a queue-capacity
+  check, so the waiting queue is unbounded: `max_slots` limits active claims
+  only. Callers must apply admission limits to constrain queued tasks.
 - `WorkspaceManager::run_hook` bounds hook execution, runs the child in its own
   process group with null stdio, checks cancellation and readable process-state
   observation before spawning, observes leader exit without reaping so the PID
@@ -100,32 +105,51 @@ starving the scheduler.
   exited, including successfully, before cleanup fails, so callers must not
   treat that error as proof the hook had no effect or blindly replay it.
   Cleanup signals the whole process group before returning, including after a
-  successful leader exit; an integration that needs same-group background work
-  to finish must join it within the hook or transfer ownership to a separately
-  managed service.
+  successful leader exit, but does not wait for same-group descendants to
+  exit; an integration that needs same-group background work to finish must
+  join it within the hook or transfer ownership to a separately managed
+  service. If cleanup defers a live hook leader to the shared reaper, the
+  workspace path is quarantined until the reaper confirms the leader exited;
+  lifecycle operations on that path return `WorkspaceCleanupPending`, and
+  `ProcessSupervisor::wait_for_workspace_cleanup` acknowledges when the
+  quarantine clears.
 - `CodexRunner` supervises child stdin/stdout over local sockets with bounded
   read/write timeouts and a shared shutdown flag, so cleanup can interrupt
   blocked I/O workers and join them even if a process outside the group still
-  holds a socket open. It applies a bounded reader queue, maximum inbound line
-  length, cumulative per-turn transcript byte budget for non-completion
+  holds a socket open. It applies a bounded reader event queue, a maximum
+  inbound line length, a bounded telemetry event history with a dropped-event
+  counter, a cumulative per-turn transcript byte budget for non-completion
   messages, and monotonic deadlines on every send, receive, startup, and turn
   operation; EOF diagnosis grace is capped by the caller's remaining deadline.
-  Non-completion messages that exceed the transcript budget are omitted from
-  the retained transcript without stopping the session. A matching turn
-  completion is authoritative and always returned, even if retaining it
-  crosses the budget, so retained transcript memory stays bounded by the
-  budget plus that completion message. A standalone `receive` timeout leaves
-  the session running so a caller can poll again for a late reply; startup and
-  turn deadlines, cancellation (including an independent shared flag checked
-  during an active turn), protocol errors, and malformed or closed transports
-  terminate the child process group. Executable paths and relative `PATH`
-  entries are resolved against the caller's host working directory before the
-  child changes into the workspace, and only the pinned absolute program is
-  launched, so task workspace contents cannot redirect which binary runs.
-  Cleanup reports typed `CleanupFailed` errors when a group signal or bounded
-  leader reap fails and retains them across repeated cancellation; a leader
-  that outlives the reap deadline is transferred to the shared reaper instead
-  of being dropped. Startup worker-spawn failures whose cleanup fails also
+  Inbound frames exceeding the line limit are drained through their delimiter
+  and skipped rather than tearing down the session; skipped frames are counted,
+  non-completion messages that exceed the transcript budget are omitted from
+  the retained transcript without stopping the session, and `TurnResult`
+  reports `omitted_messages` and `omitted_approval_requests` so callers can
+  detect incomplete approval records (oversized frames are counted
+  conservatively because their type cannot be inspected without retaining the
+  frame). A matching turn completion is authoritative and always returned,
+  even if retaining it crosses the budget, so retained transcript memory stays
+  bounded by the budget plus that completion message. A standalone `receive`
+  timeout leaves the session running so a caller can poll again for a late
+  reply; startup and turn deadlines, cancellation (including an independent
+  shared flag checked during an active turn and before workspace validation in
+  `send`, plus the standalone `receive` timeout path), protocol errors, and
+  malformed or closed transports terminate the child process group.
+  Executable paths and relative `PATH` entries are resolved against the
+  caller's host working directory before the child changes into the workspace,
+  and an absolute pathname from that lookup is launched; bare commands try
+  `PATH` candidates in order and continue past candidates that cannot be
+  inspected or launched (including scripts with missing interpreters), while
+  an explicitly named broken executable returns `StartError` without searching
+  for a substitute. This does not exclude task-controlled executables or pin
+  executable identity: callers must supply a trusted host working directory,
+  `PATH`, and executable location outside task-controlled locations. Cleanup
+  reports typed `CleanupFailed` errors when a group signal or bounded leader
+  reap fails and retains them across repeated cancellation; a leader that
+  outlives the reap deadline is transferred to the shared reaper instead of
+  being dropped and quarantines the runner's canonical workspace until the
+  reaper confirms exit. Startup worker-spawn failures whose cleanup fails also
   surface as `CleanupFailed`. `kill` helpers are selected only from absolute
   system paths with cleared environments and bounded timeouts and diagnostic
   reads; a helper that outlives its reap window is likewise transferred to the
@@ -143,14 +167,21 @@ starving the scheduler.
   detaching it. The deferred-child queue is not capacity-bounded: repeated
   cleanup timeouts can accumulate pending live children if the host keeps
   admitting replacements, and final shutdown waits until all of them exit.
-  Callers must limit process admission. Stderr is discarded so it cannot fill
-  a pipe.
+  Callers must limit process admission. Workspace-tagged deferrals quarantine
+  the canonical workspace path until the reaper confirms the leader exited:
+  `ProcessSupervisor::is_workspace_cleanup_pending` reports the quarantine and
+  `wait_for_workspace_cleanup` acknowledges it, while `WorkspaceManager`
+  lifecycle operations and `CodexRunner::start` reject quarantined paths with
+  `WorkspaceCleanupPending` instead of letting a replacement take over before
+  the previous leader is confirmed stopped. Stderr is discarded so it cannot
+  fill a pipe.
 - `RetryPolicy.max_retries` bounds retry attempts; terminal state prevents
   unbounded retries.
-- Scheduler, reader, and transcript-retention queues are bounded; the
-  deferred-child cleanup queue is not capacity-bounded (see above and Residual
-  risk), and no worker is detached because the last reaper handle joins it
-  (per Rust Engineering Standard).
+- The reader event queue and per-turn transcript retention are bounded; the
+  scheduler task queue and the deferred-child cleanup queue are not
+  capacity-bounded and require caller-side admission limits (see above and
+  Residual risk). No worker is detached because the last reaper handle joins
+  it (per Rust Engineering Standard).
 
 **Residual risk:** Per-task memory limits not enforced at OS level; future
 cgroups/ulimit integration may be needed. Process-group signaling only reaches
@@ -163,9 +194,15 @@ accumulate deferred children beyond active-work limits if replacements keep
 being admitted, increasing resource use and delaying final shutdown until
 every deferred child exits. Callers must bound process admission; enforcing a
 hard bound would require reserving capacity before spawning processes that may
-need deferral. Hooks that leave same-group background work running after the
-leader exits, including success, have that work killed by cleanup before
-returning and must join it in the hook or use a separately managed service.
+need deferral. Workspace quarantine prevents the baseline adapters from
+reusing or recreating a tagged workspace path until the reaper acknowledges
+exit, but it does not itself stop a deferred leader and does not protect a
+path reused outside those adapters; callers must respect the quarantine and
+await acknowledgment before reusing a workspace path. Hooks that leave
+same-group background work running after the leader exits, including success,
+have that work signaled by cleanup before returning, but cleanup does not wait
+for those descendants to exit; such work may still be shutting down and must
+be joined in the hook or handled through a separately managed service.
 
 ### T4 — Unsafe code / FFI vulnerabilities
 
@@ -225,17 +262,23 @@ task execution.
 ## Security Properties (Baseline)
 
 1. **Workspace containment:** No workspace path escapes the canonical root;
-   symlinks are rejected, provided deployed workers cannot write to the root
-   or its ancestors (see T1 residual risk).
+   symlinks are rejected, provided deployed workers cannot write to the
+   canonical root, its ancestors, or workspace leaves (including unlinking or
+   replacing a leaf); pathname checks remain subject to the documented TOCTOU
+   deployment prerequisite (see T1 residual risk).
 2. **Secret isolation:** No tracker credentials reach child processes or logs.
-3. **Bounded concurrency:** Slot count is fixed; scheduler, reader, and
-   transcript-retention queues are bounded. The deferred-child cleanup queue is
-   not capacity-bounded and requires caller admission limits (see T3).
+3. **Bounded concurrency:** Slot count is fixed and limits active claims only;
+   the scheduler task queue is unbounded (`Scheduler::enqueue` has no capacity
+   check) and requires caller-side admission limits. The reader event queue and
+   per-turn transcript retention are bounded; the deferred-child cleanup queue
+   is not capacity-bounded and requires caller-side admission limits (see T3).
 4. **Bounded retries:** Max retries enforced; terminal state prevents loops.
 5. **Safe Rust:** `#![forbid(unsafe_code)]`; no first-party unsafe code.
 6. **Deterministic cleanup:** Child process groups are signaled before leader
    reaping on timeout, cancellation, error, or completion; cleanup failures
-   return typed errors; slots are released on complete/fail/cancel.
+   return typed errors; deferred workspace-tagged leaders quarantine their
+   workspace path until reaper acknowledgment; slots are released on
+   complete/fail/cancel.
 
 ## Out of Scope (Baseline)
 

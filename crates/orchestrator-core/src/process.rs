@@ -4,11 +4,12 @@
 //! process-state observation without reaping, and bounded process-group
 //! termination for supervised child processes. Safe Rust only.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -41,8 +42,14 @@ const HELPER_REAP_TIMEOUT: Duration = Duration::from_millis(100);
 /// Ordered candidates for the system `kill` utility.
 const KILL_PROGRAMS: &[&str] = &["/usr/bin/kill", "/bin/kill"];
 
+struct PendingChild {
+    child: Child,
+    workspace: Option<PathBuf>,
+}
+
 struct ReaperShared {
-    pending: Mutex<VecDeque<Child>>,
+    pending: Mutex<VecDeque<PendingChild>>,
+    quarantined_workspaces: Mutex<HashMap<PathBuf, usize>>,
     wake: Condvar,
     shutdown: AtomicBool,
 }
@@ -56,6 +63,8 @@ struct ReaperInner {
 ///
 /// Clones share one worker thread. The last clone dropped marks shutdown,
 /// keeps reaping every pending child until it exits, and joins the worker.
+/// Deferred leaders tagged with a workspace quarantine that workspace until
+/// the reaper confirms the leader exited.
 #[derive(Clone)]
 pub(crate) struct ProcessReaper {
     inner: Arc<ReaperInner>,
@@ -79,6 +88,14 @@ impl std::fmt::Debug for ProcessReaper {
 /// exits, and then joins the worker thread. The deferred-child queue is not
 /// capacity-bounded; callers must limit process admission and expect final
 /// shutdown to wait until all deferred children exit.
+///
+/// When cleanup defers a leader that belongs to a workspace, the supervisor
+/// quarantines that workspace path. [`ProcessSupervisor::is_workspace_cleanup_pending`]
+/// reports the quarantine and [`ProcessSupervisor::wait_for_workspace_cleanup`]
+/// acknowledges when the deferred leader has been reaped. Workspace reuse
+/// through [`crate::workspace::WorkspaceManager`] and
+/// [`crate::codex_runner::CodexRunner::start`] is rejected while the
+/// quarantine is active.
 #[derive(Clone, Debug)]
 pub struct ProcessSupervisor {
     reaper: ProcessReaper,
@@ -96,6 +113,33 @@ impl ProcessSupervisor {
 
     pub(crate) fn reaper(&self) -> ProcessReaper {
         self.reaper.clone()
+    }
+
+    /// Returns true while a deferred leader attributed to `workspace` has not
+    /// yet been confirmed exited and reaped by the shared reaper.
+    pub fn is_workspace_cleanup_pending(&self, workspace: &Path) -> bool {
+        self.reaper.is_workspace_cleanup_pending(workspace)
+    }
+
+    /// Waits up to `timeout` for deferred cleanup attributed to `workspace`
+    /// to be acknowledged by the reaper.
+    ///
+    /// Returns `true` once no deferred leader remains for `workspace`, or
+    /// `false` if the timeout expires first.
+    pub fn wait_for_workspace_cleanup(&self, workspace: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
+        loop {
+            if !self.is_workspace_cleanup_pending(workspace) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(REAP_POLL_INTERVAL.min(remaining));
+        }
     }
 }
 
@@ -118,6 +162,7 @@ impl ProcessReaper {
     pub(crate) fn new() -> io::Result<Self> {
         let shared = Arc::new(ReaperShared {
             pending: Mutex::new(VecDeque::new()),
+            quarantined_workspaces: Mutex::new(HashMap::new()),
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
         });
@@ -138,9 +183,35 @@ impl ProcessReaper {
     /// Pending deferred children are not capacity-bounded; callers must limit
     /// process admission while cleanup timeouts can accumulate live children.
     pub(crate) fn defer(&self, child: Child) {
+        self.enqueue_pending(PendingChild {
+            child,
+            workspace: None,
+        });
+    }
+
+    /// Transfers `child` to the reaper and quarantines `workspace` until the
+    /// reaper confirms the child exited.
+    pub(crate) fn defer_for_workspace(&self, child: Child, workspace: &Path) {
+        let mut quarantined = lock_quarantined(&self.inner.shared);
+        let count = quarantined.entry(workspace.to_path_buf()).or_insert(0usize);
+        *count = count.saturating_add(1);
+        drop(quarantined);
+        self.enqueue_pending(PendingChild {
+            child,
+            workspace: Some(workspace.to_path_buf()),
+        });
+    }
+
+    fn enqueue_pending(&self, pending_child: PendingChild) {
         let mut pending = lock_pending(&self.inner.shared);
-        pending.push_back(child);
+        pending.push_back(pending_child);
         self.inner.shared.wake.notify_one();
+    }
+
+    pub(crate) fn is_workspace_cleanup_pending(&self, workspace: &Path) -> bool {
+        lock_quarantined(&self.inner.shared)
+            .get(workspace)
+            .is_some_and(|&count| count > 0)
     }
 }
 
@@ -161,8 +232,15 @@ impl Drop for ReaperInner {
     }
 }
 
-fn lock_pending(shared: &ReaperShared) -> MutexGuard<'_, VecDeque<Child>> {
+fn lock_pending(shared: &ReaperShared) -> MutexGuard<'_, VecDeque<PendingChild>> {
     match shared.pending.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn lock_quarantined(shared: &ReaperShared) -> MutexGuard<'_, HashMap<PathBuf, usize>> {
+    match shared.quarantined_workspaces.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
@@ -170,8 +248,8 @@ fn lock_pending(shared: &ReaperShared) -> MutexGuard<'_, VecDeque<Child>> {
 
 fn wait_pending<'a>(
     condvar: &Condvar,
-    guard: MutexGuard<'a, VecDeque<Child>>,
-) -> MutexGuard<'a, VecDeque<Child>> {
+    guard: MutexGuard<'a, VecDeque<PendingChild>>,
+) -> MutexGuard<'a, VecDeque<PendingChild>> {
     match condvar.wait(guard) {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -180,17 +258,31 @@ fn wait_pending<'a>(
 
 fn wait_pending_timeout<'a>(
     condvar: &Condvar,
-    guard: MutexGuard<'a, VecDeque<Child>>,
+    guard: MutexGuard<'a, VecDeque<PendingChild>>,
     timeout: Duration,
-) -> MutexGuard<'a, VecDeque<Child>> {
+) -> MutexGuard<'a, VecDeque<PendingChild>> {
     match condvar.wait_timeout(guard, timeout) {
         Ok((guard, _)) => guard,
         Err(poisoned) => poisoned.into_inner().0,
     }
 }
 
+fn release_workspace_quarantine(shared: &ReaperShared, workspace: Option<&Path>) {
+    let Some(workspace) = workspace else {
+        return;
+    };
+    let mut quarantined = lock_quarantined(shared);
+    if let Some(count) = quarantined.get_mut(workspace) {
+        if *count <= 1 {
+            quarantined.remove(workspace);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
 fn reaper_loop(shared: Arc<ReaperShared>) {
-    let mut pending = VecDeque::new();
+    let mut pending: VecDeque<PendingChild> = VecDeque::new();
     loop {
         {
             let mut queued = lock_pending(&shared);
@@ -204,11 +296,17 @@ fn reaper_loop(shared: Arc<ReaperShared>) {
             }
         }
         let mut still_running = VecDeque::new();
-        for mut child in pending.drain(..) {
-            match child.try_wait() {
-                Ok(Some(_)) => {}
-                Ok(None) => still_running.push_back(child),
-                Err(_) => {}
+        for mut pending_child in pending.drain(..) {
+            match pending_child.child.try_wait() {
+                Ok(Some(_)) => {
+                    release_workspace_quarantine(&shared, pending_child.workspace.as_deref());
+                }
+                Ok(None) => still_running.push_back(pending_child),
+                Err(_) => {
+                    // The wait error prevents confirming exit; keep any
+                    // workspace quarantine in place rather than permitting
+                    // reuse of a workspace that may still be accessed.
+                }
             }
         }
         pending = still_running;
@@ -369,13 +467,21 @@ fn reap_child_within(mut child: Child, timeout: Duration) -> Result<(), Child> {
 }
 
 /// Test helper that leaves a live child unsignaled so it is deferred to the
-/// shared reaper after a short reap deadline.
+/// shared reaper after a short reap deadline, optionally quarantining its
+/// workspace until the reaper confirms exit.
 #[cfg(test)]
 pub(crate) fn defer_live_child_for_test(
     child: Child,
     reaper: &ProcessReaper,
+    workspace: Option<&Path>,
 ) -> ProcessTermination {
-    terminate_child_process_with_programs(child, &["/bin/true"], Duration::from_millis(50), reaper)
+    terminate_child_process_with_programs_workspace(
+        child,
+        &["/bin/true"],
+        Duration::from_millis(50),
+        reaper,
+        workspace,
+    )
 }
 
 /// Forces a timed-out helper down, deferring ownership if it outlives the bound.
@@ -453,15 +559,44 @@ pub(crate) struct ProcessTermination {
 /// the PID and process-group ID reserved until the group signal is issued.
 /// If the leader outlives the reap deadline, its handle is transferred to
 /// `reaper`, a cleanup error is reported, and reaping completes once it exits.
+#[cfg(test)]
 pub(crate) fn terminate_child_process(child: Child, reaper: &ProcessReaper) -> ProcessTermination {
     terminate_child_process_with_programs(child, KILL_PROGRAMS, CHILD_REAP_TIMEOUT, reaper)
 }
 
+/// Terminates a child process and its process group like
+/// `terminate_child_process`, quarantining `workspace` in `reaper` until a
+/// deferred leader is confirmed exited.
+pub(crate) fn terminate_child_process_for_workspace(
+    child: Child,
+    reaper: &ProcessReaper,
+    workspace: Option<&Path>,
+) -> ProcessTermination {
+    terminate_child_process_with_programs_workspace(
+        child,
+        KILL_PROGRAMS,
+        CHILD_REAP_TIMEOUT,
+        reaper,
+        workspace,
+    )
+}
+
+#[cfg(test)]
 fn terminate_child_process_with_programs(
+    child: Child,
+    programs: &[&str],
+    reap_timeout: Duration,
+    reaper: &ProcessReaper,
+) -> ProcessTermination {
+    terminate_child_process_with_programs_workspace(child, programs, reap_timeout, reaper, None)
+}
+
+fn terminate_child_process_with_programs_workspace(
     mut child: Child,
     programs: &[&str],
     reap_timeout: Duration,
     reaper: &ProcessReaper,
+    workspace: Option<&Path>,
 ) -> ProcessTermination {
     let pid = child.id();
     let mut errors = Vec::new();
@@ -483,7 +618,7 @@ fn terminate_child_process_with_programs(
             }
         }
     }
-    let (status, reap_error) = reap_child_with_deadline(child, reap_timeout, reaper);
+    let (status, reap_error) = reap_child_with_deadline(child, reap_timeout, reaper, workspace);
     if let Some(error) = reap_error {
         errors.push(error);
     }
@@ -501,6 +636,7 @@ fn reap_child_with_deadline(
     mut child: Child,
     timeout: Duration,
     reaper: &ProcessReaper,
+    workspace: Option<&Path>,
 ) -> (Option<ExitStatus>, Option<String>) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -510,7 +646,11 @@ fn reap_child_with_deadline(
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     let pid = child.id();
-                    reaper.defer(child);
+                    if let Some(workspace) = workspace {
+                        reaper.defer_for_workspace(child, workspace);
+                    } else {
+                        reaper.defer(child);
+                    }
                     return (
                         None,
                         Some(format!(
@@ -521,10 +661,17 @@ fn reap_child_with_deadline(
                 thread::sleep(REAP_POLL_INTERVAL.min(remaining));
             }
             Err(error) => {
-                reaper.defer(child);
+                let pid = child.id();
+                if let Some(workspace) = workspace {
+                    reaper.defer_for_workspace(child, workspace);
+                } else {
+                    reaper.defer(child);
+                }
                 return (
                     None,
-                    Some(format!("child wait failed: {error}; deferred reaping")),
+                    Some(format!(
+                        "child process {pid} wait failed: {error}; deferred reaping"
+                    )),
                 );
             }
         }
@@ -579,6 +726,63 @@ pub(crate) enum ProcessStatus {
     Exited,
     /// The process no longer exists on the host.
     Missing,
+}
+
+/// Unwind-safe release gate for polling test children.
+///
+/// The child blocks on its stdin pipe until the test writes `release` or the
+/// gate is dropped, which closes the last writer and gives the child EOF.
+#[cfg(test)]
+pub(crate) struct ReleaseGate {
+    writer: Option<UnixStream>,
+}
+
+#[cfg(test)]
+impl ReleaseGate {
+    /// Creates a gate paired with the child-side stdin stream.
+    pub(crate) fn pair() -> io::Result<(Self, UnixStream)> {
+        let (writer, reader) = UnixStream::pair()?;
+        Ok((
+            Self {
+                writer: Some(writer),
+            },
+            reader,
+        ))
+    }
+
+    /// Releases the child explicitly and closes the writer.
+    pub(crate) fn release(mut self) {
+        use std::io::Write;
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.write_all(b"release\n");
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        let _ = self.writer.take();
+    }
+}
+
+/// Shell loop that exits on an explicit `release` line or stdin EOF.
+#[cfg(test)]
+pub(crate) const RELEASE_GATE_SCRIPT: &str = r#"while IFS= read -r line; do
+if [ "$line" = "release" ]; then exit 0; fi
+done
+exit 0
+"#;
+
+/// Spawns a release-gated test child whose gate closes on drop/unwind.
+#[cfg(test)]
+pub(crate) fn spawn_release_gated_test_child() -> io::Result<(Child, ReleaseGate)> {
+    let (gate, reader) = ReleaseGate::pair()?;
+    let child = Command::new("/bin/sh")
+        .args(["-c", RELEASE_GATE_SCRIPT])
+        .stdin(Stdio::from(OwnedFd::from(reader)))
+        .spawn()?;
+    Ok((child, gate))
 }
 
 /// Test helper: returns the observed process status, distinguishing a missing
@@ -825,25 +1029,11 @@ mod tests {
         );
     }
 
-    fn spawn_release_gated_child(release: &std::path::Path) -> Child {
-        Command::new("/bin/sh")
-            .args([
-                "-c",
-                "while [ ! -e \"$1\" ]; do sleep 0.01; done",
-                "sh",
-                release.to_str().expect("release path should be UTF-8"),
-            ])
-            .spawn()
-            .expect("release-gated child should spawn")
-    }
-
     #[test]
     fn dropping_reaper_handle_does_not_join_until_supervisor_shutdown() {
-        let fixture = tempfile::tempdir().expect("temp fixture");
-        let release = fixture.path().join("release");
         let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let component_reaper = supervisor.reaper();
-        let child = spawn_release_gated_child(&release);
+        let (child, gate) = spawn_release_gated_test_child().expect("release-gated child");
         let pid = child.id();
         supervisor.reaper().defer(child);
 
@@ -873,7 +1063,7 @@ mod tests {
             shutdown_rx.try_recv().is_err(),
             "supervisor shutdown should wait while the deferred child is held"
         );
-        std::fs::write(&release, b"release").expect("release deferred child");
+        gate.release();
         shutdown_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("supervisor shutdown should return after the child is released and reaped");
@@ -964,14 +1154,16 @@ mod tests {
             .status()
             .expect("launch fixture test process");
         assert!(status.success(), "fixture test process should pass");
+        assert!(
+            fixture.path().join("env.out").exists(),
+            "nested fixture test must produce env.out; a stale --exact selector could run zero tests"
+        );
     }
 
     #[test]
     fn dropping_reaper_joins_worker_until_deferred_child_is_reaped() {
-        let fixture = tempfile::tempdir().expect("temp fixture");
-        let release = fixture.path().join("release");
         let reaper = ProcessReaper::new().expect("create process reaper");
-        let child = spawn_release_gated_child(&release);
+        let (child, gate) = spawn_release_gated_test_child().expect("release-gated child");
         let pid = child.id();
         reaper.defer(child);
 
@@ -989,7 +1181,7 @@ mod tests {
             matches!(process_status(pid), Ok(ProcessStatus::Running)),
             "child should stay pending while release is held"
         );
-        std::fs::write(&release, b"release").expect("release deferred child");
+        gate.release();
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("shutdown should join the reaper until the released child exits");
@@ -997,6 +1189,39 @@ mod tests {
         assert!(
             matches!(process_status(pid), Ok(ProcessStatus::Missing)),
             "deferred child should already be reaped when shutdown returns"
+        );
+    }
+
+    #[test]
+    fn deferred_workspace_child_quarantines_workspace_until_reaped() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let fixture = tempfile::tempdir().expect("temp workspace fixture");
+        let workspace = fixture.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let (child, gate) = spawn_release_gated_test_child().expect("release-gated child");
+        let pid = child.id();
+        supervisor.reaper().defer_for_workspace(child, &workspace);
+        assert!(
+            supervisor.is_workspace_cleanup_pending(&workspace),
+            "deferred leader should quarantine its workspace"
+        );
+        assert!(
+            !supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_millis(30)),
+            "quarantine should remain while the deferred child is held"
+        );
+        assert!(
+            matches!(process_status(pid), Ok(ProcessStatus::Running)),
+            "release-gated child should stay live until released"
+        );
+        gate.release();
+        assert!(
+            supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_secs(2)),
+            "reaper should acknowledge cleanup after reaping the deferred child"
+        );
+        assert!(!supervisor.is_workspace_cleanup_pending(&workspace));
+        assert!(
+            wait_for_process_reaped(pid, Duration::from_secs(2)),
+            "deferred workspace child should be reaped"
         );
     }
 

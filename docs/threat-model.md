@@ -98,21 +98,36 @@ starving the scheduler.
   within a bounded reap deadline, and supports cooperative cancellation. Group
   signal or bounded-reap failures return typed `ProcessGroupCleanupFailed`
   errors instead of silently claiming cleanup; a leader that outlives the reap
-  deadline is transferred to the shared reaper and reaped after it exits. An
-  observation failure whose cleanup succeeds returns `IoError`, while
+  deadline is transferred to the shared reaper and reaped after it exits, so
+  cleanup can return `ProcessGroupCleanupFailed` before the leader is reaped.
+  An observation failure whose cleanup succeeds returns `IoError`, while
   observation failure followed by cleanup failure returns
   `ProcessGroupCleanupFailed` with both causes. A hook leader may already have
   exited, including successfully, before cleanup fails, so callers must not
   treat that error as proof the hook had no effect or blindly replay it.
-  Cleanup signals the whole process group before returning, including after a
-  successful leader exit, but does not wait for same-group descendants to
-  exit; an integration that needs same-group background work to finish must
-  join it within the hook or transfer ownership to a separately managed
-  service. If cleanup defers a live hook leader to the shared reaper, the
-  workspace path is quarantined until the reaper confirms the leader exited;
-  lifecycle operations on that path return `WorkspaceCleanupPending`, and
-  `ProcessSupervisor::wait_for_workspace_cleanup` acknowledges when the
-  quarantine clears.
+  Cleanup signals the whole process group before returning after successful
+  signaling, including after a successful leader exit, but does not wait for
+  same-group descendants to exit; an integration that needs same-group
+  background work to finish must join it within the hook or transfer ownership
+  to a separately managed service. If process-group signaling fails, cleanup
+  attempts to kill only the leader directly; same-group descendants may remain
+  unsignaled or running, and reaping the leader does not confirm descendant
+  exit. That failure also quarantines the workspace until callers resolve the
+  typed cleanup error, independently verify no same-group process remains, and
+  call `ProcessSupervisor::confirm_workspace_group_cleanup`; callers must not
+  reuse the workspace while the failure is unresolved. If cleanup defers a live
+  hook leader to the shared reaper, the workspace path is quarantined until the
+  reaper confirms the leader exited; reaper wait errors retain the child handle
+  and quarantine for retry, releasing only after the reaper reaps the leader or
+  independently observes that its PID is gone. Lifecycle operations on a
+  quarantined path return `WorkspaceCleanupPending`, and
+  `ProcessSupervisor::wait_for_workspace_cleanup` reports acknowledgment (or a
+  typed error when the workspace identity cannot be resolved) once the
+  quarantine clears. Admission and the protected action are serialized per
+  workspace with cleanup deferral publication through a lifecycle lease shared
+  by `WorkspaceManager` and `CodexRunner::start`. All components managing a
+  workspace must share the same `ProcessSupervisor`, because each
+  `ProcessSupervisor::new` instance has separate quarantine and lease state.
 - `CodexRunner` supervises child stdin/stdout over local sockets with bounded
   read/write timeouts and a shared shutdown flag, so cleanup can interrupt
   blocked I/O workers and join them even if a process outside the group still
@@ -122,43 +137,56 @@ starving the scheduler.
   messages, and monotonic deadlines on every send, receive, startup, and turn
   operation; EOF diagnosis grace is capped by the caller's remaining deadline.
   Inbound frames exceeding the line limit are drained through their delimiter
-  and skipped rather than tearing down the session; skipped frames are counted,
-  non-completion messages that exceed the transcript budget are omitted from
-  the retained transcript without stopping the session, and `TurnResult`
-  reports `omitted_messages` and `omitted_approval_requests` so callers can
-  detect incomplete approval records (oversized frames are counted
-  conservatively because their type cannot be inspected without retaining the
-  frame). A matching turn completion is authoritative and always returned,
-  even if retaining it crosses the budget, so retained transcript memory stays
-  bounded by the budget plus that completion message. A standalone `receive`
-  timeout leaves the session running so a caller can poll again for a late
-  reply; startup and turn deadlines, cancellation (including an independent
-  shared flag checked during an active turn and before workspace validation in
-  `send`, plus the standalone `receive` timeout path), protocol errors, and
-  malformed or closed transports terminate the child process group.
-  Executable paths and relative `PATH` entries are resolved against the
-  caller's host working directory before the child changes into the workspace,
-  and an absolute pathname from that lookup is launched; bare commands try
-  `PATH` candidates in order and continue past candidates that cannot be
-  inspected or launched (including scripts with missing interpreters), while
-  an explicitly named broken executable returns `StartError` without searching
-  for a substitute. This does not exclude task-controlled executables or pin
-  executable identity: callers must supply a trusted host working directory,
-  `PATH`, and executable location outside task-controlled locations. Cleanup
-  reports typed `CleanupFailed` errors when a group signal or bounded leader
-  reap fails and retains them across repeated cancellation; a leader that
-  outlives the reap deadline is transferred to the shared reaper instead of
-  being dropped and quarantines the runner's canonical workspace until the
-  reaper confirms exit. Startup worker-spawn failures whose cleanup fails also
-  surface as `CleanupFailed`. `kill` helpers are selected only from absolute
-  system paths with cleared environments and bounded timeouts and diagnostic
-  reads; a helper that outlives its reap window is likewise transferred to the
-  shared reaper.
+  without being retained; only a frame whose bounded prefix parsing establishes
+  a top-level `type` of `telemetry` is classified safe-to-omit, counted, and
+  skipped without tearing down the session. Oversized error, ready, completion,
+  approval, unknown, unclassified, or unparseable frames return a typed
+  `FramingError` and retire the session rather than reporting a turn result;
+  classification never retains more than the bounded prefix. Non-completion
+  messages that exceed the transcript budget are omitted from the retained
+  transcript without stopping the session, and `TurnResult` reports
+  `omitted_messages` (transcript omissions plus safely skipped oversized
+  telemetry) and `omitted_approval_requests` (matching approval requests
+  omitted by the transcript budget) so callers can detect incomplete approval
+  records. A matching turn completion is authoritative and returned even if
+  retaining it crosses the budget, so retained transcript memory stays bounded
+  by the budget plus that completion message; this guarantee applies only to a
+  completion frame within the inbound line limit, because an oversized
+  completion frame is not retained or accepted as a completion and instead
+  produces a framing error. A standalone `receive` timeout leaves the session
+  running so a caller can poll again for a late reply; startup and turn
+  deadlines, cancellation (including an independent shared flag checked during
+  an active turn and before workspace validation in `send`, plus the
+  standalone `receive` timeout path), protocol errors, and malformed or closed
+  transports terminate the child process group. Executable paths and relative
+  `PATH` entries are resolved against the caller's host working directory
+  before the child changes into the workspace, and an absolute pathname from
+  that lookup is launched; bare commands inspect and attempt host-absolute
+  `PATH` candidates in order, continue past candidates that cannot be inspected
+  or launched (including scripts with missing interpreters), and stop
+  inspecting `PATH` as soon as one launches, while an explicitly named broken
+  executable returns `StartError` without searching for a substitute. This
+  does not exclude task-controlled executables or pin executable identity:
+  callers must supply a trusted host working directory, `PATH`, and executable
+  location outside task-controlled locations. Cleanup reports typed
+  `CleanupFailed` errors when a group signal or bounded leader reap fails and
+  retains them across repeated cancellation; a leader that outlives the reap
+  deadline is transferred to the shared reaper instead of being dropped and
+  quarantines the runner's canonical workspace until reaper acknowledgment.
+  Failed group signaling kills only the leader directly, may leave same-group
+  descendants running, and quarantines the workspace until callers resolve the
+  cleanup error and explicitly confirm group cleanup. Startup worker-spawn
+  failures whose cleanup fails also surface as `CleanupFailed`. `kill` helpers
+  are selected only from absolute system paths with cleared environments and
+  bounded timeouts and diagnostic reads; a helper that outlives its reap window
+  is likewise transferred to the shared reaper.
 - `ProcessSupervisor` owns the reaper shared by `CodexRunner` and
-  `WorkspaceManager`; a supervisor must outlive every component that borrows
-  its reaper handle. While the supervisor remains alive, failed startup and
-  component teardown drop only their borrowed reaper handle, so they return
-  after bounded foreground cleanup while the supervisor keeps reaping
+  `WorkspaceManager`; all components managing the same workspace must share
+  one supervisor, because each `ProcessSupervisor::new` has its own quarantine
+  map and lifecycle leases, and a supervisor must outlive every component that
+  borrows its reaper handle. While the supervisor remains alive, failed startup
+  and component teardown drop only their borrowed reaper handle, so they
+  return after bounded foreground cleanup while the supervisor keeps reaping
   abandoned helpers and leaders after exit. If the supervisor is dropped first,
   dropping a remaining component drops the last reaper handle, which may join
   the worker and wait for deferred children. Dropping the last reaper
@@ -170,11 +198,17 @@ starving the scheduler.
   Callers must limit process admission. Workspace-tagged deferrals quarantine
   the canonical workspace path until the reaper confirms the leader exited:
   `ProcessSupervisor::is_workspace_cleanup_pending` reports the quarantine and
-  `wait_for_workspace_cleanup` acknowledges it, while `WorkspaceManager`
-  lifecycle operations and `CodexRunner::start` reject quarantined paths with
+  `wait_for_workspace_cleanup` acknowledges it (returning a typed error for an
+  unresolvable workspace identity), while `WorkspaceManager` lifecycle
+  operations and `CodexRunner::start` reject quarantined paths with
   `WorkspaceCleanupPending` instead of letting a replacement take over before
-  the previous leader is confirmed stopped. Stderr is discarded so it cannot
-  fill a pipe.
+  the previous leader is confirmed stopped. Failed process-group signaling
+  records a separate quarantine that only explicit
+  `confirm_workspace_group_cleanup` clears after callers independently verify
+  all same-group processes exited. A wait error while reaping never releases
+  the quarantine by itself: the reaper retains and retries the child handle,
+  failing closed until the leader is reaped or independently observed gone.
+  Stderr is discarded so it cannot fill a pipe.
 - `RetryPolicy.max_retries` bounds retry attempts; terminal state prevents
   unbounded retries.
 - The reader event queue and per-turn transcript retention are bounded; the
@@ -188,21 +222,28 @@ cgroups/ulimit integration may be needed. Process-group signaling only reaches
 processes that remain in the child's group; a process that creates a new
 session or process group can escape termination (cleanup still reports success
 for the group it could signal, bounds shutdown of I/O workers, and does not
-claim the escaped process exited). The shared deferred-child cleanup queue is
-not capacity-bounded: repeated cleanup attempts that leave children alive can
-accumulate deferred children beyond active-work limits if replacements keep
-being admitted, increasing resource use and delaying final shutdown until
-every deferred child exits. Callers must bound process admission; enforcing a
-hard bound would require reserving capacity before spawning processes that may
-need deferral. Workspace quarantine prevents the baseline adapters from
-reusing or recreating a tagged workspace path until the reaper acknowledges
-exit, but it does not itself stop a deferred leader and does not protect a
-path reused outside those adapters; callers must respect the quarantine and
-await acknowledgment before reusing a workspace path. Hooks that leave
-same-group background work running after the leader exits, including success,
-have that work signaled by cleanup before returning, but cleanup does not wait
-for those descendants to exit; such work may still be shutting down and must
-be joined in the hook or handled through a separately managed service.
+claim the escaped process exited). When process-group signaling itself fails,
+cleanup kills only the leader directly and leaves same-group descendants
+running and unsignaled; the workspace stays quarantined until callers resolve
+the typed cleanup failure, independently verify group cleanup, and explicitly
+confirm it. The shared deferred-child cleanup queue is not capacity-bounded:
+repeated cleanup attempts that leave children alive can accumulate deferred
+children beyond active-work limits if replacements keep being admitted,
+increasing resource use and delaying final shutdown until every deferred child
+exits. Callers must bound process admission; enforcing a hard bound would
+require reserving capacity before spawning processes that may need deferral.
+Workspace quarantine and lifecycle serialization prevent the baseline adapters
+from reusing, recreating, or racing with a tagged workspace path while it is
+quarantined, and all components managing a workspace must share one
+`ProcessSupervisor` to observe the same quarantine and lease state; quarantine
+does not itself stop a deferred leader or confirm failed group cleanup, does
+not protect a path reused or modified outside those adapters, and requires
+callers to respect it and await acknowledgment or explicit group-cleanup
+confirmation before reuse. Hooks that leave same-group background work running
+after the leader exits, including success, have that work signaled by cleanup
+before returning when group signaling succeeds, but cleanup does not wait for
+those descendants to exit; such work may still be shutting down and must be
+joined in the hook or handled through a separately managed service.
 
 ### T4 — Unsafe code / FFI vulnerabilities
 
@@ -275,10 +316,13 @@ task execution.
 4. **Bounded retries:** Max retries enforced; terminal state prevents loops.
 5. **Safe Rust:** `#![forbid(unsafe_code)]`; no first-party unsafe code.
 6. **Deterministic cleanup:** Child process groups are signaled before leader
-   reaping on timeout, cancellation, error, or completion; cleanup failures
-   return typed errors; deferred workspace-tagged leaders quarantine their
-   workspace path until reaper acknowledgment; slots are released on
-   complete/fail/cancel.
+   reaping on timeout, cancellation, error, or completion where group signaling
+   succeeds; cleanup failures return typed errors, with failed group signaling
+   leaving only leader kill available and quarantining the workspace until
+   explicit confirmation; deferred workspace-tagged leaders quarantine their
+   workspace path until reaper acknowledgment; workspace admission is
+   serialized with cleanup publication through a lease shared through one
+   supervisor; slots are released on complete/fail/cancel.
 
 ## Out of Scope (Baseline)
 

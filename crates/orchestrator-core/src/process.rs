@@ -4,7 +4,7 @@
 //! process-state observation without reaping, and bounded process-group
 //! termination for supervised child processes. Safe Rust only.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,8 +50,38 @@ struct PendingChild {
 struct ReaperShared {
     pending: Mutex<VecDeque<PendingChild>>,
     quarantined_workspaces: Mutex<HashMap<PathBuf, usize>>,
+    unconfirmed_workspaces: Mutex<HashSet<PathBuf>>,
+    workspace_gates: Mutex<HashMap<PathBuf, Weak<WorkspaceGate>>>,
     wake: Condvar,
     shutdown: AtomicBool,
+}
+
+struct WorkspaceGate {
+    state: Mutex<WorkspaceGateState>,
+    available: Condvar,
+}
+
+struct WorkspaceGateState {
+    owner: Option<thread::ThreadId>,
+    depth: usize,
+}
+
+pub(crate) struct WorkspaceLease {
+    gate: Arc<WorkspaceGate>,
+}
+
+impl Drop for WorkspaceLease {
+    fn drop(&mut self) {
+        let mut state = lock_gate_state(&self.gate);
+        if state.depth > 1 {
+            state.depth -= 1;
+            return;
+        }
+        state.owner = None;
+        state.depth = 0;
+        drop(state);
+        self.gate.available.notify_one();
+    }
 }
 
 struct ReaperInner {
@@ -103,6 +133,11 @@ pub struct ProcessSupervisor {
 
 impl ProcessSupervisor {
     /// Creates a supervisor and starts its shared reaping worker.
+    ///
+    /// Each supervisor has its own quarantine and lifecycle-lease state. All
+    /// components that manage the same workspace must share one supervisor;
+    /// a different supervisor cannot observe deferrals or group-signal
+    /// failure quarantines recorded here.
     pub fn new() -> Result<Self, ProcessSupervisorError> {
         ProcessReaper::new()
             .map(|reaper| Self { reaper })
@@ -115,31 +150,61 @@ impl ProcessSupervisor {
         self.reaper.clone()
     }
 
-    /// Returns true while a deferred leader attributed to `workspace` has not
-    /// yet been confirmed exited and reaped by the shared reaper.
+    /// Returns true while cleanup attributed to `workspace` remains
+    /// quarantined: either a deferred leader has not yet been confirmed
+    /// exited by the shared reaper, or process-group signaling failed and has
+    /// not been explicitly confirmed resolved.
+    ///
+    /// Fails closed (returns `true`) when the path identity cannot be resolved.
     pub fn is_workspace_cleanup_pending(&self, workspace: &Path) -> bool {
         self.reaper.is_workspace_cleanup_pending(workspace)
     }
 
-    /// Waits up to `timeout` for deferred cleanup attributed to `workspace`
-    /// to be acknowledged by the reaper.
+    /// Waits up to `timeout` for quarantined cleanup attributed to `workspace`
+    /// to clear.
     ///
-    /// Returns `true` once no deferred leader remains for `workspace`, or
-    /// `false` if the timeout expires first.
-    pub fn wait_for_workspace_cleanup(&self, workspace: &Path, timeout: Duration) -> bool {
+    /// Returns `Ok(true)` once no deferred leader remains and no unresolved
+    /// group-signal failure holds the workspace, or `Ok(false)` if the timeout
+    /// expires first. Returns `Err` when the supplied path identity cannot be
+    /// resolved, rather than acknowledging cleanup for an unknown path.
+    pub fn wait_for_workspace_cleanup(
+        &self,
+        workspace: &Path,
+        timeout: Duration,
+    ) -> Result<bool, WorkspaceCleanupError> {
+        let key = resolve_workspace_key(workspace)?;
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);
         loop {
-            if !self.is_workspace_cleanup_pending(workspace) {
-                return true;
+            if !self.reaper.is_key_cleanup_pending(&key) {
+                return Ok(true);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return false;
+                return Ok(false);
             }
             thread::sleep(REAP_POLL_INTERVAL.min(remaining));
         }
+    }
+
+    /// Clears a workspace quarantine recorded after process-group signaling
+    /// failed, once the caller has independently confirmed that all processes
+    /// in the failed group have exited.
+    ///
+    /// This method does not verify that confirmation and does not acknowledge
+    /// a deferred leader; use
+    /// [`ProcessSupervisor::wait_for_workspace_cleanup`] for deferred-leader
+    /// acknowledgment. Calling this while a same-group descendant is still
+    /// running permits workspace reuse and is unsafe.
+    pub fn confirm_workspace_group_cleanup(
+        &self,
+        workspace: &Path,
+    ) -> Result<(), WorkspaceCleanupError> {
+        let key = resolve_workspace_key(workspace)?;
+        let _lease = self.reaper.workspace_lease(&key);
+        lock_unconfirmed(&self.reaper.inner.shared).remove(&key);
+        Ok(())
     }
 }
 
@@ -157,12 +222,42 @@ impl std::fmt::Display for ProcessSupervisorError {
 
 impl std::error::Error for ProcessSupervisorError {}
 
+/// Error returned when a workspace cleanup identity cannot be resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceCleanupError {
+    /// The workspace path identity could not be canonicalized or resolved.
+    UnresolvablePath {
+        /// The supplied path.
+        path: PathBuf,
+        /// Underlying resolution failure detail.
+        source: String,
+    },
+}
+
+impl std::fmt::Display for WorkspaceCleanupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WorkspaceCleanupError::UnresolvablePath { path, source } => {
+                write!(
+                    f,
+                    "workspace path cannot be resolved {}: {source}",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for WorkspaceCleanupError {}
+
 impl ProcessReaper {
     /// Spawns the owned reaping worker thread.
     pub(crate) fn new() -> io::Result<Self> {
         let shared = Arc::new(ReaperShared {
             pending: Mutex::new(VecDeque::new()),
             quarantined_workspaces: Mutex::new(HashMap::new()),
+            unconfirmed_workspaces: Mutex::new(HashSet::new()),
+            workspace_gates: Mutex::new(HashMap::new()),
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
         });
@@ -191,15 +286,30 @@ impl ProcessReaper {
 
     /// Transfers `child` to the reaper and quarantines `workspace` until the
     /// reaper confirms the child exited.
+    ///
+    /// The quarantine is published while holding the workspace lifecycle
+    /// lease so it cannot slip between another operation's admission check
+    /// and its protected action.
     pub(crate) fn defer_for_workspace(&self, child: Child, workspace: &Path) {
-        let mut quarantined = lock_quarantined(&self.inner.shared);
-        let count = quarantined.entry(workspace.to_path_buf()).or_insert(0usize);
-        *count = count.saturating_add(1);
-        drop(quarantined);
+        let key = workspace_key(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let _lease = self.workspace_lease_for_key(&key);
+        {
+            let mut quarantined = lock_quarantined(&self.inner.shared);
+            let count = quarantined.entry(key.clone()).or_insert(0usize);
+            *count = count.saturating_add(1);
+        }
         self.enqueue_pending(PendingChild {
             child,
-            workspace: Some(workspace.to_path_buf()),
+            workspace: Some(key),
         });
+    }
+
+    /// Records an unresolved group-signal failure quarantine for `workspace`
+    /// until explicit confirmation.
+    pub(crate) fn quarantine_workspace_after_signal_failure(&self, workspace: &Path) {
+        let key = workspace_key(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let _lease = self.workspace_lease_for_key(&key);
+        lock_unconfirmed(&self.inner.shared).insert(key);
     }
 
     fn enqueue_pending(&self, pending_child: PendingChild) {
@@ -209,9 +319,71 @@ impl ProcessReaper {
     }
 
     pub(crate) fn is_workspace_cleanup_pending(&self, workspace: &Path) -> bool {
-        lock_quarantined(&self.inner.shared)
-            .get(workspace)
-            .is_some_and(|&count| count > 0)
+        let Ok(key) = workspace_key(workspace) else {
+            return true;
+        };
+        self.is_key_cleanup_pending(&key)
+    }
+
+    fn is_key_cleanup_pending(&self, key: &Path) -> bool {
+        let deferred = lock_quarantined(&self.inner.shared)
+            .get(key)
+            .is_some_and(|&count| count > 0);
+        deferred || lock_unconfirmed(&self.inner.shared).contains(key)
+    }
+
+    /// Acquires the shared per-workspace lifecycle lease.
+    ///
+    /// The lease is reentrant on the acquiring thread so cleanup paths that
+    /// already hold the lease can publish a deferral without deadlocking; it
+    /// must be dropped on the same thread that acquired it.
+    pub(crate) fn workspace_lease(&self, workspace: &Path) -> WorkspaceLease {
+        let key = workspace_key(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        self.workspace_lease_for_key(&key)
+    }
+
+    fn workspace_lease_for_key(&self, key: &Path) -> WorkspaceLease {
+        let gate = {
+            let mut gates = lock_workspace_gates(&self.inner.shared);
+            match gates.get(key).and_then(Weak::upgrade) {
+                Some(gate) => gate,
+                None => {
+                    gates.retain(|_, weak| weak.strong_count() > 0);
+                    let gate = Arc::new(WorkspaceGate {
+                        state: Mutex::new(WorkspaceGateState {
+                            owner: None,
+                            depth: 0,
+                        }),
+                        available: Condvar::new(),
+                    });
+                    gates.insert(key.to_path_buf(), Arc::downgrade(&gate));
+                    gate
+                }
+            }
+        };
+        let current = thread::current().id();
+        let mut state = lock_gate_state(&gate);
+        loop {
+            match state.owner {
+                None => {
+                    state.owner = Some(current);
+                    state.depth = 1;
+                    drop(state);
+                    return WorkspaceLease { gate };
+                }
+                Some(owner) if owner == current => {
+                    state.depth = state.depth.saturating_add(1);
+                    drop(state);
+                    return WorkspaceLease { gate };
+                }
+                Some(_) => {
+                    state = match gate.available.wait(state) {
+                        Ok(state) => state,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                }
+            }
+        }
     }
 }
 
@@ -244,6 +416,57 @@ fn lock_quarantined(shared: &ReaperShared) -> MutexGuard<'_, HashMap<PathBuf, us
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
+}
+
+fn lock_unconfirmed(shared: &ReaperShared) -> MutexGuard<'_, HashSet<PathBuf>> {
+    match shared.unconfirmed_workspaces.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn lock_workspace_gates(
+    shared: &ReaperShared,
+) -> MutexGuard<'_, HashMap<PathBuf, Weak<WorkspaceGate>>> {
+    match shared.workspace_gates.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn lock_gate_state(gate: &WorkspaceGate) -> MutexGuard<'_, WorkspaceGateState> {
+    match gate.state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Resolves a workspace path to a shared identity key, tolerating a missing
+/// leaf under an existing canonical parent.
+fn workspace_key(path: &Path) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(key) => Ok(key),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let Some(file_name) = path.file_name() else {
+                return Err(error);
+            };
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            parent
+                .canonicalize()
+                .map(|canonical| canonical.join(file_name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn resolve_workspace_key(path: &Path) -> Result<PathBuf, WorkspaceCleanupError> {
+    workspace_key(path).map_err(|error| WorkspaceCleanupError::UnresolvablePath {
+        path: path.to_path_buf(),
+        source: error.to_string(),
+    })
 }
 
 fn wait_pending<'a>(
@@ -281,6 +504,20 @@ fn release_workspace_quarantine(shared: &ReaperShared, workspace: Option<&Path>)
     }
 }
 
+enum PendingWaitErrorDisposition {
+    Release,
+    Retry,
+}
+
+fn pending_wait_error_disposition(observation: io::Result<bool>) -> PendingWaitErrorDisposition {
+    match observation {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            PendingWaitErrorDisposition::Release
+        }
+        _ => PendingWaitErrorDisposition::Retry,
+    }
+}
+
 fn reaper_loop(shared: Arc<ReaperShared>) {
     let mut pending: VecDeque<PendingChild> = VecDeque::new();
     loop {
@@ -303,9 +540,24 @@ fn reaper_loop(shared: Arc<ReaperShared>) {
                 }
                 Ok(None) => still_running.push_back(pending_child),
                 Err(_) => {
-                    // The wait error prevents confirming exit; keep any
-                    // workspace quarantine in place rather than permitting
-                    // reuse of a workspace that may still be accessed.
+                    // A wait error does not by itself confirm exit. Keep the
+                    // handle and quarantine for retry unless independent
+                    // observation shows the leader is gone (for example a
+                    // host waiter already reaped it). Hosts should reserve
+                    // child reaping for the supervisor.
+                    match pending_wait_error_disposition(crate::process::unreaped_child_exited(
+                        pending_child.child.id(),
+                    )) {
+                        PendingWaitErrorDisposition::Release => {
+                            release_workspace_quarantine(
+                                &shared,
+                                pending_child.workspace.as_deref(),
+                            );
+                        }
+                        PendingWaitErrorDisposition::Retry => {
+                            still_running.push_back(pending_child);
+                        }
+                    }
                 }
             }
         }
@@ -598,6 +850,10 @@ fn terminate_child_process_with_programs_workspace(
     reaper: &ProcessReaper,
     workspace: Option<&Path>,
 ) -> ProcessTermination {
+    // Serialize cleanup and any deferral/quarantine publication with workspace
+    // admission. The lease is reentrant when a caller already holds it for the
+    // full protected operation.
+    let _workspace_lease = workspace.map(|workspace| reaper.workspace_lease(workspace));
     let pid = child.id();
     let mut errors = Vec::new();
     match kill_process_group_with(pid, programs, reaper) {
@@ -613,6 +869,9 @@ fn terminate_child_process_with_programs_workspace(
         }
         GroupSignalResult::Failed(error) => {
             errors.push(format!("process group signal failed: {error}"));
+            if let Some(workspace) = workspace {
+                reaper.quarantine_workspace_after_signal_failure(workspace);
+            }
             if let Err(kill_error) = child.kill() {
                 errors.push(format!("direct child kill failed: {kill_error}"));
             }
@@ -1206,7 +1465,9 @@ mod tests {
             "deferred leader should quarantine its workspace"
         );
         assert!(
-            !supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_millis(30)),
+            !supervisor
+                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(30))
+                .expect("workspace identity should resolve"),
             "quarantine should remain while the deferred child is held"
         );
         assert!(
@@ -1215,13 +1476,132 @@ mod tests {
         );
         gate.release();
         assert!(
-            supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_secs(2)),
+            supervisor
+                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2))
+                .expect("workspace identity should resolve"),
             "reaper should acknowledge cleanup after reaping the deferred child"
         );
         assert!(!supervisor.is_workspace_cleanup_pending(&workspace));
         assert!(
             wait_for_process_reaped(pid, Duration::from_secs(2)),
             "deferred workspace child should be reaped"
+        );
+    }
+
+    #[test]
+    fn pending_wait_error_disposition_fails_closed_until_leader_gone() {
+        assert!(matches!(
+            pending_wait_error_disposition(Err(io::Error::from(io::ErrorKind::NotFound))),
+            PendingWaitErrorDisposition::Release
+        ));
+        assert!(matches!(
+            pending_wait_error_disposition(Err(io::Error::from(io::ErrorKind::PermissionDenied))),
+            PendingWaitErrorDisposition::Retry
+        ));
+        assert!(matches!(
+            pending_wait_error_disposition(Ok(true)),
+            PendingWaitErrorDisposition::Retry
+        ));
+        assert!(matches!(
+            pending_wait_error_disposition(Ok(false)),
+            PendingWaitErrorDisposition::Retry
+        ));
+    }
+
+    #[test]
+    fn unresolvable_workspace_cleanup_queries_fail_closed() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let workspace = fixture.path().join("missing-parent").join("workspace");
+        assert!(matches!(
+            supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_millis(10)),
+            Err(WorkspaceCleanupError::UnresolvablePath { .. })
+        ));
+        assert!(matches!(
+            supervisor.confirm_workspace_group_cleanup(&workspace),
+            Err(WorkspaceCleanupError::UnresolvablePath { .. })
+        ));
+        assert!(
+            supervisor.is_workspace_cleanup_pending(&workspace),
+            "unresolvable identity must fail closed"
+        );
+    }
+
+    #[test]
+    fn failed_group_signaling_quarantines_workspace_until_confirmed() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let reaper = supervisor.reaper();
+        let workspace_fixture = tempfile::tempdir().expect("temp workspace fixture");
+        let workspace = workspace_fixture.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "(exec sleep 5) &\ndescendant=$!\nprintf '%s\\n' \"$descendant\"\nprintf started > started.txt\nsleep 5\n",
+            ])
+            .stdout(Stdio::piped());
+        command.current_dir(&workspace);
+        start_process_group(&mut command);
+        let mut child = command.spawn().expect("shell should spawn");
+        let child_pid = child.id();
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("descendant pid line");
+        let descendant_pid: u32 = line.trim().parse().expect("numeric descendant pid");
+        assert!(process_is_running(descendant_pid));
+
+        let termination = terminate_child_process_with_programs_workspace(
+            child,
+            &["/nonexistent/orc-kill-helper"],
+            CHILD_REAP_TIMEOUT,
+            &reaper,
+            Some(&workspace),
+        );
+        assert!(termination.status.is_some(), "leader should be reaped");
+        let cleanup_error = termination
+            .cleanup_error
+            .expect("helper launch failure must be reported");
+        assert!(
+            cleanup_error.contains("process group signal failed"),
+            "unexpected cleanup error: {cleanup_error}"
+        );
+        assert!(
+            process_is_running(descendant_pid),
+            "failed group signaling leaves same-group descendants running"
+        );
+        assert!(
+            supervisor.is_workspace_cleanup_pending(&workspace),
+            "failed group signaling must quarantine the workspace"
+        );
+        assert!(
+            !supervisor
+                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(20))
+                .expect("workspace identity should resolve"),
+            "explicit confirmation is required after failed group signaling"
+        );
+
+        assert_eq!(
+            kill_process_group(child_pid, &reaper),
+            GroupSignalResult::Signaled
+        );
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "test cleanup should stop descendant"
+        );
+        assert!(
+            supervisor.is_workspace_cleanup_pending(&workspace),
+            "reaping the leader or stopping descendants must not auto-clear confirmation"
+        );
+        supervisor
+            .confirm_workspace_group_cleanup(&workspace)
+            .expect("confirmed workspace identity should clear quarantine");
+        assert!(!supervisor.is_workspace_cleanup_pending(&workspace));
+        assert!(
+            supervisor
+                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2))
+                .expect("workspace identity should resolve"),
+            "explicit confirmation should allow workspace reuse"
         );
     }
 

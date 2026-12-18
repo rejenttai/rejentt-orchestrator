@@ -29,6 +29,9 @@ const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum accepted inbound protocol line length, including its delimiter.
 const MAX_INBOUND_LINE_BYTES: usize = 1_048_576;
 
+/// Bounded prefix retained from an oversized frame for classification.
+const OVERSIZED_CLASSIFICATION_PREFIX_BYTES: usize = 4096;
+
 /// Maximum number of telemetry events retained in the runner's event history.
 const MAX_TELEMETRY_EVENTS: usize = 256;
 
@@ -98,6 +101,12 @@ pub enum CodexError {
         /// The underlying error message.
         source: String,
     },
+    /// An inbound frame exceeded framing limits without establishing that its
+    /// type is safe to omit, or otherwise violated framing constraints.
+    FramingError {
+        /// The underlying framing failure detail.
+        source: String,
+    },
     /// Child process cleanup failed.
     CleanupFailed {
         /// The underlying cleanup failure detail.
@@ -149,6 +158,9 @@ impl std::fmt::Display for CodexError {
             }
             CodexError::MessageError { source } => {
                 write!(f, "Codex message error: {source}")
+            }
+            CodexError::FramingError { source } => {
+                write!(f, "Codex framing error: {source}")
             }
             CodexError::CleanupFailed { source } => {
                 write!(f, "Codex child cleanup failed: {source}")
@@ -325,19 +337,20 @@ pub struct TurnResult {
     /// Inbound messages retained during the turn.
     ///
     /// Non-completion messages are retained until the cumulative transcript
-    /// byte budget is exhausted; the matching completion is always retained.
+    /// byte budget is exhausted; a matching completion within the inbound line
+    /// limit is always retained.
     pub messages: Vec<InboundMessage>,
     /// Number of non-completion messages omitted from `messages` because the
-    /// transcript budget was exhausted or because an oversized inbound frame
-    /// was skipped.
+    /// transcript budget was exhausted or because an oversized inbound
+    /// telemetry frame was safely classified and skipped.
     pub omitted_messages: usize,
     /// Number of matching approval requests omitted from `messages` by the
-    /// transcript budget or an oversized frame.
+    /// transcript budget.
     ///
-    /// Oversized frames are drained and skipped without retaining their
-    /// contents, so each such frame is counted conservatively here because its
-    /// type cannot be inspected. When this is non-zero, the caller has
-    /// incomplete approval records for the turn and must not treat the
+    /// Oversized frames whose bounded classification does not establish them
+    /// as safe-to-omit telemetry terminate the session with `FramingError`
+    /// instead of reporting a turn result. When this is non-zero, the caller
+    /// has incomplete approval records for the turn and must not treat the
     /// transcript as complete for approval decisions.
     pub omitted_approval_requests: usize,
 }
@@ -351,7 +364,7 @@ enum WriterRequest {
 
 enum ReaderEvent {
     Line(String),
-    Oversized,
+    Oversized(Vec<u8>),
     Eof,
     IoError(String),
 }
@@ -377,6 +390,8 @@ pub struct CodexRunner {
     workspace_protocol: String,
     active_turn: Option<(ThreadId, TurnId)>,
     cancel_flag: Arc<AtomicBool>,
+    #[cfg(test)]
+    receive_wait_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct GuardParts {
@@ -540,10 +555,14 @@ impl CodexRunner {
     /// directory, `PATH`, and executable location outside task-controlled
     /// locations. Metadata checks do not establish a trusted location or pin
     /// executable identity; the selected value is an absolute pathname, not a
-    /// pinned executable identity. Bare commands continue past earlier `PATH`
-    /// candidates that cannot be inspected or launched (including scripts
-    /// with missing interpreters); an explicitly named broken executable
-    /// returns `StartError` without substituting another candidate. `args`
+    /// pinned executable identity. Bare commands inspect and attempt `PATH`
+    /// candidates in order, continue past candidates that cannot be inspected
+    /// or launched (including scripts with missing interpreters), and stop
+    /// inspecting `PATH` as soon as one launches; an explicitly named broken
+    /// executable returns `StartError` without substituting another candidate.
+    /// Workspace admission and launch are serialized with workspace lifecycle
+    /// operations and cleanup deferral publication through a shared
+    /// per-workspace lifecycle lease. `args`
     /// are passed as separate arguments (for example `app-server`). The child
     /// runs in the validated `workspace` directory and its environment is
     /// replaced with an explicit non-secret allowlist so tracker credentials
@@ -552,9 +571,12 @@ impl CodexRunner {
     /// `supervisor`, which must remain alive for the runner's lifetime so
     /// failed startup and component teardown do not join the shared reaper.
     /// Startup fails with `WorkspaceCleanupPending` while the shared
-    /// supervisor quarantines `workspace` after deferring an earlier leader;
-    /// [`ProcessSupervisor::wait_for_workspace_cleanup`] acknowledges when the
-    /// deferred leader has been reaped.
+    /// supervisor quarantines `workspace` after deferring an earlier leader
+    /// or after failed process-group signaling;
+    /// [`ProcessSupervisor::wait_for_workspace_cleanup`] acknowledges deferred
+    /// leader cleanup, while
+    /// [`ProcessSupervisor::confirm_workspace_group_cleanup`] clears a
+    /// resolved group-signal failure quarantine.
     pub fn start(
         executable: &str,
         args: &[&str],
@@ -599,6 +621,8 @@ impl CodexRunner {
                 source: format!("workspace path is not valid UTF-8: {}", workspace.display()),
             })?
             .to_string();
+        let reaper = supervisor.reaper();
+        let _startup_lease = reaper.workspace_lease(&workspace);
         if supervisor.is_workspace_cleanup_pending(&workspace) {
             return Err(CodexError::WorkspaceCleanupPending {
                 workspace: workspace_protocol,
@@ -610,8 +634,6 @@ impl CodexRunner {
                 source: format!("process state observation unavailable: {error}"),
             });
         }
-        let executable_candidates = resolve_codex_executable_candidates(executable)?;
-        let reaper = supervisor.reaper();
 
         let (stdin_parent, stdin_child) =
             UnixStream::pair().map_err(|error| start_io_error("stdin socket", error))?;
@@ -622,41 +644,45 @@ impl CodexRunner {
         configure_io_stream(&stdout_parent)
             .map_err(|error| start_io_error("stdout socket timeout", error))?;
 
-        let mut child = None;
-        let mut launch_errors = Vec::new();
-        for candidate in &executable_candidates {
-            let stdin_child = stdin_child
-                .try_clone()
-                .map_err(|error| start_io_error("stdin socket clone", error))?;
-            let stdout_child = stdout_child
-                .try_clone()
-                .map_err(|error| start_io_error("stdout socket clone", error))?;
-            let mut command = Command::new(candidate);
-            command
-                .args(args)
-                .current_dir(&workspace)
-                .stdin(Stdio::from(OwnedFd::from(stdin_child)))
-                .stdout(Stdio::from(OwnedFd::from(stdout_child)))
-                .stderr(Stdio::null());
-            crate::process::start_process_group(&mut command);
-            crate::process::apply_sanitized_env(&mut command);
-            match command.spawn() {
-                Ok(spawned) => {
+        if executable.is_empty() {
+            return Err(CodexError::ExecutableNotFound {
+                path: executable.to_string(),
+            });
+        }
+        let host_cwd = std::env::current_dir().map_err(|error| CodexError::StartError {
+            source: format!("current directory unavailable for executable lookup: {error}"),
+        })?;
+        let mut child: Option<Child> = None;
+        if executable.contains('/') {
+            let candidate = resolve_explicit_codex_candidate(executable, &host_cwd)?;
+            let spawned =
+                spawn_codex_candidate(&candidate, args, &workspace, &stdin_child, &stdout_child)
+                    .map_err(|source| CodexError::StartError { source })?;
+            child = Some(spawned);
+        } else {
+            let path_var = std::env::var_os("PATH");
+            launch_bare_codex_command(
+                executable,
+                &host_cwd,
+                path_var.as_deref(),
+                should_attempt_path_candidate,
+                |candidate| {
+                    let spawned = spawn_codex_candidate(
+                        candidate,
+                        args,
+                        &workspace,
+                        &stdin_child,
+                        &stdout_child,
+                    )?;
                     child = Some(spawned);
-                    drop(command);
-                    break;
-                }
-                Err(error) => {
-                    launch_errors
-                        .push(format!("failed to launch {}: {error}", candidate.display()));
-                    drop(command);
-                }
-            }
+                    Ok(())
+                },
+            )?;
         }
         drop(stdin_child);
         drop(stdout_child);
         let child = child.ok_or_else(|| CodexError::StartError {
-            source: launch_errors.join("; "),
+            source: "executable launch produced no child process".to_string(),
         })?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -720,6 +746,8 @@ impl CodexRunner {
             workspace_protocol,
             active_turn: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            receive_wait_hook: None,
         };
 
         if let Err(error) = runner.wait_for_message(startup_timeout) {
@@ -797,7 +825,8 @@ impl CodexRunner {
     }
 
     /// Returns the cumulative number of oversized inbound frames that were
-    /// drained and skipped without tearing down the session.
+    /// safely classified as telemetry, drained, and skipped without tearing
+    /// down the session.
     pub fn omitted_inbound_frames(&self) -> usize {
         self.omitted_inbound_frames
     }
@@ -954,6 +983,10 @@ impl CodexRunner {
                 });
             }
             let wait = remaining.min(IO_POLL_INTERVAL);
+            #[cfg(test)]
+            if let Some(hook) = &self.receive_wait_hook {
+                hook();
+            }
             let event = {
                 let receiver = self
                     .reader_rx
@@ -972,10 +1005,20 @@ impl CodexRunner {
                         Err(error) => Err(self.terminate_with_error(error)),
                     };
                 }
-                Ok(ReaderEvent::Oversized) => {
+                Ok(ReaderEvent::Oversized(prefix)) => {
                     self.cancel_if_requested()?;
-                    self.omitted_inbound_frames = self.omitted_inbound_frames.saturating_add(1);
-                    continue;
+                    match classify_oversized_frame(&prefix) {
+                        OversizedClassification::SafeToOmit => {
+                            self.omitted_inbound_frames =
+                                self.omitted_inbound_frames.saturating_add(1);
+                            continue;
+                        }
+                        OversizedClassification::Unsafe(source) => {
+                            return Err(
+                                self.terminate_with_error(CodexError::FramingError { source })
+                            );
+                        }
+                    }
                 }
                 Ok(ReaderEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.cancel_if_requested()?;
@@ -1222,15 +1265,20 @@ impl CodexRunner {
     ///
     /// The deadline covers outbound writes and inbound reads. Non-completion
     /// messages are retained until the cumulative transcript budget is
-    /// reached; later over-budget messages and skipped oversized inbound frames
-    /// are counted in `TurnResult` instead of stopping the session. Unrelated
-    /// completion messages do not finish the turn, while a matching completion
-    /// is always returned. Approval requests are recorded without an automatic
-    /// decision, and `TurnResult` reports when matching approval records were
-    /// omitted so callers do not treat the transcript as complete. Server
-    /// errors return a typed `MessageError` after the child session is stopped.
-    /// Any error stops the supervised child so a later call cannot overlap an
-    /// unfinished turn.
+    /// reached; later over-budget messages and safely classified oversized
+    /// telemetry frames are counted in `TurnResult` instead of stopping the
+    /// session. An oversized frame is skipped only when bounded classification
+    /// establishes its type as telemetry; any other oversized or unclassified
+    /// frame returns a typed `FramingError` after retiring the session. A
+    /// matching completion is returned when it arrives within the inbound line
+    /// limit; an oversized completion cannot be recovered and produces a
+    /// framing error instead. Unrelated completion messages do not finish the
+    /// turn. Approval requests are recorded without an automatic decision, and
+    /// `TurnResult` reports when matching approval records were omitted so
+    /// callers do not treat the transcript as complete. Server errors return a
+    /// typed `MessageError` after the child session is stopped. Any error
+    /// stops the supervised child so a later call cannot overlap an unfinished
+    /// turn.
     pub fn run_turn(
         &mut self,
         thread_id: ThreadId,
@@ -1318,11 +1366,6 @@ impl CodexRunner {
             let skipped_oversized = self.omitted_inbound_frames.saturating_sub(before_receive);
             if skipped_oversized > 0 {
                 omitted_messages = omitted_messages.saturating_add(skipped_oversized);
-                // An oversized frame cannot be inspected without buffering
-                // beyond the inbound limit, so conservatively report that
-                // matching approval records may have been omitted as well.
-                omitted_approval_requests =
-                    omitted_approval_requests.saturating_add(skipped_oversized);
             }
             match message {
                 InboundMessage::TurnCompleted {
@@ -1408,6 +1451,7 @@ impl CodexRunner {
     fn terminate_child(&mut self) -> Result<Option<ExitStatus>, String> {
         let reaper = self.reaper.clone();
         let workspace = self.workspace_path.clone();
+        let _lease = reaper.workspace_lease(&workspace);
         self.terminate_child_with(move |child| {
             crate::process::terminate_child_process_for_workspace(child, &reaper, Some(&workspace))
         })
@@ -1484,44 +1528,55 @@ fn wait_for_child_exit_with_grace_limit(
     }
 }
 
-/// Resolves an executable against the caller's working directory and PATH.
-fn resolve_codex_executable_candidates(executable: &str) -> Result<Vec<PathBuf>, CodexError> {
-    let cwd = std::env::current_dir().map_err(|error| CodexError::StartError {
-        source: format!("current directory unavailable for executable lookup: {error}"),
-    })?;
-    let path_var = std::env::var_os("PATH");
-    resolve_codex_executable_candidates_in(executable, &cwd, path_var.as_deref())
+/// Resolves an explicit host-relative or absolute executable candidate.
+fn resolve_explicit_codex_candidate(
+    executable: &str,
+    host_cwd: &Path,
+) -> Result<PathBuf, CodexError> {
+    let path = Path::new(executable);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        host_cwd.join(path)
+    };
+    match std::fs::metadata(&candidate) {
+        Ok(_) => Ok(candidate),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(CodexError::ExecutableNotFound {
+                path: executable.to_string(),
+            })
+        }
+        Err(_) => Ok(candidate),
+    }
 }
 
-fn resolve_codex_executable_candidates_in(
+/// Returns whether a host-absolute `PATH` candidate should be attempted.
+fn should_attempt_path_candidate(candidate: &Path) -> bool {
+    match std::fs::metadata(candidate) {
+        Ok(metadata) => metadata.is_file(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// Resolves and attempts bare-command `PATH` candidates in order.
+///
+/// Inspection and launch are interleaved so a successful launch stops all
+/// further `PATH` inspection, while candidate-specific failures continue to
+/// later entries.
+fn launch_bare_codex_command<M, L>(
     executable: &str,
     host_cwd: &Path,
     path_var: Option<&OsStr>,
-) -> Result<Vec<PathBuf>, CodexError> {
-    if executable.is_empty() {
-        return Err(CodexError::ExecutableNotFound {
-            path: executable.to_string(),
-        });
-    }
-    let path = Path::new(executable);
-    if executable.contains('/') {
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            host_cwd.join(path)
-        };
-        return match std::fs::metadata(&candidate) {
-            Ok(_) => Ok(vec![candidate]),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Err(CodexError::ExecutableNotFound {
-                    path: executable.to_string(),
-                })
-            }
-            Err(_) => Ok(vec![candidate]),
-        };
-    }
+    mut should_attempt: M,
+    mut launch: L,
+) -> Result<(), CodexError>
+where
+    M: FnMut(&Path) -> bool,
+    L: FnMut(&Path) -> Result<(), String>,
+{
     let path_var = path_var.unwrap_or_else(|| OsStr::new("/bin:/usr/bin"));
-    let mut candidates = Vec::new();
+    let mut launch_errors = Vec::new();
     for entry in std::env::split_paths(path_var) {
         let base = if entry.as_os_str().is_empty() {
             host_cwd.to_path_buf()
@@ -1531,29 +1586,51 @@ fn resolve_codex_executable_candidates_in(
             host_cwd.join(entry)
         };
         let candidate = base.join(executable);
-        match std::fs::metadata(&candidate) {
-            Ok(metadata) => {
-                if metadata.is_file() {
-                    // Include non-executable files as candidates too so a
-                    // later PATH entry can still launch; if none do, the
-                    // per-candidate spawn errors retain a useful diagnostic.
-                    candidates.push(candidate);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => {
-                // Continue past metadata errors to later PATH entries; if no
-                // candidate launches, the spawn errors retain context.
-                candidates.push(candidate);
-            }
+        if !should_attempt(&candidate) {
+            continue;
+        }
+        match launch(&candidate) {
+            Ok(()) => return Ok(()),
+            Err(error) => launch_errors.push(error),
         }
     }
-    if candidates.is_empty() {
-        return Err(CodexError::ExecutableNotFound {
+    if launch_errors.is_empty() {
+        Err(CodexError::ExecutableNotFound {
             path: executable.to_string(),
-        });
+        })
+    } else {
+        Err(CodexError::StartError {
+            source: launch_errors.join("; "),
+        })
     }
-    Ok(candidates)
+}
+
+/// Spawns one Codex candidate connected to the supervised protocol sockets.
+fn spawn_codex_candidate(
+    candidate: &Path,
+    args: &[&str],
+    workspace: &Path,
+    stdin_child: &UnixStream,
+    stdout_child: &UnixStream,
+) -> Result<Child, String> {
+    let stdin_child = stdin_child
+        .try_clone()
+        .map_err(|error| format!("stdin socket clone: {error}"))?;
+    let stdout_child = stdout_child
+        .try_clone()
+        .map_err(|error| format!("stdout socket clone: {error}"))?;
+    let mut command = Command::new(candidate);
+    command
+        .args(args)
+        .current_dir(workspace)
+        .stdin(Stdio::from(OwnedFd::from(stdin_child)))
+        .stdout(Stdio::from(OwnedFd::from(stdout_child)))
+        .stderr(Stdio::null());
+    crate::process::start_process_group(&mut command);
+    crate::process::apply_sanitized_env(&mut command);
+    command
+        .spawn()
+        .map_err(|error| format!("failed to launch {}: {error}", candidate.display()))
 }
 
 fn start_io_error(context: &str, error: io::Error) -> CodexError {
@@ -1681,11 +1758,11 @@ fn reader_loop(stdout: UnixStream, tx: mpsc::SyncSender<ReaderEvent>, shutdown: 
                 }
                 break;
             }
-            LineRead::Oversized => {
+            LineRead::Oversized(prefix) => {
                 if shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                if tx.send(ReaderEvent::Oversized).is_err() {
+                if tx.send(ReaderEvent::Oversized(prefix)).is_err() {
                     break;
                 }
             }
@@ -1718,7 +1795,7 @@ fn reader_loop(stdout: UnixStream, tx: mpsc::SyncSender<ReaderEvent>, shutdown: 
 
 enum LineRead {
     Line(Vec<u8>),
-    Oversized,
+    Oversized(Vec<u8>),
     Eof,
     Shutdown,
     Error(String),
@@ -1751,6 +1828,7 @@ impl InterruptibleLineReader {
 
     fn next_line(&mut self, shutdown: &AtomicBool) -> LineRead {
         let mut line = Vec::new();
+        let mut prefix = Vec::new();
         let mut discarding = false;
         loop {
             if shutdown.load(Ordering::Relaxed) {
@@ -1763,10 +1841,15 @@ impl InterruptibleLineReader {
                 if discarding {
                     match newline {
                         Some(position) => {
+                            append_classification_prefix(
+                                &mut prefix,
+                                &self.buffered[self.start..self.start + position],
+                            );
                             self.advance_buffered(position + 1);
-                            return LineRead::Oversized;
+                            return LineRead::Oversized(prefix);
                         }
                         None => {
+                            append_classification_prefix(&mut prefix, &self.buffered[self.start..]);
                             self.buffered.clear();
                             self.start = 0;
                             continue;
@@ -1777,8 +1860,13 @@ impl InterruptibleLineReader {
                     Some(position) => {
                         let take = position + 1;
                         if line.len().saturating_add(take) > self.limit {
+                            append_classification_prefix(&mut prefix, &line);
+                            append_classification_prefix(
+                                &mut prefix,
+                                &self.buffered[self.start..self.start + position],
+                            );
                             self.advance_buffered(take);
-                            return LineRead::Oversized;
+                            return LineRead::Oversized(prefix);
                         }
                         line.extend_from_slice(&self.buffered[self.start..self.start + take]);
                         self.advance_buffered(take);
@@ -1788,7 +1876,11 @@ impl InterruptibleLineReader {
                         let available_len = self.buffered.len() - self.start;
                         if line.len().saturating_add(available_len) > self.limit {
                             // The line can no longer fit within the limit even
-                            // before its delimiter; discard through newline.
+                            // before its delimiter; retain only a bounded
+                            // prefix for classification and discard through
+                            // the newline.
+                            append_classification_prefix(&mut prefix, &line);
+                            append_classification_prefix(&mut prefix, &self.buffered[self.start..]);
                             line.clear();
                             discarding = true;
                             self.buffered.clear();
@@ -1806,7 +1898,7 @@ impl InterruptibleLineReader {
             match self.stream.read(&mut chunk) {
                 Ok(0) => {
                     if discarding {
-                        return LineRead::Oversized;
+                        return LineRead::Oversized(prefix);
                     }
                     return if line.is_empty() {
                         LineRead::Eof
@@ -1826,6 +1918,199 @@ impl InterruptibleLineReader {
                 }
                 Err(error) => return LineRead::Error(error.to_string()),
             }
+        }
+    }
+}
+
+fn append_classification_prefix(prefix: &mut Vec<u8>, bytes: &[u8]) {
+    let remaining = OVERSIZED_CLASSIFICATION_PREFIX_BYTES.saturating_sub(prefix.len());
+    if remaining > 0 {
+        let take = remaining.min(bytes.len());
+        prefix.extend_from_slice(&bytes[..take]);
+    }
+}
+
+enum OversizedClassification {
+    SafeToOmit,
+    Unsafe(String),
+}
+
+fn classify_oversized_frame(prefix: &[u8]) -> OversizedClassification {
+    match extract_top_level_json_string_field(prefix, "type") {
+        Some(value) if value == "telemetry" => OversizedClassification::SafeToOmit,
+        Some(value) => OversizedClassification::Unsafe(format!(
+            "oversized inbound frame has unsupported type: {value}"
+        )),
+        None => OversizedClassification::Unsafe(
+            "oversized inbound frame type could not be established within bounded prefix"
+                .to_string(),
+        ),
+    }
+}
+
+fn skip_json_whitespace(bytes: &[u8], pos: &mut usize) {
+    while bytes
+        .get(*pos)
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        *pos += 1;
+    }
+}
+
+fn parse_json_string_token(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    let start = *pos;
+    let mut index = *pos + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                index = index.checked_add(2)?;
+            }
+            b'"' => {
+                let end = index + 1;
+                let decoded = serde_json::from_slice::<String>(&bytes[start..end]).ok()?;
+                *pos = end;
+                return Some(decoded);
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > 64 {
+        return None;
+    }
+    skip_json_whitespace(bytes, pos);
+    match *bytes.get(*pos)? {
+        b'"' => {
+            parse_json_string_token(bytes, pos)?;
+            Some(())
+        }
+        b'{' => {
+            *pos += 1;
+            skip_json_whitespace(bytes, pos);
+            if bytes.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Some(());
+            }
+            loop {
+                skip_json_whitespace(bytes, pos);
+                parse_json_string_token(bytes, pos)?;
+                skip_json_whitespace(bytes, pos);
+                if bytes.get(*pos) != Some(&b':') {
+                    return None;
+                }
+                *pos += 1;
+                skip_json_value(bytes, pos, depth + 1)?;
+                skip_json_whitespace(bytes, pos);
+                match bytes.get(*pos)? {
+                    b',' => {
+                        *pos += 1;
+                    }
+                    b'}' => {
+                        *pos += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            skip_json_whitespace(bytes, pos);
+            if bytes.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Some(());
+            }
+            loop {
+                skip_json_value(bytes, pos, depth + 1)?;
+                skip_json_whitespace(bytes, pos);
+                match bytes.get(*pos)? {
+                    b',' => {
+                        *pos += 1;
+                    }
+                    b']' => {
+                        *pos += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b't' => {
+            if bytes.get(*pos..*pos + 4) == Some(b"true") {
+                *pos += 4;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'f' => {
+            if bytes.get(*pos..*pos + 5) == Some(b"false") {
+                *pos += 5;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'n' => {
+            if bytes.get(*pos..*pos + 4) == Some(b"null") {
+                *pos += 4;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'-' | b'0'..=b'9' => {
+            while bytes
+                .get(*pos)
+                .is_some_and(|byte| matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
+            {
+                *pos += 1;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn extract_top_level_json_string_field(bytes: &[u8], field: &str) -> Option<String> {
+    let mut pos = 0;
+    skip_json_whitespace(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    loop {
+        skip_json_whitespace(bytes, &mut pos);
+        match bytes.get(pos)? {
+            b'}' => return None,
+            b'"' => {}
+            _ => return None,
+        }
+        let key = parse_json_string_token(bytes, &mut pos)?;
+        skip_json_whitespace(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        skip_json_whitespace(bytes, &mut pos);
+        if key == field {
+            if bytes.get(pos) != Some(&b'"') {
+                return None;
+            }
+            return parse_json_string_token(bytes, &mut pos);
+        }
+        skip_json_value(bytes, &mut pos, 0)?;
+        skip_json_whitespace(bytes, &mut pos);
+        match bytes.get(pos)? {
+            b',' => pos += 1,
+            b'}' => return None,
+            _ => return None,
         }
     }
 }
@@ -1895,6 +2180,8 @@ mod tests {
             workspace_protocol: String::new(),
             active_turn: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            receive_wait_hook: None,
         }
     }
 
@@ -2129,7 +2416,7 @@ sleep 0.2
     }
 
     #[test]
-    fn executable_resolution_anchors_relative_paths_and_path_entries_to_host_cwd() {
+    fn executable_resolution_anchors_paths_and_stops_after_launch() {
         use std::os::unix::fs::PermissionsExt;
         let fixture = tempfile::tempdir().expect("temp fixture");
         let host_cwd = fixture.path().join("host");
@@ -2145,43 +2432,44 @@ sleep 0.2
         fs::set_permissions(&workspace_tool, fs::Permissions::from_mode(0o755))
             .expect("make workspace tool executable");
 
-        let bare =
-            resolve_codex_executable_candidates_in("codex", &host_cwd, Some(OsStr::new("relbin")))
-                .expect("bare command should resolve through relative PATH entry");
-        assert_eq!(bare, vec![host_tool]);
-        let relative = resolve_codex_executable_candidates_in("relbin/codex", &host_cwd, None)
+        let relative = resolve_explicit_codex_candidate("relbin/codex", &host_cwd)
             .expect("relative executable path should resolve");
-        assert_eq!(relative, vec![host_cwd.join("relbin").join("codex")]);
-        assert_ne!(relative[0], workspace_tool);
-
-        let missing_bare = resolve_codex_executable_candidates_in(
-            "__orc_missing_binary__",
-            &host_cwd,
-            Some(OsStr::new("relbin")),
-        );
+        assert_eq!(relative, host_tool);
+        assert_ne!(relative, workspace_tool);
         assert!(matches!(
-            missing_bare,
+            resolve_explicit_codex_candidate("relbin/missing", &host_cwd),
             Err(CodexError::ExecutableNotFound { .. })
         ));
-        let missing_path =
-            resolve_codex_executable_candidates_in("relbin/missing", &host_cwd, None);
         assert!(matches!(
-            missing_path,
-            Err(CodexError::ExecutableNotFound { .. })
-        ));
-        let missing_absolute = resolve_codex_executable_candidates_in(
-            "/nonexistent/orc-missing-codex",
-            &host_cwd,
-            None,
-        );
-        assert!(matches!(
-            missing_absolute,
+            resolve_explicit_codex_candidate("/nonexistent/orc-missing-codex", &host_cwd),
             Err(CodexError::ExecutableNotFound { .. })
         ));
 
-        // A non-directory PATH entry produces a metadata error and an
-        // executable script with a missing interpreter still resolves as a
-        // candidate; later PATH entries remain reachable.
+        // Relative PATH entries anchor to host cwd and a later entry is never
+        // inspected once an earlier candidate launches.
+        let mut inspected = Vec::new();
+        let selected = launch_bare_codex_command(
+            "codex",
+            &host_cwd,
+            Some(OsStr::new("relbin:later")),
+            |candidate| {
+                inspected.push(candidate.to_path_buf());
+                should_attempt_path_candidate(candidate)
+            },
+            |candidate| {
+                if candidate == host_tool {
+                    Ok(())
+                } else {
+                    Err(format!("unexpected launch: {}", candidate.display()))
+                }
+            },
+        );
+        assert!(selected.is_ok(), "host-relative PATH entry should launch");
+        assert_eq!(inspected, vec![host_tool.clone()]);
+        assert!(inspected.iter().all(|candidate| candidate.is_absolute()));
+
+        // Candidate-specific failures continue to later entries; blocked entry
+        // metadata errors and broken interpreters remain launch errors.
         fs::write(host_cwd.join("blocked"), b"not a directory").expect("write blocked entry");
         let broken_dir = host_cwd.join("broken");
         fs::create_dir_all(&broken_dir).expect("create broken dir");
@@ -2195,19 +2483,54 @@ sleep 0.2
         fs::write(&good_tool, "#!/bin/sh\n").expect("write good tool");
         fs::set_permissions(&good_tool, fs::Permissions::from_mode(0o755))
             .expect("make good tool executable");
-        let candidates = resolve_codex_executable_candidates_in(
+        let mut inspected = Vec::new();
+        let mut launches = Vec::new();
+        let result = launch_bare_codex_command(
             "codex",
             &host_cwd,
             Some(OsStr::new("blocked:broken:good")),
-        )
-        .expect("bare lookup should retain later PATH candidates");
+            |candidate| {
+                inspected.push(candidate.to_path_buf());
+                should_attempt_path_candidate(candidate)
+            },
+            |candidate| {
+                launches.push(candidate.to_path_buf());
+                if candidate == good_tool {
+                    Ok(())
+                } else {
+                    Err(format!("failed to launch {}", candidate.display()))
+                }
+            },
+        );
+        assert!(result.is_ok(), "later usable PATH candidate should launch");
         assert_eq!(
-            candidates,
+            inspected,
             vec![
                 host_cwd.join("blocked").join("codex"),
-                broken_tool,
-                good_tool
+                broken_tool.clone(),
+                good_tool.clone()
             ]
+        );
+        assert_eq!(inspected, launches);
+
+        let mut inspected_missing = Vec::new();
+        let missing = launch_bare_codex_command(
+            "__orc_missing_binary__",
+            &host_cwd,
+            Some(OsStr::new("relbin")),
+            |candidate| {
+                inspected_missing.push(candidate.to_path_buf());
+                should_attempt_path_candidate(candidate)
+            },
+            |_| Ok(()),
+        );
+        assert!(matches!(
+            missing,
+            Err(CodexError::ExecutableNotFound { .. })
+        ));
+        assert_eq!(
+            inspected_missing,
+            vec![host_cwd.join("relbin").join("__orc_missing_binary__")]
         );
     }
 
@@ -2377,35 +2700,40 @@ sleep 0.2
         ));
     }
 
-    struct ReleaseFileGuard {
-        path: PathBuf,
-        released: bool,
+    struct ReleaseFifoGuard {
+        writer: Option<fs::File>,
     }
 
-    impl ReleaseFileGuard {
-        fn new(path: PathBuf) -> Self {
+    impl ReleaseFifoGuard {
+        fn new(path: &Path) -> Self {
+            let status = Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("spawn mkfifo for release gate");
+            assert!(status.success(), "mkfifo should create the release gate");
+            let writer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .expect("open release gate writer");
             Self {
-                path,
-                released: false,
+                writer: Some(writer),
             }
         }
 
         fn release(&mut self) {
-            if !self.released {
-                let _ = fs::write(&self.path, b"release");
-                self.released = true;
-            }
+            self.writer.take();
         }
     }
 
-    impl Drop for ReleaseFileGuard {
+    impl Drop for ReleaseFifoGuard {
         fn drop(&mut self) {
             self.release();
         }
     }
 
     const DEFERRED_STARTUP_SCRIPT: &str = r#"echo $$ > leader.pid
-while [ ! -e "$1" ]; do sleep 0.01; done
+while IFS= read -r line < "$1"; do :; done
 exit 0
 "#;
 
@@ -2414,9 +2742,9 @@ exit 0
         let fixture = tempfile::tempdir().expect("temp fixture");
         let workspace = fixture.path().join("workspace");
         fs::create_dir_all(&workspace).expect("create workspace");
-        let release = fixture.path().join("release");
+        let release = fixture.path().join("release.fifo");
         let supervisor = ProcessSupervisor::new().expect("create supervisor");
-        let mut release_guard = ReleaseFileGuard::new(release.clone());
+        let mut release_guard = ReleaseFifoGuard::new(&release);
         let release_arg = release.to_str().expect("release path UTF-8").to_string();
         let workspace_for_start = workspace.clone();
         let supervisor_for_start = supervisor.clone();
@@ -2503,9 +2831,9 @@ exit 0
         let fixture = tempfile::tempdir().expect("temp fixture");
         let workspace = fixture.path().join("workspace");
         fs::create_dir_all(&workspace).expect("create workspace");
-        let release = fixture.path().join("release");
+        let release = fixture.path().join("release.fifo");
         let supervisor = ProcessSupervisor::new().expect("create supervisor");
-        let mut release_guard = ReleaseFileGuard::new(release.clone());
+        let mut release_guard = ReleaseFifoGuard::new(&release);
         let release_arg = release.to_str().expect("release path UTF-8").to_string();
         let start_result = CodexRunner::start_with_post_spawn_hook(
             "sh",
@@ -2537,12 +2865,16 @@ exit 0
             Err(CodexError::WorkspaceCleanupPending { .. })
         ));
         assert!(
-            !supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_millis(20)),
+            !supervisor
+                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(20))
+                .expect("workspace identity should resolve"),
             "quarantine must remain until the deferred leader exits"
         );
         release_guard.release();
         assert!(
-            supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_secs(2)),
+            supervisor
+                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2))
+                .expect("workspace identity should resolve"),
             "reaper should acknowledge deferred workspace cleanup"
         );
         let reusable = CodexRunner::start(
@@ -2557,6 +2889,146 @@ exit 0
         )
         .expect("workspace should be reusable after cleanup acknowledgment");
         drop(reusable);
+    }
+
+    #[test]
+    fn deferred_startup_quarantine_uses_relative_and_canonical_identity() {
+        let cwd = std::env::current_dir()
+            .expect("current directory")
+            .canonicalize()
+            .expect("canonical current directory");
+        let fixture = tempfile::Builder::new()
+            .prefix("orc-codex-relative-workspace-")
+            .tempdir_in(&cwd)
+            .expect("temp fixture under cwd");
+        let fixture_root = fixture.path().canonicalize().expect("canonical fixture");
+        let workspace = fixture_root.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let relative_workspace = workspace
+            .strip_prefix(&cwd)
+            .expect("fixture workspace should be under cwd")
+            .to_path_buf();
+        assert!(relative_workspace.is_relative());
+        let release = fixture_root.join("release.fifo");
+        let mut release_guard = ReleaseFifoGuard::new(&release);
+        let release_arg = release.to_str().expect("release path UTF-8").to_string();
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let start_result = CodexRunner::start_with_post_spawn_hook(
+            "sh",
+            &["-c", DEFERRED_STARTUP_SCRIPT, "sh", &release_arg],
+            &relative_workspace,
+            Duration::from_millis(200),
+            &supervisor,
+            |guard| {
+                let Err(source) = guard.terminate_deferring_live_child() else {
+                    panic!("release-gated child should outlive the reap deadline");
+                };
+                Err(CodexError::StartError { source })
+            },
+        )
+        .map(|_| ());
+        assert!(matches!(start_result, Err(CodexError::StartError { .. })));
+        assert!(
+            supervisor.is_workspace_cleanup_pending(&relative_workspace),
+            "relative query should observe the quarantine"
+        );
+        assert!(
+            supervisor.is_workspace_cleanup_pending(&workspace),
+            "canonical query should observe the quarantine"
+        );
+        assert!(
+            !supervisor
+                .wait_for_workspace_cleanup(&relative_workspace, Duration::from_millis(20))
+                .expect("relative identity should resolve"),
+            "relative query must not acknowledge while the leader is held"
+        );
+        assert!(
+            !supervisor
+                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(20))
+                .expect("canonical identity should resolve"),
+            "canonical query must not acknowledge while the leader is held"
+        );
+        assert!(matches!(
+            CodexRunner::start(
+                "sh",
+                &[
+                    "-c",
+                    "printf '{\"type\":\"ready\",\"version\":\"1.0.0\"}\n'; sleep 0.1",
+                ],
+                &relative_workspace,
+                Duration::from_millis(200),
+                &supervisor,
+            ),
+            Err(CodexError::WorkspaceCleanupPending { .. })
+        ));
+        release_guard.release();
+        assert!(
+            supervisor
+                .wait_for_workspace_cleanup(&relative_workspace, Duration::from_secs(2))
+                .expect("relative identity should resolve"),
+            "relative query should acknowledge after reaping"
+        );
+        assert!(
+            supervisor
+                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2))
+                .expect("canonical identity should resolve"),
+            "canonical query should acknowledge after reaping"
+        );
+        assert!(!supervisor.is_workspace_cleanup_pending(&relative_workspace));
+        assert!(!supervisor.is_workspace_cleanup_pending(&workspace));
+        let reusable = CodexRunner::start(
+            "sh",
+            &[
+                "-c",
+                "printf '{\"type\":\"ready\",\"version\":\"1.0.0\"}\n'; sleep 0.1",
+            ],
+            &relative_workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("workspace should be reusable after cleanup acknowledgment");
+        drop(reusable);
+    }
+
+    #[test]
+    fn deferred_startup_gate_releases_child_when_test_unwinds_early() {
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let release = fixture.path().join("release.fifo");
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ReleaseFifoGuard::new(&release);
+            let release_arg = release.to_str().expect("release path UTF-8").to_string();
+            let start_result = CodexRunner::start_with_post_spawn_hook(
+                "sh",
+                &["-c", DEFERRED_STARTUP_SCRIPT, "sh", &release_arg],
+                &workspace,
+                Duration::from_millis(200),
+                &supervisor,
+                |guard| {
+                    let Err(source) = guard.terminate_deferring_live_child() else {
+                        panic!("release-gated child should outlive the reap deadline");
+                    };
+                    Err(CodexError::StartError { source })
+                },
+            )
+            .map(|_| ());
+            assert!(matches!(start_result, Err(CodexError::StartError { .. })));
+            panic!("simulated early assertion failure");
+        }));
+        assert!(unwind.is_err());
+        let pid = read_pid_file(&workspace.join("leader.pid"));
+        let shutdown_start = Instant::now();
+        drop(supervisor);
+        assert!(
+            shutdown_start.elapsed() < Duration::from_secs(2),
+            "unwind must close the release gate so supervisor shutdown can join"
+        );
+        assert!(
+            wait_for_process_exit(pid, Duration::from_secs(2)),
+            "deferred startup child should exit after gate closes on unwind"
+        );
     }
 
     #[test]
@@ -2709,17 +3181,28 @@ sleep 5
         let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let cancel_flag = runner.cancellation_flag();
         let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        runner.receive_wait_hook = Some(Arc::new(move || {
+            if entered_tx.send(()).is_err() {
+                return;
+            }
+            if let Ok(receiver) = release_rx.lock() {
+                let _ = receiver.recv_timeout(Duration::from_secs(2));
+            }
+        }));
         let (done_tx, done_rx) = mpsc::channel();
         let receive_thread = thread::spawn(move || {
-            let _ = entered_tx.send(());
             let result = runner.receive(Duration::from_millis(20));
             let _ = done_tx.send((result, runner));
         });
         entered_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("receive thread should start");
-        thread::sleep(Duration::from_millis(10));
+            .expect("receive should reach its timeout wait after initial cancellation check");
         cancel_flag.store(true, Ordering::SeqCst);
+        release_tx
+            .send(())
+            .expect("release injected receive wait after cancellation is set");
         let (result, mut runner) = done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("receive should return after observing cancellation");
@@ -3328,17 +3811,112 @@ sleep 5
         ));
         assert_eq!(result.omitted_messages, 1);
         assert_eq!(
-            result.omitted_approval_requests, 1,
-            "oversized frames are conservatively counted as possibly hiding approvals"
+            result.omitted_approval_requests, 0,
+            "safely classified oversized telemetry cannot hide approval requests"
         );
         assert_eq!(runner.omitted_inbound_frames(), 1);
         assert!(
             crate::process::process_is_running(leader_pid),
-            "session should remain running after skipping an oversized frame"
+            "session should remain running after skipping oversized telemetry"
         );
         drop(runner);
         assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn oversized_non_telemetry_frames_return_framing_error_and_retire_session() {
+        let oversized_cases = [
+            (
+                "error",
+                format!(
+                    "{{\"type\":\"error\",\"message\":\"{}\"}}",
+                    "e".repeat(MAX_INBOUND_LINE_BYTES)
+                ),
+            ),
+            (
+                "completion",
+                format!(
+                    "{{\"type\":\"turn_completed\",\"thread_id\":1,\"turn_id\":2,\"extra\":\"{}\"}}",
+                    "c".repeat(MAX_INBOUND_LINE_BYTES)
+                ),
+            ),
+            (
+                "unclassified",
+                format!("{{\"padding\":\"{}\"}}", "u".repeat(MAX_INBOUND_LINE_BYTES)),
+            ),
+        ];
+        for (label, oversized) in oversized_cases {
+            let supervisor = ProcessSupervisor::new().expect("create supervisor");
+            let workspace = temp_workspace(&format!("oversized-{label}"));
+            fs::write(workspace.join("oversized.frame"), &oversized)
+                .expect("write oversized frame");
+            let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+cat oversized.frame
+printf '\n'
+printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
+sleep 5
+"#;
+            let mut runner = CodexRunner::start(
+                "sh",
+                &["-c", script],
+                &workspace,
+                Duration::from_secs(2),
+                &supervisor,
+            )
+            .expect("mock server should start");
+            let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+            let result = runner.run_turn(
+                ThreadId::new(1),
+                TurnId::new(2),
+                "hello",
+                Duration::from_secs(2),
+            );
+            assert!(
+                matches!(result, Err(CodexError::FramingError { .. })),
+                "oversized {label} frame should return FramingError, got {result:?}"
+            );
+            assert_eq!(
+                runner.omitted_inbound_frames(),
+                0,
+                "unsafe oversized frame must not be counted as safely omitted"
+            );
+            assert!(
+                wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+                "oversized {label} frame should retire the child session"
+            );
+            drop(runner);
+            let _ = fs::remove_dir_all(&workspace);
+        }
+    }
+
+    #[test]
+    fn oversized_telemetry_with_late_fields_is_classified_within_bound() {
+        let oversized = format!(
+            "{{\"type\":\"telemetry\",\"event\":\"{}\"}}",
+            "t".repeat(MAX_INBOUND_LINE_BYTES)
+        );
+        assert!(matches!(
+            classify_oversized_frame(oversized.as_bytes()),
+            OversizedClassification::SafeToOmit
+        ));
+        let wrong = format!(
+            "{{\"type\":\"approval_requested\",\"thread_id\":1,\"turn_id\":2,\"tool_call_id\":\"c\",\"tool\":\"read\",\"extra\":\"{}\"}}",
+            "a".repeat(MAX_INBOUND_LINE_BYTES)
+        );
+        assert!(matches!(
+            classify_oversized_frame(wrong.as_bytes()),
+            OversizedClassification::Unsafe(_)
+        ));
+        let missing_type = format!("{{\"event\":\"{}\"}}", "m".repeat(MAX_INBOUND_LINE_BYTES));
+        assert!(matches!(
+            classify_oversized_frame(missing_type.as_bytes()),
+            OversizedClassification::Unsafe(_)
+        ));
     }
 
     #[test]

@@ -82,7 +82,12 @@ pub enum WorkspaceError {
     /// The hook leader may already have exited, including successfully, before
     /// cleanup failed. Callers must not treat this error as evidence that the
     /// hook had no effect or blindly replay non-idempotent hooks; descendants
-    /// in the process group may still be running.
+    /// in the process group may still be running. When group signaling fails,
+    /// cleanup kills only the leader directly and quarantines the workspace
+    /// until callers resolve the cleanup failure and explicitly confirm group
+    /// cleanup via
+    /// [`ProcessSupervisor::confirm_workspace_group_cleanup`]; acknowledging
+    /// an unrelated deferred leader does not clear that quarantine.
     ProcessGroupCleanupFailed {
         /// The command whose process group could not be cleaned up.
         command: String,
@@ -246,6 +251,13 @@ impl WorkspaceManager {
     /// workspace path is quarantined until the reaper confirms the leader
     /// exited; lifecycle operations on that path return
     /// [`WorkspaceError::WorkspaceCleanupPending`] while the quarantine holds.
+    /// A failed process-group signal also quarantines the workspace until the
+    /// caller confirms group cleanup after independently verifying no
+    /// same-group process remains. Admission and lifecycle operations are
+    /// serialized per workspace through a lifecycle lease shared with
+    /// [`crate::codex_runner::CodexRunner::start`] and cleanup deferral
+    /// publication; all components managing a workspace must share one
+    /// [`ProcessSupervisor`].
     pub fn new(root: &Path, supervisor: &ProcessSupervisor) -> Result<Self, WorkspaceError> {
         let canonical = root
             .canonicalize()
@@ -291,8 +303,20 @@ impl WorkspaceManager {
     /// All path components are verified to stay within `root` and free of
     /// symlinks. The workspace leaf is claimed atomically with `create_dir`.
     pub fn create(&self, id: WorkspaceId) -> Result<PathBuf, WorkspaceError> {
+        self.create_with_hook(id, || {})
+    }
+
+    fn create_with_hook<F>(
+        &self,
+        id: WorkspaceId,
+        after_admission: F,
+    ) -> Result<PathBuf, WorkspaceError>
+    where
+        F: FnOnce(),
+    {
         self.validate_root()?;
         let dir = self.workspace_dir(id);
+        let _workspace_lease = self.reaper.workspace_lease(&dir);
         if self.reaper.is_workspace_cleanup_pending(&dir) {
             return Err(WorkspaceError::WorkspaceCleanupPending { path: dir });
         }
@@ -300,6 +324,7 @@ impl WorkspaceManager {
         if has_symlink_in_path(&self.root, &dir) {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
         }
+        after_admission();
 
         match std::fs::create_dir(&dir) {
             Ok(()) => Ok(dir),
@@ -319,8 +344,20 @@ impl WorkspaceManager {
     /// `WorkspaceCleanupPending` while a deferred hook leader for the same
     /// path has not been confirmed exited by the shared reaper.
     pub fn remove(&self, id: WorkspaceId) -> Result<PathBuf, WorkspaceError> {
+        self.remove_with_hook(id, || {})
+    }
+
+    fn remove_with_hook<F>(
+        &self,
+        id: WorkspaceId,
+        after_admission: F,
+    ) -> Result<PathBuf, WorkspaceError>
+    where
+        F: FnOnce(),
+    {
         self.validate_root()?;
         let dir = self.workspace_dir(id);
+        let _workspace_lease = self.reaper.workspace_lease(&dir);
         if self.reaper.is_workspace_cleanup_pending(&dir) {
             return Err(WorkspaceError::WorkspaceCleanupPending { path: dir });
         }
@@ -332,6 +369,7 @@ impl WorkspaceManager {
         if has_symlink_in_path(&self.root, &dir) {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
         }
+        after_admission();
 
         std::fs::remove_dir_all(&dir).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
@@ -352,15 +390,22 @@ impl WorkspaceManager {
     /// stdio is discarded; no shell is invoked, so untrusted input cannot
     /// perform shell interpolation. The hook runs in its own process group
     /// with a sanitized environment. Cleanup signals the whole process group
-    /// and reaps the hook leader before this function returns on completion,
-    /// timeout, cancellation, or error; cleanup failures are reported rather
-    /// than ignored. Cleanup does not wait for same-group descendants to
-    /// exit: background work left in the group is signaled before returning
-    /// but may still be shutting down. An integration that needs background
-    /// work to finish must join it inside the hook or transfer ownership to a
-    /// separately managed service. Operations are rejected with
-    /// `WorkspaceCleanupPending` while a deferred leader for this workspace
-    /// has not been confirmed exited by the shared reaper.
+    /// and attempts a bounded reap of the hook leader on completion, timeout,
+    /// cancellation, or error; cleanup failures are reported rather than
+    /// ignored. If the reap deadline expires, the live leader is transferred
+    /// to the shared reaper and cleanup returns `ProcessGroupCleanupFailed`
+    /// before the leader is reaped, with the workspace quarantined until the
+    /// reaper confirms exit. If group signaling fails, cleanup attempts to
+    /// kill only the leader directly; same-group descendants may remain
+    /// unsignaled, and the workspace is quarantined until callers resolve the
+    /// failure and explicitly confirm group cleanup. Cleanup does not wait
+    /// for same-group descendants to exit: background work left in the group
+    /// is signaled before returning but may still be shutting down. Reaping
+    /// the leader does not confirm descendant exit. An integration that needs
+    /// background work to finish must join it inside the hook or transfer
+    /// ownership to a separately managed service. Operations are rejected
+    /// with `WorkspaceCleanupPending` while this workspace remains
+    /// quarantined.
     pub fn run_hook(
         &self,
         id: WorkspaceId,
@@ -376,8 +421,14 @@ impl WorkspaceManager {
     /// Cancellation terminates the hook's process group and returns
     /// [`WorkspaceError::HookCancelled`]; an already-set flag avoids starting
     /// the hook at all. The same group-lifetime policy applies: cleanup
-    /// signals background work left in the hook's process group before
-    /// returning but does not wait for descendants to exit.
+    /// attempts group signaling and a bounded leader reap, may return
+    /// `ProcessGroupCleanupFailed` before the leader is reaped when the reap
+    /// deadline expires (transferring the leader to the reaper and keeping
+    /// the workspace quarantined until acknowledgment), and on group-signal
+    /// failure kills only the leader directly and quarantines the workspace
+    /// until the failure is explicitly resolved. Cleanup signals background
+    /// work left in the hook's process group before returning but does not
+    /// wait for descendants to exit.
     pub fn run_hook_cancellable(
         &self,
         id: WorkspaceId,
@@ -388,6 +439,7 @@ impl WorkspaceManager {
     ) -> Result<(), WorkspaceError> {
         self.validate_root()?;
         let dir = self.workspace_dir(id);
+        let _workspace_lease = self.reaper.workspace_lease(&dir);
         if self.reaper.is_workspace_cleanup_pending(&dir) {
             return Err(WorkspaceError::WorkspaceCleanupPending { path: dir });
         }
@@ -1099,12 +1151,77 @@ exit 0
 
         gate.release();
         assert!(
-            supervisor.wait_for_workspace_cleanup(&dir, Duration::from_secs(2)),
+            supervisor
+                .wait_for_workspace_cleanup(&dir, Duration::from_secs(2))
+                .expect("workspace identity should resolve"),
             "reaper should acknowledge deferred cleanup"
         );
         manager
             .remove(id)
             .expect("workspace should be reusable after acknowledgement");
+    }
+
+    #[test]
+    fn workspace_admission_is_serialized_with_cleanup_deferral() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
+        let id = WorkspaceId::new(9);
+        let dir = manager.create(id).expect("create workspace");
+        let (child, gate) =
+            crate::process::spawn_release_gated_test_child().expect("release-gated child");
+
+        let reaper = supervisor.reaper();
+        let defer_dir = dir.clone();
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let defer_thread = thread::spawn(move || {
+            start_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("test should start deferral");
+            attempt_tx
+                .send(())
+                .expect("test should observe deferral attempt");
+            reaper.defer_for_workspace(child, &defer_dir);
+            let _ = done_tx.send(());
+        });
+
+        let removed = manager
+            .remove_with_hook(id, move || {
+                start_tx.send(()).expect("start deferral thread");
+                attempt_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("cleanup thread should reach deferral publication");
+                assert!(
+                    done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+                    "deferral publication must wait for the admission lease"
+                );
+            })
+            .expect("removal should complete while holding the lifecycle lease");
+        assert_eq!(removed, dir);
+        defer_thread
+            .join()
+            .expect("deferral thread should not panic after lease release");
+        assert!(
+            supervisor.is_workspace_cleanup_pending(&dir),
+            "deferral published after removal should quarantine the workspace"
+        );
+        assert!(matches!(
+            manager.create(id),
+            Err(WorkspaceError::WorkspaceCleanupPending { .. })
+        ));
+
+        gate.release();
+        assert!(
+            supervisor
+                .wait_for_workspace_cleanup(&dir, Duration::from_secs(2))
+                .expect("workspace identity should resolve"),
+            "reaper should acknowledge deferred cleanup"
+        );
+        manager
+            .create(id)
+            .expect("workspace should be reusable after cleanup acknowledgment");
     }
 
     #[test]

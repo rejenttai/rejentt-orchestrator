@@ -5,10 +5,14 @@
 //! and bounded hook execution with guaranteed cleanup.
 //! Safe Rust by default; all external inputs produce typed errors, never panics.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::process::{ProcessReaper, ProcessSupervisor, ProcessTermination};
 
 /// Typed identifier for an isolated workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -68,6 +72,39 @@ pub enum WorkspaceError {
         /// The exit code, if the process terminated with one.
         exit_code: Option<i32>,
     },
+    /// Hook execution was cancelled through the supplied cancellation flag.
+    HookCancelled {
+        /// The command that was cancelled.
+        command: String,
+    },
+    /// Hook process-group cleanup failed.
+    ///
+    /// The hook leader may already have exited, including successfully, before
+    /// cleanup failed. Callers must not treat this error as evidence that the
+    /// hook had no effect or blindly replay non-idempotent hooks; descendants
+    /// in the process group may still be running. When group signaling fails,
+    /// cleanup kills only the leader directly and quarantines the workspace
+    /// until callers resolve the cleanup failure and explicitly confirm group
+    /// cleanup via
+    /// [`ProcessSupervisor::confirm_workspace_group_cleanup`]; acknowledging
+    /// an unrelated deferred leader does not clear that quarantine.
+    ProcessGroupCleanupFailed {
+        /// The command whose process group could not be cleaned up.
+        command: String,
+        /// Underlying cleanup failure details.
+        source: String,
+    },
+    /// Linux process-state observation required for supervision is unavailable.
+    ProcessObservationUnavailable {
+        /// Underlying observation failure details.
+        source: String,
+    },
+    /// A deferred hook leader cleanup for this workspace has not yet been
+    /// confirmed exited by the shared reaper.
+    WorkspaceCleanupPending {
+        /// The workspace path whose previous cleanup is still pending.
+        path: PathBuf,
+    },
 }
 
 impl std::fmt::Display for WorkspaceError {
@@ -99,6 +136,25 @@ impl std::fmt::Display for WorkspaceError {
                 Some(code) => write!(f, "hook execution failed with exit code {code}: {command}"),
                 None => write!(f, "hook execution failed: {command}"),
             },
+            WorkspaceError::HookCancelled { command } => {
+                write!(f, "hook execution cancelled: {command}")
+            }
+            WorkspaceError::ProcessGroupCleanupFailed { command, source } => {
+                write!(
+                    f,
+                    "hook process-group cleanup failed for {command}: {source}"
+                )
+            }
+            WorkspaceError::ProcessObservationUnavailable { source } => {
+                write!(f, "process state observation unavailable: {source}")
+            }
+            WorkspaceError::WorkspaceCleanupPending { path } => {
+                write!(
+                    f,
+                    "workspace cleanup is still pending for {}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -115,41 +171,94 @@ fn workspace_dir(root: &Path, id: WorkspaceId) -> PathBuf {
     root.join(id.value().to_string())
 }
 
-/// Returns true if any existing path component from `base` to `path` is a symlink.
+/// Returns true if any existing path component from `base` to `path` is a
+/// symlink, or when containment cannot be verified (fail-closed).
 ///
-/// Walks from `base` downward, checking each existing component. Stops at the
-/// first component that does not exist (safe for create-before-exist paths).
-fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
+/// Relative inputs are resolved against the current working directory before
+/// comparison. Components below the canonical `base` are inspected without
+/// resolving the components being checked.
+pub fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
     let Ok(base_canon) = base.canonicalize() else {
-        return false;
+        return true;
     };
-    let Ok(diff) = path.strip_prefix(&base_canon) else {
-        return false;
+    let absolute = |candidate: &Path| -> Option<PathBuf> {
+        if candidate.is_absolute() {
+            Some(candidate.to_path_buf())
+        } else {
+            std::env::current_dir().ok().map(|cwd| cwd.join(candidate))
+        }
+    };
+    let (Some(abs_base), Some(abs_path)) = (absolute(base), absolute(path)) else {
+        return true;
     };
 
+    let relative = if let Ok(diff) = abs_path.strip_prefix(&base_canon) {
+        diff.to_path_buf()
+    } else if let Ok(diff) = abs_path.strip_prefix(&abs_base) {
+        diff.to_path_buf()
+    } else {
+        return true;
+    };
+
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part),
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return true,
+        }
+    }
+
     let mut current = base_canon;
-    for component in diff.components() {
-        current = current.join(component);
+    for part in parts {
+        current.push(part);
         match current.symlink_metadata() {
             Ok(metadata) if metadata.file_type().is_symlink() => return true,
             Ok(_) => {}
-            Err(_) => return false,
+            Err(e) if e.kind() == ErrorKind::NotFound => return false,
+            Err(_) => return true,
         }
     }
     false
 }
 
 /// Manages isolated workspace lifecycle: create, resolve, remove, cleanup.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WorkspaceManager {
     /// Canonical root directory under which all workspaces are created.
     root: PathBuf,
+    /// Owned reaper shared by clones for abandoned hook cleanup handles.
+    reaper: ProcessReaper,
 }
 
 impl WorkspaceManager {
     /// Creates a new manager for `root`. The root must exist and be a
-    /// directory; it is canonicalized immediately.
-    pub fn new(root: &Path) -> Result<Self, WorkspaceError> {
+    /// directory; it is canonicalized immediately. Deferred hook cleanup is
+    /// owned by `supervisor`, which must outlive the manager: while it remains
+    /// alive, dropping the manager only drops its borrowed reaper handle. If
+    /// `supervisor` was already dropped, dropping the manager drops the last
+    /// reaper handle and may join the worker while deferred hook children
+    /// finish. Deployments must also ensure untrusted workers cannot modify
+    /// the canonical root, its ancestors, or workspace leaves (including
+    /// unlinking or replacing a leaf); containment checks and pathname
+    /// operations are not bound to an open directory handle, so that
+    /// deployment prerequisite (and its residual TOCTOU race, CWE-367) is not
+    /// verified by the manager.
+    ///
+    /// When hook cleanup defers a live leader to the shared reaper, the
+    /// workspace path is quarantined until the reaper confirms the leader
+    /// exited; lifecycle operations on that path return
+    /// [`WorkspaceError::WorkspaceCleanupPending`] while the quarantine holds.
+    /// A failed process-group signal also quarantines the workspace until the
+    /// caller confirms group cleanup after independently verifying no
+    /// same-group process remains. Admission and lifecycle operations are
+    /// serialized per workspace through a lifecycle lease shared with
+    /// [`crate::codex_runner::CodexRunner::start`] and cleanup deferral
+    /// publication; all components managing a workspace must share one
+    /// [`ProcessSupervisor`].
+    pub fn new(root: &Path, supervisor: &ProcessSupervisor) -> Result<Self, WorkspaceError> {
         let canonical = root
             .canonicalize()
             .map_err(|_e| WorkspaceError::InvalidRoot {
@@ -160,7 +269,10 @@ impl WorkspaceManager {
                 root: root.to_path_buf(),
             });
         }
-        Ok(Self { root: canonical })
+        Ok(Self {
+            root: canonical,
+            reaper: supervisor.reaper(),
+        })
     }
 
     /// Returns the canonical root path.
@@ -173,35 +285,82 @@ impl WorkspaceManager {
         workspace_dir(&self.root, id)
     }
 
+    /// Re-verifies that the stored canonical root still resolves to itself.
+    fn validate_root(&self) -> Result<(), WorkspaceError> {
+        match std::fs::canonicalize(&self.root) {
+            Ok(canonical) if canonical == self.root && canonical.is_dir() => Ok(()),
+            _ => Err(WorkspaceError::InvalidRoot {
+                root: self.root.clone(),
+            }),
+        }
+    }
+
     /// Creates a workspace directory for `id`.
     ///
-    /// Fails with `AlreadyExists` if the directory already exists.
+    /// Fails with `AlreadyExists` if the directory already exists, or with
+    /// `WorkspaceCleanupPending` while a deferred hook leader for the same
+    /// path has not been confirmed exited by the shared reaper.
     /// All path components are verified to stay within `root` and free of
-    /// symlinks.
+    /// symlinks. The workspace leaf is claimed atomically with `create_dir`.
     pub fn create(&self, id: WorkspaceId) -> Result<PathBuf, WorkspaceError> {
-        let dir = self.workspace_dir(id);
+        self.create_with_hook(id, || {})
+    }
 
-        if dir.exists() {
-            return Err(WorkspaceError::AlreadyExists { id });
+    fn create_with_hook<F>(
+        &self,
+        id: WorkspaceId,
+        after_admission: F,
+    ) -> Result<PathBuf, WorkspaceError>
+    where
+        F: FnOnce(),
+    {
+        self.validate_root()?;
+        let dir = self.workspace_dir(id);
+        let _workspace_lease = self.reaper.workspace_lease(&dir);
+        if self.reaper.is_workspace_cleanup_pending(&dir) {
+            return Err(WorkspaceError::WorkspaceCleanupPending { path: dir });
         }
 
         if has_symlink_in_path(&self.root, &dir) {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
         }
+        after_admission();
 
-        std::fs::create_dir_all(&dir).map_err(|e| WorkspaceError::IoError {
-            path: dir.clone(),
-            source: e.to_string(),
-        })?;
-
-        Ok(dir)
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Ok(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                Err(WorkspaceError::AlreadyExists { id })
+            }
+            Err(e) => Err(WorkspaceError::IoError {
+                path: dir,
+                source: e.to_string(),
+            }),
+        }
     }
 
     /// Removes the workspace directory for `id` and all its contents.
     ///
-    /// Fails with `NotFound` if no workspace exists for `id`.
+    /// Fails with `NotFound` if no workspace exists for `id`, or with
+    /// `WorkspaceCleanupPending` while a deferred hook leader for the same
+    /// path has not been confirmed exited by the shared reaper.
     pub fn remove(&self, id: WorkspaceId) -> Result<PathBuf, WorkspaceError> {
+        self.remove_with_hook(id, || {})
+    }
+
+    fn remove_with_hook<F>(
+        &self,
+        id: WorkspaceId,
+        after_admission: F,
+    ) -> Result<PathBuf, WorkspaceError>
+    where
+        F: FnOnce(),
+    {
+        self.validate_root()?;
         let dir = self.workspace_dir(id);
+        let _workspace_lease = self.reaper.workspace_lease(&dir);
+        if self.reaper.is_workspace_cleanup_pending(&dir) {
+            return Err(WorkspaceError::WorkspaceCleanupPending { path: dir });
+        }
 
         if !dir.exists() {
             return Err(WorkspaceError::NotFound { id });
@@ -210,10 +369,17 @@ impl WorkspaceManager {
         if has_symlink_in_path(&self.root, &dir) {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
         }
+        after_admission();
 
-        std::fs::remove_dir_all(&dir).map_err(|e| WorkspaceError::IoError {
-            path: dir.clone(),
-            source: e.to_string(),
+        std::fs::remove_dir_all(&dir).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                WorkspaceError::NotFound { id }
+            } else {
+                WorkspaceError::IoError {
+                    path: dir.clone(),
+                    source: e.to_string(),
+                }
+            }
         })?;
 
         Ok(dir)
@@ -221,9 +387,25 @@ impl WorkspaceManager {
 
     /// Runs `command` with `args` inside the workspace for `id`, bounded by
     /// `timeout`. The working directory is the workspace directory. All
-    /// stdio is captured; no shell is invoked, so untrusted input cannot
-    /// perform shell interpolation. Temporary child processes are killed on
-    /// timeout or cancellation.
+    /// stdio is discarded; no shell is invoked, so untrusted input cannot
+    /// perform shell interpolation. The hook runs in its own process group
+    /// with a sanitized environment. Cleanup signals the whole process group
+    /// and attempts a bounded reap of the hook leader on completion, timeout,
+    /// cancellation, or error; cleanup failures are reported rather than
+    /// ignored. If the reap deadline expires, the live leader is transferred
+    /// to the shared reaper and cleanup returns `ProcessGroupCleanupFailed`
+    /// before the leader is reaped, with the workspace quarantined until the
+    /// reaper confirms exit. If group signaling fails, cleanup attempts to
+    /// kill only the leader directly; same-group descendants may remain
+    /// unsignaled, and the workspace is quarantined until callers resolve the
+    /// failure and explicitly confirm group cleanup. Cleanup does not wait
+    /// for same-group descendants to exit: background work left in the group
+    /// is signaled before returning but may still be shutting down. Reaping
+    /// the leader does not confirm descendant exit. An integration that needs
+    /// background work to finish must join it inside the hook or transfer
+    /// ownership to a separately managed service. Operations are rejected
+    /// with `WorkspaceCleanupPending` while this workspace remains
+    /// quarantined.
     pub fn run_hook(
         &self,
         id: WorkspaceId,
@@ -231,7 +413,36 @@ impl WorkspaceManager {
         args: &[&str],
         timeout: Duration,
     ) -> Result<(), WorkspaceError> {
+        self.run_hook_cancellable(id, command, args, timeout, &AtomicBool::new(false))
+    }
+
+    /// Runs a workspace hook like [`WorkspaceManager::run_hook`], checking
+    /// `cancel` before spawning and between bounded polling intervals.
+    /// Cancellation terminates the hook's process group and returns
+    /// [`WorkspaceError::HookCancelled`]; an already-set flag avoids starting
+    /// the hook at all. The same group-lifetime policy applies: cleanup
+    /// attempts group signaling and a bounded leader reap, may return
+    /// `ProcessGroupCleanupFailed` before the leader is reaped when the reap
+    /// deadline expires (transferring the leader to the reaper and keeping
+    /// the workspace quarantined until acknowledgment), and on group-signal
+    /// failure kills only the leader directly and quarantines the workspace
+    /// until the failure is explicitly resolved. Cleanup signals background
+    /// work left in the hook's process group before returning but does not
+    /// wait for descendants to exit.
+    pub fn run_hook_cancellable(
+        &self,
+        id: WorkspaceId,
+        command: &str,
+        args: &[&str],
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), WorkspaceError> {
+        self.validate_root()?;
         let dir = self.workspace_dir(id);
+        let _workspace_lease = self.reaper.workspace_lease(&dir);
+        if self.reaper.is_workspace_cleanup_pending(&dir) {
+            return Err(WorkspaceError::WorkspaceCleanupPending { path: dir });
+        }
 
         if !dir.exists() {
             return Err(WorkspaceError::NotFound { id });
@@ -241,56 +452,124 @@ impl WorkspaceManager {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
         }
 
-        let mut child = Command::new(command)
-            .args(args)
-            .current_dir(&dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| WorkspaceError::IoError {
-                path: PathBuf::from(command),
-                source: e.to_string(),
-            })?;
-
-        let start = std::time::Instant::now();
-        let mut timed_out = false;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        return Err(WorkspaceError::HookFailed {
-                            command: command.to_string(),
-                            exit_code: status.code(),
-                        });
-                    }
-                    break;
-                }
-                Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        timed_out = true;
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => {
-                    return Err(WorkspaceError::IoError {
-                        path: PathBuf::from(command),
-                        source: e.to_string(),
-                    });
-                }
-            }
-        }
-
-        if timed_out {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(WorkspaceError::HookTimeout {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(WorkspaceError::HookCancelled {
                 command: command.to_string(),
             });
         }
 
-        Ok(())
+        if let Err(source) = crate::process::ensure_process_observation() {
+            return Err(WorkspaceError::ProcessObservationUnavailable {
+                source: source.to_string(),
+            });
+        }
+
+        let mut process = Command::new(command);
+        process
+            .args(args)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::process::start_process_group(&mut process);
+        crate::process::apply_sanitized_env(&mut process);
+
+        let spawned = process.spawn().map_err(|e| WorkspaceError::IoError {
+            path: PathBuf::from(command),
+            source: e.to_string(),
+        })?;
+        let pid = spawned.id();
+        let mut child = Some(spawned);
+        let start = Instant::now();
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let termination = terminate_hook_child(&mut child, &self.reaper, &dir);
+                if let Some(source) = termination.cleanup_error {
+                    return Err(WorkspaceError::ProcessGroupCleanupFailed {
+                        command: command.to_string(),
+                        source: format!("hook cancelled but cleanup failed: {source}"),
+                    });
+                }
+                return Err(WorkspaceError::HookCancelled {
+                    command: command.to_string(),
+                });
+            }
+
+            match crate::process::unreaped_child_exited(pid) {
+                Ok(true) => {
+                    // The leader is an unreaped zombie, so its PID and process
+                    // group remain reserved while the group is signaled.
+                    let termination = terminate_hook_child(&mut child, &self.reaper, &dir);
+                    if let Some(source) = termination.cleanup_error {
+                        return Err(WorkspaceError::ProcessGroupCleanupFailed {
+                            command: command.to_string(),
+                            source,
+                        });
+                    }
+                    let Some(status) = termination.status else {
+                        return Err(WorkspaceError::IoError {
+                            path: PathBuf::from(command),
+                            source: "hook child status unavailable after wait".to_string(),
+                        });
+                    };
+                    if status.success() {
+                        return Ok(());
+                    }
+                    return Err(WorkspaceError::HookFailed {
+                        command: command.to_string(),
+                        exit_code: status.code(),
+                    });
+                }
+                Ok(false) => {
+                    if start.elapsed() >= timeout {
+                        let termination = terminate_hook_child(&mut child, &self.reaper, &dir);
+                        if let Some(source) = termination.cleanup_error {
+                            return Err(WorkspaceError::ProcessGroupCleanupFailed {
+                                command: command.to_string(),
+                                source: format!("hook timed out but cleanup failed: {source}"),
+                            });
+                        }
+                        return Err(WorkspaceError::HookTimeout {
+                            command: command.to_string(),
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => {
+                    let termination = terminate_hook_child(&mut child, &self.reaper, &dir);
+                    if let Some(cleanup_error) = termination.cleanup_error {
+                        return Err(WorkspaceError::ProcessGroupCleanupFailed {
+                            command: command.to_string(),
+                            source: format!(
+                                "hook observation failed: {error}; cleanup failed: {cleanup_error}"
+                            ),
+                        });
+                    }
+                    return Err(WorkspaceError::IoError {
+                        path: PathBuf::from(command),
+                        source: format!("failed to observe hook process: {error}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Terminates a hook leader and transfers late reaping to the manager reaper.
+fn terminate_hook_child(
+    child: &mut Option<Child>,
+    reaper: &ProcessReaper,
+    workspace: &Path,
+) -> ProcessTermination {
+    match child.take() {
+        Some(owned) => {
+            crate::process::terminate_child_process_for_workspace(owned, reaper, Some(workspace))
+        }
+        None => ProcessTermination {
+            status: None,
+            cleanup_error: Some("hook child handle was already consumed".to_string()),
+        },
     }
 }
 
@@ -298,17 +577,66 @@ impl WorkspaceManager {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn temp_root() -> PathBuf {
         std::env::temp_dir().join(format!("orc-workspace-test-{}", std::process::id()))
     }
 
+    fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if path.exists() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        path.exists()
+    }
+
+    fn read_pid_file(path: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(text) = fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pid file was not populated: {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match crate::process::process_status(pid) {
+                Ok(
+                    crate::process::ProcessStatus::Exited | crate::process::ProcessStatus::Missing,
+                ) => {
+                    return true;
+                }
+                Ok(crate::process::ProcessStatus::Running) | Err(_) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
     #[test]
     fn create_and_remove_workspace() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(1);
         let dir = manager.create(id).unwrap();
@@ -321,9 +649,10 @@ mod tests {
 
     #[test]
     fn create_duplicate_workspace_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(2);
         manager.create(id).unwrap();
@@ -333,25 +662,33 @@ mod tests {
 
     #[test]
     fn path_traversal_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let _manager = WorkspaceManager::new(&root).unwrap();
+        let _manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         // Path that would escape the root — canonicalize fails because it
         // doesn't exist, but workspace_dir is always under root by
         // construction, so this test verifies the invariant holds via
         // create with a normal id.
         let id = WorkspaceId::new(3);
-        let dir = WorkspaceManager::new(&root).unwrap().create(id).unwrap();
+        let dir = WorkspaceManager::new(&root, &supervisor)
+            .unwrap()
+            .create(id)
+            .unwrap();
         assert!(dir.starts_with(&root));
-        WorkspaceManager::new(&root).unwrap().remove(id).unwrap();
+        WorkspaceManager::new(&root, &supervisor)
+            .unwrap()
+            .remove(id)
+            .unwrap();
     }
 
     #[test]
     fn symlink_component_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let _manager = WorkspaceManager::new(&root).unwrap();
+        let _manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let target = temp_root().join("outside_target");
         fs::create_dir_all(&target).unwrap();
@@ -360,18 +697,55 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         // Creating a workspace whose path goes through the symlink should fail.
-        // Use a workspace id whose directory name matches the symlink name.
-        // Since workspace_dir is root.join(id_string), we test via the link
-        // directly through canonicalize_and_contain-equivalent logic.
-        let _evil_path = link.join("some_workspace");
+        // Workspace paths are always root.join(id), so verify the shared guard
+        // rejects the symlink component directly.
         assert!(has_symlink_in_path(&root, &link));
+        assert!(has_symlink_in_path(&root, &link.join("some_workspace")));
+    }
+
+    #[test]
+    fn has_symlink_in_path_handles_absolute_and_cwd_relative_paths() {
+        let base_dir = tempfile::tempdir().expect("temp base fixture");
+        let target_dir = tempfile::tempdir().expect("temp target fixture");
+        let base = base_dir.path().join("base");
+        fs::create_dir_all(&base).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(target_dir.path(), &link).unwrap();
+        assert!(has_symlink_in_path(&base, &link));
+        assert!(has_symlink_in_path(&base, &link.join("child")));
+        assert!(!has_symlink_in_path(&base, &base.join("missing")));
+        assert!(has_symlink_in_path(
+            &base,
+            &base.join("missing").join("..").join("child")
+        ));
+
+        let cwd_fixture = tempfile::Builder::new()
+            .prefix("orc-workspace-rel-")
+            .tempdir_in(".")
+            .expect("temp cwd fixture");
+        let cwd = std::env::current_dir().expect("current working directory");
+        let rel_base = match cwd_fixture.path().strip_prefix(&cwd) {
+            Ok(relative) => relative.to_path_buf(),
+            Err(_) => cwd_fixture.path().to_path_buf(),
+        };
+        assert!(rel_base.is_relative());
+        let rel_link = rel_base.join("link");
+        std::os::unix::fs::symlink(target_dir.path(), &rel_link).unwrap();
+        assert!(has_symlink_in_path(&rel_base, &rel_link));
+        assert!(has_symlink_in_path(&rel_base, &rel_link.join("child")));
+        assert!(!has_symlink_in_path(&rel_base, &rel_base.join("missing")));
+        assert!(has_symlink_in_path(
+            &rel_base,
+            &rel_base.join("missing").join("..").join("child")
+        ));
     }
 
     #[test]
     fn workspace_under_root_is_allowed() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(4);
         let dir = manager.create(id).unwrap();
@@ -381,9 +755,10 @@ mod tests {
 
     #[test]
     fn remove_missing_workspace_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let result = manager.remove(WorkspaceId::new(999));
         assert!(matches!(result, Err(WorkspaceError::NotFound { .. })));
@@ -391,9 +766,10 @@ mod tests {
 
     #[test]
     fn hook_runs_and_succeeds() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(5);
         manager.create(id).unwrap();
@@ -414,9 +790,10 @@ mod tests {
 
     #[test]
     fn hook_timeout_detected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(6);
         manager.create(id).unwrap();
@@ -430,9 +807,10 @@ mod tests {
 
     #[test]
     fn hook_cleanup_after_timeout() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(7);
         manager.create(id).unwrap();
@@ -449,9 +827,408 @@ mod tests {
     }
 
     #[test]
+    fn hook_drains_high_volume_stdout_and_stderr() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = temp_root().join("high-volume");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
+        let id = WorkspaceId::new(1);
+        manager.create(id).unwrap();
+
+        let result = manager.run_hook(
+            id,
+            "/bin/sh",
+            &[
+                "-c",
+                "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2",
+            ],
+            Duration::from_secs(5),
+        );
+        assert!(result.is_ok(), "high-volume hook failed: {result:?}");
+        manager.remove(id).unwrap();
+    }
+
+    #[test]
+    fn hook_already_cancelled_does_not_spawn() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
+        let id = WorkspaceId::new(1);
+        let dir = manager.create(id).unwrap();
+        let cancel = AtomicBool::new(true);
+
+        let result = manager.run_hook_cancellable(
+            id,
+            "/bin/sh",
+            &["-c", "echo ran > marker.txt"],
+            Duration::from_secs(1),
+            &cancel,
+        );
+        assert!(matches!(result, Err(WorkspaceError::HookCancelled { .. })));
+        assert!(
+            !dir.join("marker.txt").exists(),
+            "already-cancelled hook should not spawn"
+        );
+    }
+
+    #[test]
+    fn hook_timeout_terminates_process_group_descendants() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
+        let id = WorkspaceId::new(1);
+        let dir = manager.create(id).unwrap();
+        let script = r#"echo $$ > leader.pid
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
+printf started > started.txt
+sleep 5
+"#;
+
+        let manager_thread = manager.clone();
+        let handle = thread::spawn(move || {
+            manager_thread.run_hook(id, "/bin/sh", &["-c", script], Duration::from_millis(1200))
+        });
+        assert!(
+            wait_for_file(&dir.join("started.txt"), Duration::from_secs(2)),
+            "hook descendant should start before timeout"
+        );
+        let leader_pid = read_pid_file(&dir.join("leader.pid"));
+        let descendant_pid = read_pid_file(&dir.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the hook leader"
+        );
+        assert!(
+            crate::process::process_is_running(descendant_pid),
+            "descendant should be running before hook timeout"
+        );
+
+        let result = handle.join().expect("hook thread should not panic");
+        assert!(matches!(result, Err(WorkspaceError::HookTimeout { .. })));
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "descendant survived hook timeout"
+        );
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "hook leader survived timeout cleanup"
+        );
+    }
+
+    #[test]
+    fn hook_cancellation_terminates_process_group_descendants() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
+        let id = WorkspaceId::new(1);
+        let dir = manager.create(id).unwrap();
+        let script = r#"echo $$ > leader.pid
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
+printf started > started.txt
+sleep 5
+"#;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let manager_thread = manager.clone();
+        let handle = thread::spawn(move || {
+            manager_thread.run_hook_cancellable(
+                id,
+                "/bin/sh",
+                &["-c", script],
+                Duration::from_secs(10),
+                &cancel_thread,
+            )
+        });
+        assert!(
+            wait_for_file(&dir.join("started.txt"), Duration::from_secs(2)),
+            "hook descendant should start before cancellation"
+        );
+        let leader_pid = read_pid_file(&dir.join("leader.pid"));
+        let descendant_pid = read_pid_file(&dir.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the hook leader"
+        );
+        assert!(
+            crate::process::process_is_running(descendant_pid),
+            "descendant should be running before cancellation"
+        );
+
+        cancel.store(true, Ordering::SeqCst);
+        let result = handle.join().expect("hook thread should not panic");
+        assert!(matches!(result, Err(WorkspaceError::HookCancelled { .. })));
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "descendant survived hook cancellation"
+        );
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "hook leader survived cancellation cleanup"
+        );
+    }
+
+    #[test]
+    fn hook_completion_terminates_process_group_descendants() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
+        let id = WorkspaceId::new(1);
+        let dir = manager.create(id).unwrap();
+        let script = r#"echo $$ > leader.pid
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
+exit 0
+"#;
+
+        manager
+            .run_hook(id, "/bin/sh", &["-c", script], Duration::from_secs(3))
+            .expect("hook should complete");
+        let leader_pid = read_pid_file(&dir.join("leader.pid"));
+        let descendant_pid = read_pid_file(&dir.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the hook leader"
+        );
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "descendant survived hook completion"
+        );
+    }
+
+    #[test]
+    fn root_replaced_by_symlink_after_init_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = temp_root().join("root-replaced");
+        let backup = temp_root().join("root-replaced-backup");
+        let outside = temp_root().join("root-replaced-outside");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&backup);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
+        let id = WorkspaceId::new(1);
+        manager.create(id).unwrap();
+
+        fs::rename(&root, &backup).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+
+        assert!(matches!(
+            manager.create(WorkspaceId::new(2)),
+            Err(WorkspaceError::InvalidRoot { .. })
+        ));
+        assert!(!outside.join("2").exists());
+        assert!(matches!(
+            manager.remove(id),
+            Err(WorkspaceError::InvalidRoot { .. })
+        ));
+        assert!(matches!(
+            manager.run_hook(id, "/bin/true", &[], Duration::from_secs(1)),
+            Err(WorkspaceError::InvalidRoot { .. })
+        ));
+
+        fs::remove_file(&root).unwrap();
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&backup);
+    }
+
+    #[test]
+    fn concurrent_create_same_id_allows_one_success() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = temp_root().join("concurrent");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let manager = manager.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                manager.create(WorkspaceId::new(1))
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread should not panic"))
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(WorkspaceError::AlreadyExists { .. })))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn dropping_manager_keeps_supervisor_reaper_alive() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
+        let (child, gate) =
+            crate::process::spawn_release_gated_test_child().expect("release-gated child");
+        let pid = child.id();
+        supervisor.reaper().defer(child);
+
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let manager_drop = thread::spawn(move || {
+            drop(manager);
+            let _ = dropped_tx.send(());
+        });
+        dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dropping a manager must not join the shared reaper while child is held");
+        manager_drop
+            .join()
+            .expect("manager drop thread should not panic");
+        assert!(
+            matches!(
+                crate::process::process_status(pid),
+                Ok(crate::process::ProcessStatus::Running)
+            ),
+            "deferred child should remain held while the supervisor survives"
+        );
+
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            drop(supervisor);
+            let _ = shutdown_tx.send(());
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            shutdown_rx.try_recv().is_err(),
+            "supervisor shutdown should wait for the held child"
+        );
+        gate.release();
+        shutdown_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("supervisor shutdown should return after reaping the deferred child");
+        shutdown
+            .join()
+            .expect("supervisor drop thread should not panic");
+        assert!(
+            matches!(
+                crate::process::process_status(pid),
+                Ok(crate::process::ProcessStatus::Missing)
+            ),
+            "deferred child should be reaped before supervisor shutdown returns"
+        );
+    }
+
+    #[test]
+    fn deferred_leader_quarantines_workspace_until_reaped() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
+        let id = WorkspaceId::new(1);
+        let dir = manager.create(id).unwrap();
+        let (child, gate) =
+            crate::process::spawn_release_gated_test_child().expect("release-gated child");
+        manager.reaper.defer_for_workspace(child, &dir);
+
+        assert!(matches!(
+            manager.create(id),
+            Err(WorkspaceError::WorkspaceCleanupPending { .. })
+        ));
+        assert!(matches!(
+            manager.remove(id),
+            Err(WorkspaceError::WorkspaceCleanupPending { .. })
+        ));
+        assert!(matches!(
+            manager.run_hook(id, "/bin/true", &[], Duration::from_secs(1)),
+            Err(WorkspaceError::WorkspaceCleanupPending { .. })
+        ));
+
+        gate.release();
+        assert!(
+            supervisor
+                .wait_for_workspace_cleanup(&dir, Duration::from_secs(2), None)
+                .expect("workspace identity should resolve"),
+            "reaper should acknowledge deferred cleanup"
+        );
+        manager
+            .remove(id)
+            .expect("workspace should be reusable after acknowledgement");
+    }
+
+    #[test]
+    fn workspace_admission_is_serialized_with_cleanup_deferral() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
+        let id = WorkspaceId::new(9);
+        let dir = manager.create(id).expect("create workspace");
+        let (child, gate) =
+            crate::process::spawn_release_gated_test_child().expect("release-gated child");
+
+        let reaper = supervisor.reaper();
+        let defer_dir = dir.clone();
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let defer_thread = thread::spawn(move || {
+            start_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("test should start deferral");
+            attempt_tx
+                .send(())
+                .expect("test should observe deferral attempt");
+            reaper.defer_for_workspace(child, &defer_dir);
+            let _ = done_tx.send(());
+        });
+
+        let removed = manager
+            .remove_with_hook(id, move || {
+                start_tx.send(()).expect("start deferral thread");
+                attempt_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("cleanup thread should reach deferral publication");
+                assert!(
+                    done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+                    "deferral publication must wait for the admission lease"
+                );
+            })
+            .expect("removal should complete while holding the lifecycle lease");
+        assert_eq!(removed, dir);
+        defer_thread
+            .join()
+            .expect("deferral thread should not panic after lease release");
+        assert!(
+            supervisor.is_workspace_cleanup_pending(&dir),
+            "deferral published after removal should quarantine the workspace"
+        );
+        assert!(matches!(
+            manager.create(id),
+            Err(WorkspaceError::WorkspaceCleanupPending { .. })
+        ));
+
+        gate.release();
+        assert!(
+            supervisor
+                .wait_for_workspace_cleanup(&dir, Duration::from_secs(2), None)
+                .expect("workspace identity should resolve"),
+            "reaper should acknowledge deferred cleanup"
+        );
+        manager
+            .create(id)
+            .expect("workspace should be reusable after cleanup acknowledgment");
+    }
+
+    #[test]
     fn invalid_root_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let missing = temp_root().join("does_not_exist");
-        let result = WorkspaceManager::new(&missing);
+        let result = WorkspaceManager::new(&missing, &supervisor);
         assert!(matches!(result, Err(WorkspaceError::InvalidRoot { .. })));
     }
 }

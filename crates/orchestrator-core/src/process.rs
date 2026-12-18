@@ -171,12 +171,21 @@ impl ProcessSupervisor {
         &self,
         workspace: &Path,
         timeout: Duration,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<bool, WorkspaceCleanupError> {
         let key = resolve_workspace_key(workspace)?;
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);
         loop {
+            if let Some(cf) = cancel_flag {
+                if cf.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(WorkspaceCleanupError::UnresolvablePath {
+                        path: workspace.to_path_buf(),
+                        source: "wait cancelled".to_string(),
+                    });
+                }
+            }
             if !self.reaper.is_key_cleanup_pending(&key) {
                 return Ok(true);
             }
@@ -1466,7 +1475,7 @@ mod tests {
         );
         assert!(
             !supervisor
-                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(30))
+                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(30), None)
                 .expect("workspace identity should resolve"),
             "quarantine should remain while the deferred child is held"
         );
@@ -1477,7 +1486,7 @@ mod tests {
         gate.release();
         assert!(
             supervisor
-                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2))
+                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2), None)
                 .expect("workspace identity should resolve"),
             "reaper should acknowledge cleanup after reaping the deferred child"
         );
@@ -1514,7 +1523,7 @@ mod tests {
         let fixture = tempfile::tempdir().expect("temp fixture");
         let workspace = fixture.path().join("missing-parent").join("workspace");
         assert!(matches!(
-            supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_millis(10)),
+            supervisor.wait_for_workspace_cleanup(&workspace, Duration::from_millis(10), None),
             Err(WorkspaceCleanupError::UnresolvablePath { .. })
         ));
         assert!(matches!(
@@ -1576,7 +1585,7 @@ mod tests {
         );
         assert!(
             !supervisor
-                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(20))
+                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(20), None)
                 .expect("workspace identity should resolve"),
             "explicit confirmation is required after failed group signaling"
         );
@@ -1599,7 +1608,7 @@ mod tests {
         assert!(!supervisor.is_workspace_cleanup_pending(&workspace));
         assert!(
             supervisor
-                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2))
+                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2), None)
                 .expect("workspace identity should resolve"),
             "explicit confirmation should allow workspace reuse"
         );

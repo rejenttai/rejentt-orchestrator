@@ -2866,14 +2866,14 @@ exit 0
         ));
         assert!(
             !supervisor
-                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(20))
+                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(20), None)
                 .expect("workspace identity should resolve"),
             "quarantine must remain until the deferred leader exits"
         );
         release_guard.release();
         assert!(
             supervisor
-                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2))
+                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2), None)
                 .expect("workspace identity should resolve"),
             "reaper should acknowledge deferred workspace cleanup"
         );
@@ -2938,13 +2938,13 @@ exit 0
         );
         assert!(
             !supervisor
-                .wait_for_workspace_cleanup(&relative_workspace, Duration::from_millis(20))
+                .wait_for_workspace_cleanup(&relative_workspace, Duration::from_millis(20), None)
                 .expect("relative identity should resolve"),
             "relative query must not acknowledge while the leader is held"
         );
         assert!(
             !supervisor
-                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(20))
+                .wait_for_workspace_cleanup(&workspace, Duration::from_millis(20), None)
                 .expect("canonical identity should resolve"),
             "canonical query must not acknowledge while the leader is held"
         );
@@ -2964,13 +2964,13 @@ exit 0
         release_guard.release();
         assert!(
             supervisor
-                .wait_for_workspace_cleanup(&relative_workspace, Duration::from_secs(2))
+                .wait_for_workspace_cleanup(&relative_workspace, Duration::from_secs(2), None)
                 .expect("relative identity should resolve"),
             "relative query should acknowledge after reaping"
         );
         assert!(
             supervisor
-                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2))
+                .wait_for_workspace_cleanup(&workspace, Duration::from_secs(2), None)
                 .expect("canonical identity should resolve"),
             "canonical query should acknowledge after reaping"
         );

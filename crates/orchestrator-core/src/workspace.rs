@@ -1152,7 +1152,7 @@ exit 0
         gate.release();
         assert!(
             supervisor
-                .wait_for_workspace_cleanup(&dir, Duration::from_secs(2))
+                .wait_for_workspace_cleanup(&dir, Duration::from_secs(2), None)
                 .expect("workspace identity should resolve"),
             "reaper should acknowledge deferred cleanup"
         );
@@ -1215,7 +1215,7 @@ exit 0
         gate.release();
         assert!(
             supervisor
-                .wait_for_workspace_cleanup(&dir, Duration::from_secs(2))
+                .wait_for_workspace_cleanup(&dir, Duration::from_secs(2), None)
                 .expect("workspace identity should resolve"),
             "reaper should acknowledge deferred cleanup"
         );

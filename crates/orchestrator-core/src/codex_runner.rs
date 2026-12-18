@@ -7,7 +7,7 @@
 //! cleanup, and mock transcript tests for differential comparison.
 //! Safe Rust by default; all external inputs produce typed errors, never panics.
 
-use crate::process::ProcessReaper;
+use crate::process::{ProcessReaper, ProcessSupervisor};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -487,12 +487,15 @@ impl CodexRunner {
     /// The child runs in the validated `workspace` directory. Its environment
     /// is replaced with an explicit non-secret allowlist so tracker
     /// credentials cannot reach it. `stderr` is discarded to prevent pipe
-    /// backpressure from blocking the child.
+    /// backpressure from blocking the child. Deferred child cleanup is owned
+    /// by `supervisor`, which must remain alive for the runner's lifetime so
+    /// failed startup and component teardown do not join the shared reaper.
     pub fn start(
         executable: &str,
         args: &[&str],
         workspace: &Path,
         startup_timeout: Duration,
+        supervisor: &ProcessSupervisor,
     ) -> Result<Self, CodexError> {
         let workspace = workspace
             .canonicalize()
@@ -516,9 +519,7 @@ impl CodexRunner {
                 source: format!("process state observation unavailable: {error}"),
             });
         }
-        let reaper = ProcessReaper::new().map_err(|error| CodexError::StartError {
-            source: format!("process reaper unavailable: {error}"),
-        })?;
+        let reaper = supervisor.reaper();
 
         let (stdin_parent, stdin_child) =
             UnixStream::pair().map_err(|error| start_io_error("stdin socket", error))?;
@@ -1138,15 +1139,19 @@ impl CodexRunner {
                         thread_id: completed_thread,
                         turn_id: completed_turn,
                     };
-                    note_transcript_message(&mut retained_bytes, transcript_limit, &completed)?;
-                    messages.push(completed);
+                    // The matching completion is authoritative for this turn.
+                    // Return it even when retaining it crosses the transcript
+                    // budget; prior retained messages were already bounded.
                     if matched {
+                        messages.push(completed);
                         return Ok(TurnResult {
                             thread_id,
                             turn_id,
                             messages,
                         });
                     }
+                    note_transcript_message(&mut retained_bytes, transcript_limit, &completed)?;
+                    messages.push(completed);
                 }
                 InboundMessage::ApprovalRequested {
                     thread_id: request_thread,
@@ -1244,7 +1249,15 @@ fn deadline_from(timeout: Duration) -> Instant {
 }
 
 fn wait_for_child_exit_with_grace(pid: u32, deadline: Instant) -> io::Result<bool> {
-    let grace_deadline = deadline.min(Instant::now() + Duration::from_millis(100));
+    wait_for_child_exit_with_grace_limit(pid, deadline, Duration::from_millis(100))
+}
+
+fn wait_for_child_exit_with_grace_limit(
+    pid: u32,
+    deadline: Instant,
+    max_grace: Duration,
+) -> io::Result<bool> {
+    let grace_deadline = deadline.min(Instant::now() + max_grace);
     loop {
         if crate::process::unreaped_child_exited(pid)? {
             return Ok(true);
@@ -1753,13 +1766,20 @@ mod tests {
 
     #[test]
     fn start_resolves_path_executable_uses_args_workspace_and_cwd() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("start-cwd");
         let script = r#"pwd > cwd.txt
 printf '{"type":"ready","version":"1.0.0"}\n'
 sleep 0.2
 "#;
-        let runner = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-            .expect("PATH executable with args should start");
+        let runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("PATH executable with args should start");
         let cwd = fs::read_to_string(workspace.join("cwd.txt")).expect("cwd.txt");
         assert_eq!(
             PathBuf::from(cwd.trim()).canonicalize().unwrap(),
@@ -1771,6 +1791,7 @@ sleep 0.2
 
     #[test]
     fn start_rejects_non_utf8_workspace_before_spawning() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         use std::os::unix::ffi::OsStringExt;
         let root = tempfile::tempdir().expect("temp root fixture");
         let workspace = root
@@ -1785,6 +1806,7 @@ sleep 0.2
             ],
             &workspace,
             Duration::from_millis(200),
+            &supervisor,
         );
         assert!(matches!(
             result,
@@ -1793,13 +1815,61 @@ sleep 0.2
     }
 
     #[test]
+    fn failed_startup_returns_while_supervisor_owns_deferred_reaper_work() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let workspace = temp_workspace("failed-start-supervisor");
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.5; exit 0"])
+            .spawn()
+            .expect("deferred child should spawn");
+        let pid = child.id();
+        supervisor.reaper().defer(child);
+        let start = Instant::now();
+        let result = CodexRunner::start(
+            "__orc_missing_codex_binary__",
+            &[],
+            &workspace,
+            Duration::from_millis(200),
+            &supervisor,
+        );
+        assert!(matches!(result, Err(CodexError::ExecutableNotFound { .. })));
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "failed startup must not join the supervisor-owned reaper"
+        );
+        assert!(
+            matches!(
+                crate::process::process_status(pid),
+                Ok(crate::process::ProcessStatus::Running | crate::process::ProcessStatus::Exited)
+            ),
+            "deferred child should remain tracked by the supervisor"
+        );
+        let shutdown_start = Instant::now();
+        drop(supervisor);
+        assert!(
+            shutdown_start.elapsed() >= Duration::from_millis(150),
+            "supervisor shutdown should join until deferred children exit"
+        );
+        assert!(
+            matches!(
+                crate::process::process_status(pid),
+                Ok(crate::process::ProcessStatus::Missing)
+            ),
+            "deferred child should be reaped before supervisor shutdown returns"
+        );
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
     fn start_reports_missing_executable() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("missing-exec");
         let result = CodexRunner::start(
             "__orc_missing_codex_binary__",
             &[],
             &workspace,
             Duration::from_millis(200),
+            &supervisor,
         );
         assert!(matches!(result, Err(CodexError::ExecutableNotFound { .. })));
         let _ = fs::remove_dir_all(&workspace);
@@ -1807,12 +1877,19 @@ sleep 0.2
 
     #[test]
     fn start_discards_large_stderr_without_blocking() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("stderr");
         let script = r#"head -c 1048576 /dev/zero >&2
 printf '{"type":"ready","version":"1.0.0"}\n'
 sleep 0.2
 "#;
-        let result = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2));
+        let result = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        );
         assert!(result.is_ok(), "stderr output should not block startup");
         drop(result);
         let _ = fs::remove_dir_all(&workspace);
@@ -1820,6 +1897,7 @@ sleep 0.2
 
     #[test]
     fn startup_deadline_is_enforced_and_descendant_is_stopped() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("startup-timeout");
         let script = r#"echo $$ > leader.pid
 (exec sleep 5) &
@@ -1836,6 +1914,7 @@ sleep 5
                 &["-c", script],
                 &thread_workspace,
                 Duration::from_millis(1200),
+                &supervisor,
             )
             .map(|_| ())
         });
@@ -1869,6 +1948,7 @@ sleep 5
 
     #[test]
     fn standalone_receive_timeout_keeps_session_for_late_result() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("receive-timeout");
         let script = r#"echo $$ > leader.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
@@ -1877,9 +1957,14 @@ sleep 0.3
 printf 'eted","thread_id":1,"turn_id":2}\n'
 sleep 5
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("starting server should succeed");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("starting server should succeed");
         let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let start = Instant::now();
         let expired = runner.receive(Duration::ZERO);
@@ -1908,15 +1993,21 @@ sleep 5
 
     #[test]
     fn receive_malformed_message_terminates_child() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("malformed");
         let script = r#"echo $$ > leader.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
 printf 'not-json\n'
 sleep 5
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("starting server should succeed");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("starting server should succeed");
         let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let result = runner.receive(Duration::from_secs(1));
         assert!(matches!(result, Err(CodexError::MessageError { .. })));
@@ -1930,16 +2021,23 @@ sleep 5
 
     #[test]
     fn send_rejects_workspace_other_than_launch_workspace() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("send-workspace");
         let script = r#"echo $$ > leader.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
 IFS= read -r line
-printf '%s\n' "$line" > received.txt
+printf '%s\n' "$line" > received.txt.tmp
+mv received.txt.tmp received.txt
 sleep 5
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let canonical = workspace.canonicalize().expect("canonical workspace");
         let canonical_str = canonical
@@ -2020,6 +2118,7 @@ sleep 5
 
     #[test]
     fn run_turn_includes_workspace_and_matches_completion() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("run-turn");
         let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
 IFS= read -r line1
@@ -2031,9 +2130,14 @@ printf '{"type":"turn_completed","thread_id":1,"turn_id":99}\n'
 printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
 sleep 0.2
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         let result = runner
             .run_turn(
                 ThreadId::new(1),
@@ -2061,6 +2165,7 @@ sleep 0.2
 
     #[test]
     fn run_turn_records_approval_requests_without_deciding() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("approval-record");
         let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
 IFS= read -r line1
@@ -2071,9 +2176,14 @@ printf '{"type":"approval_requested","thread_id":1,"turn_id":2,"tool_call_id":"c
 printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
 sleep 0.2
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         let result = runner
             .run_turn(
                 ThreadId::new(1),
@@ -2111,6 +2221,7 @@ sleep 0.2
 
     #[test]
     fn run_turn_surfaces_server_error_and_terminates_child() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("server-error");
         let script = r#"echo $$ > leader.pid
 (exec sleep 5) &
@@ -2123,9 +2234,14 @@ IFS= read -r line3
 printf '{"type":"error","message":"boom"}\n'
 sleep 5
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
         assert_ne!(
@@ -2156,6 +2272,7 @@ sleep 5
 
     #[test]
     fn run_turn_deadline_bounds_blocking_stdin_write_and_cleans_group() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("stdin-timeout");
         let script = r#"echo $$ > leader.pid
 (exec sleep 5) &
@@ -2164,9 +2281,14 @@ printf '%s\n' "$descendant" > descendant.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
 sleep 5
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
         assert_ne!(
@@ -2198,6 +2320,7 @@ sleep 5
 
     #[test]
     fn turn_transcript_budget_terminates_unfinished_turn() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("transcript-budget");
         let script = r#"echo $$ > leader.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
@@ -2206,12 +2329,18 @@ IFS= read -r line2
 IFS= read -r line3
 printf '{"type":"telemetry","event":"abc"}\n'
 printf '{"type":"telemetry","event":"def"}\n'
+printf '{"type":"telemetry","event":"ghi"}\n'
 printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
 sleep 5
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         let limit = std::mem::size_of::<InboundMessage>() * 2 + 6;
         let start = Instant::now();
         let result = runner.run_turn_with_limit(
@@ -2233,16 +2362,72 @@ sleep 5
     }
 
     #[test]
+    fn matching_completion_returns_result_when_retention_crosses_budget() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let workspace = temp_workspace("transcript-completion");
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+printf '{"type":"telemetry","event":"abc"}\n'
+printf '{"type":"telemetry","event":"def"}\n'
+printf '{"type":"turn_completed","thread_id":1,"turn_id":2}\n'
+sleep 5
+"#;
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let limit = std::mem::size_of::<InboundMessage>() * 2 + 6;
+        let result = runner
+            .run_turn_with_limit(
+                ThreadId::new(1),
+                TurnId::new(2),
+                "hello",
+                Duration::from_secs(2),
+                limit,
+            )
+            .expect("matching completion must be returned even if it crosses transcript budget");
+        assert_eq!(result.messages.len(), 3);
+        assert!(matches!(
+            result.messages.last(),
+            Some(InboundMessage::TurnCompleted {
+                thread_id,
+                turn_id
+            }) if thread_id.value() == 1 && turn_id.value() == 2
+        ));
+        assert!(
+            crate::process::process_is_running(leader_pid),
+            "session should remain running after an accepted completion"
+        );
+        drop(runner);
+        assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
     fn transport_close_while_child_live_reports_error_and_terminates() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("transport-close");
         let script = r#"echo $$ > leader.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
 exec 1>&-
 exec sleep 5
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         let start = Instant::now();
         let result = runner.receive(Duration::from_secs(1));
         assert!(matches!(
@@ -2258,14 +2443,20 @@ exec sleep 5
 
     #[test]
     fn eof_grace_is_capped_by_caller_timeout() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("eof-deadline");
         let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
 exec 1>&-
 exec sleep 5
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         thread::sleep(Duration::from_millis(20));
         let start = Instant::now();
         let result = runner.receive(Duration::from_millis(5));
@@ -2291,12 +2482,14 @@ exec sleep 5
         let pid = child.id();
         let start = Instant::now();
         let deadline = start + Duration::from_millis(10);
-        let exited = wait_for_child_exit_with_grace(pid, deadline)
+        // A large grace window makes an uncapped implementation wait seconds,
+        // while the caller deadline must still return promptly under load.
+        let exited = wait_for_child_exit_with_grace_limit(pid, deadline, Duration::from_secs(5))
             .expect("process state should remain observable");
         let elapsed = start.elapsed();
         assert!(!exited, "child should still be running at the deadline");
         assert!(
-            elapsed < Duration::from_millis(80),
+            elapsed < Duration::from_secs(1),
             "exit grace must be capped by the caller deadline, took {elapsed:?}"
         );
         let _ = child.kill();
@@ -2305,13 +2498,19 @@ exec sleep 5
 
     #[test]
     fn process_exit_reports_exit_code() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("process-exit");
         let script = r#"printf '{"type":"ready","version":"1.0.0"}\n'
 exit 7
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         let result = runner.receive(Duration::from_secs(2));
         assert!(matches!(
             result,
@@ -2323,6 +2522,7 @@ exit 7
 
     #[test]
     fn drop_terminates_process_group_descendants_and_settles() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("process-group");
         let script = r#"echo $$ > leader.pid
 (exec sleep 5) &
@@ -2331,8 +2531,14 @@ printf '%s\n' "$descendant" > descendant.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
 sleep 5
 "#;
-        let runner = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-            .expect("mock server should start");
+        let runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
         assert_ne!(
@@ -2359,14 +2565,21 @@ sleep 5
 
     #[test]
     fn drop_settles_while_escaped_process_holds_stdout_open() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("escaped-pipe");
         let script = r#"setsid sh -c 'echo $$ > escaped.pid; exec sleep 5' &
 while [ ! -s escaped.pid ]; do sleep 0.01; done
 printf '{"type":"ready","version":"1.0.0"}\n'
 sleep 5
 "#;
-        let runner = CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-            .expect("mock server should start");
+        let runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         assert!(
             wait_for_file(&workspace.join("escaped.pid"), Duration::from_secs(2)),
             "escaped process should start"
@@ -2421,6 +2634,7 @@ sleep 5
 
     #[test]
     fn cancel_stops_child_and_prevents_further_operations() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("cancel");
         let script = r#"echo $$ > leader.pid
 (exec sleep 5) &
@@ -2429,9 +2643,14 @@ printf '%s\n' "$descendant" > descendant.pid
 printf '{"type":"ready","version":"1.0.0"}\n'
 sleep 5
 "#;
-        let mut runner =
-            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
-                .expect("mock server should start");
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
         let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
         assert_ne!(

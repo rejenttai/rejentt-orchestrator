@@ -54,6 +54,9 @@ Codex app-server or external agent child processes.
   `LOGNAME`, `TMPDIR`, locale and `TERM`) through `process::apply_sanitized_env`,
   reading the host environment with non-panicking OS strings. Tracker
   credentials and unrelated variables are not inherited.
+- The internal `kill` helper is launched only from absolute system paths with
+  a cleared environment (only `LC_ALL=C`) and never resolves through the
+  host's `PATH` or receives ambient credentials.
 - `is_secret_key` provides an additional secret-name classification helper;
   it is not relied on as a denylist for child environment isolation.
 - Hook stdout/stderr use null stdio, and child processes are launched without
@@ -83,8 +86,8 @@ starving the scheduler.
   within a bounded reap deadline, and supports cooperative cancellation. Group
   signal or bounded-reap failures return typed `ProcessGroupCleanupFailed`
   errors instead of silently claiming cleanup; a leader that outlives the reap
-  deadline is transferred to the manager's owned reaper and reaped after it
-  exits. An observation failure whose cleanup succeeds returns `IoError`, while
+  deadline is transferred to the shared reaper and reaped after it exits. An
+  observation failure whose cleanup succeeds returns `IoError`, while
   observation failure followed by cleanup failure returns
   `ProcessGroupCleanupFailed` with both causes. A hook leader may already have
   exited, including successfully, before cleanup fails, so callers must not
@@ -95,19 +98,26 @@ starving the scheduler.
   holds a socket open. It applies a bounded reader queue, maximum inbound line
   length, cumulative per-turn transcript byte budget, and monotonic deadlines
   on every send, receive, startup, and turn operation; EOF diagnosis grace is
-  capped by the caller's remaining deadline. A standalone `receive` timeout
-  leaves the session running so a caller can poll again for a late reply;
-  startup and turn deadlines, cancellation, protocol errors, and malformed or
-  closed transports terminate the child process group. Cleanup reports typed
-  `CleanupFailed` errors when a group signal or bounded leader reap fails and
-  retains them across repeated cancellation; a leader that outlives the reap
-  deadline is transferred to the runner's owned reaper instead of being
-  dropped. Startup worker-spawn failures whose cleanup fails also surface as
-  `CleanupFailed`. `kill` helpers are preferred from absolute paths with
-  bounded timeouts and diagnostic reads; a helper that outlives its reap window
-  is likewise transferred to the owned reaper, which keeps reaping abandoned
-  helpers and leaders after exit and joins its worker thread on supervisor
-  shutdown. Stderr is discarded so it cannot fill a pipe.
+  capped by the caller's remaining deadline. A matching turn completion is
+  authoritative and returned even if retaining it crosses the transcript
+  budget, so retained transcript memory stays bounded by the budget plus that
+  completion message. A standalone `receive` timeout leaves the session
+  running so a caller can poll again for a late reply; startup and turn
+  deadlines, cancellation, protocol errors, and malformed or closed transports
+  terminate the child process group. Cleanup reports typed `CleanupFailed`
+  errors when a group signal or bounded leader reap fails and retains them
+  across repeated cancellation; a leader that outlives the reap deadline is
+  transferred to the shared reaper instead of being dropped. Startup
+  worker-spawn failures whose cleanup fails also surface as `CleanupFailed`.
+  `kill` helpers are selected only from absolute system paths with cleared
+  environments and bounded timeouts and diagnostic reads; a helper that
+  outlives its reap window is likewise transferred to the shared reaper.
+- `ProcessSupervisor` owns the reaper shared by `CodexRunner` and
+  `WorkspaceManager`. Failed startup and component teardown drop only their
+  borrowed reaper handle, so they return after bounded foreground cleanup while
+  the supervisor keeps reaping abandoned helpers and leaders after exit.
+  Dropping the final supervisor handle joins the worker after tracked children
+  exit and does not detach it. Stderr is discarded so it cannot fill a pipe.
 - `RetryPolicy.max_retries` bounds retry attempts; terminal state prevents
   unbounded retries.
 - No unbounded queues or detached workers (per Rust Engineering Standard).

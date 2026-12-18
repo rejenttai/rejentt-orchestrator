@@ -39,7 +39,7 @@ const HELPER_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_millis(50);
 const HELPER_REAP_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Ordered candidates for the system `kill` utility.
-const KILL_PROGRAMS: &[&str] = &["/usr/bin/kill", "/bin/kill", "kill"];
+const KILL_PROGRAMS: &[&str] = &["/usr/bin/kill", "/bin/kill"];
 
 struct ReaperShared {
     pending: Mutex<VecDeque<Child>>,
@@ -66,6 +66,48 @@ impl std::fmt::Debug for ProcessReaper {
         f.debug_struct("ProcessReaper").finish_non_exhaustive()
     }
 }
+
+/// Owns the shared background reaper used by supervised runtime components.
+///
+/// Clones share one reaping worker. [`crate::codex_runner::CodexRunner`] and
+/// [`crate::workspace::WorkspaceManager`] borrow a clone of the supervisor's
+/// reaper, so dropping a failed or finished component does not join the
+/// worker while another supervisor handle remains alive. Dropping the last
+/// supervisor handle marks shutdown, keeps reaping every deferred child until
+/// it exits, and then joins the worker thread.
+#[derive(Clone, Debug)]
+pub struct ProcessSupervisor {
+    reaper: ProcessReaper,
+}
+
+impl ProcessSupervisor {
+    /// Creates a supervisor and starts its shared reaping worker.
+    pub fn new() -> Result<Self, ProcessSupervisorError> {
+        ProcessReaper::new()
+            .map(|reaper| Self { reaper })
+            .map_err(|error| ProcessSupervisorError {
+                source: error.to_string(),
+            })
+    }
+
+    pub(crate) fn reaper(&self) -> ProcessReaper {
+        self.reaper.clone()
+    }
+}
+
+/// Error returned when the process supervisor worker cannot be started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSupervisorError {
+    source: String,
+}
+
+impl std::fmt::Display for ProcessSupervisorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to start process reaper: {}", self.source)
+    }
+}
+
+impl std::error::Error for ProcessSupervisorError {}
 
 impl ProcessReaper {
     /// Spawns the owned reaping worker thread.
@@ -214,20 +256,33 @@ enum HelperOutcome {
     TimedOut,
 }
 
+/// Builds the isolated command used to signal a process group.
+fn kill_helper_command(program: &str, target: &str, stderr_child: OwnedFd) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(["-KILL", "--", target])
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_child));
+    command
+}
+
 /// Runs the system `kill` utility with a bounded wait and captured stderr.
 fn run_kill_helper(
     program: &str,
     target: &str,
     reaper: &ProcessReaper,
 ) -> io::Result<HelperOutcome> {
+    if !std::path::Path::new(program).is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("kill helper path must be absolute: {program}"),
+        ));
+    }
     let (stderr_parent, stderr_child) = UnixStream::pair()?;
-    let mut helper = Command::new(program)
-        .args(["-KILL", "--", target])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(OwnedFd::from(stderr_child)))
-        .spawn()?;
+    let mut helper = kill_helper_command(program, target, OwnedFd::from(stderr_child)).spawn()?;
     let deadline = Instant::now() + KILL_HELPER_TIMEOUT;
     loop {
         match helper.try_wait() {
@@ -663,6 +718,17 @@ mod tests {
         start_process_group(&mut command);
         let child = command.spawn().expect("child should spawn");
         let pid = child.id();
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            if unreaped_child_exited(pid).expect("process state should be readable") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            unreaped_child_exited(pid).expect("process state should be readable"),
+            "child should exit before cleanup begins"
+        );
         let start = Instant::now();
         let termination = terminate_child_process(child, &reaper);
         assert_eq!(termination.cleanup_error, None);
@@ -740,6 +806,65 @@ mod tests {
             wait_for_process_reaped(pid, Duration::from_secs(2)),
             "abandoned helper should be reaped after it exits"
         );
+    }
+
+    #[test]
+    fn dropping_reaper_handle_does_not_join_until_supervisor_shutdown() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let component_reaper = supervisor.reaper();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.4; exit 0"])
+            .spawn()
+            .expect("deferred child should spawn");
+        let pid = child.id();
+        supervisor.reaper().defer(child);
+        let start = Instant::now();
+        drop(component_reaper);
+        assert!(
+            start.elapsed() < Duration::from_millis(150),
+            "dropping a component handle must not join the shared worker"
+        );
+        assert!(
+            matches!(
+                process_status(pid),
+                Ok(ProcessStatus::Running | ProcessStatus::Exited)
+            ),
+            "deferred child should remain tracked while the supervisor survives"
+        );
+        let shutdown_start = Instant::now();
+        drop(supervisor);
+        assert!(
+            shutdown_start.elapsed() >= Duration::from_millis(150),
+            "supervisor shutdown should join until deferred children exit"
+        );
+        assert!(
+            matches!(process_status(pid), Ok(ProcessStatus::Missing)),
+            "deferred child should be reaped before supervisor shutdown returns"
+        );
+    }
+
+    #[test]
+    fn kill_helper_uses_absolute_program_and_cleared_environment() {
+        assert!(
+            KILL_PROGRAMS
+                .iter()
+                .all(|program| std::path::Path::new(program).is_absolute()),
+            "kill helpers must not resolve through host PATH"
+        );
+        let (parent, child) = UnixStream::pair().expect("socket pair");
+        let command = kill_helper_command("/usr/bin/kill", "-123", OwnedFd::from(child));
+        assert_eq!(command.get_program(), std::ffi::OsStr::new("/usr/bin/kill"));
+        let envs: Vec<_> = command.get_envs().collect();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].0, std::ffi::OsStr::new("LC_ALL"));
+        assert_eq!(envs[0].1, Some(std::ffi::OsStr::new("C")));
+        drop(parent);
+
+        let reaper = ProcessReaper::new().expect("create process reaper");
+        assert!(matches!(
+            run_kill_helper("kill", "-1", &reaper),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
     }
 
     #[test]

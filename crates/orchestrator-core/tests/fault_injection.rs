@@ -4,6 +4,7 @@
 //! containment, secret isolation, and timeout detection under fault conditions.
 //! Safe Rust by default; all external inputs produce typed errors.
 
+use orchestrator_core::ProcessSupervisor;
 use orchestrator_core::cli::{CliApp, CliArgs, Command, ExitCodeKind};
 use orchestrator_core::codex_runner::{CodexError, ThreadId, TurnId};
 use orchestrator_core::config::{ConfigLoader, OrchestratorConfig};
@@ -119,9 +120,10 @@ fn reconcile_detects_leaked_slot() {
 
 #[test]
 fn workspace_symlink_rejected_under_root() {
+    let supervisor = ProcessSupervisor::new().unwrap();
     let root = std::env::temp_dir().join(format!("orc-fault-test-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
-    let _manager = WorkspaceManager::new(&root).unwrap();
+    let _manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
     let target = std::env::temp_dir().join(format!("orc-fault-target-{}", std::process::id()));
     fs::create_dir_all(&target).unwrap();
@@ -137,7 +139,7 @@ fn workspace_symlink_rejected_under_root() {
     // detect the symlink component.
     // Since workspace_dir = root.join(id_string), we test via the link path
     // directly.
-    let id = WorkspaceManager::new(&root)
+    let id = WorkspaceManager::new(&root, &supervisor)
         .unwrap()
         .workspace_dir(orchestrator_core::workspace::WorkspaceId::new(1));
     assert!(id.starts_with(&root));
@@ -145,9 +147,10 @@ fn workspace_symlink_rejected_under_root() {
 
 #[test]
 fn path_traversal_contained_by_construction() {
+    let supervisor = ProcessSupervisor::new().unwrap();
     let root = std::env::temp_dir().join(format!("orc-fault-test-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
-    let manager = WorkspaceManager::new(&root).unwrap();
+    let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
     // workspace_dir is always root.join(decimal_id) — cannot escape root.
     let id = orchestrator_core::workspace::WorkspaceId::new(42);
@@ -172,9 +175,10 @@ fn secret_keys_detected_and_allowed_keys_pass() {
 
 #[test]
 fn timeout_detected_for_long_running_hook() {
+    let supervisor = ProcessSupervisor::new().unwrap();
     let root = std::env::temp_dir().join(format!("orc-fault-test-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
-    let manager = WorkspaceManager::new(&root).unwrap();
+    let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
     let id = orchestrator_core::workspace::WorkspaceId::new(7);
     manager.create(id).unwrap();

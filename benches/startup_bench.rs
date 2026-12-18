@@ -9,6 +9,7 @@
 use orchestrator_core::config::{ConfigLoader, OrchestratorConfig};
 use orchestrator_core::scheduler::{RetryPolicy, Scheduler, TaskId};
 use orchestrator_core::workspace::{WorkspaceId, WorkspaceManager};
+use orchestrator_core::ProcessSupervisor;
 use std::fs;
 use std::time::Instant;
 
@@ -70,7 +71,8 @@ metrics_enabled = false"#,
     // 3. Workspace create + remove latency
     let ws_root = temp_dir.join("workspaces");
     fs::create_dir_all(&ws_root).unwrap();
-    let manager = WorkspaceManager::new(&ws_root).unwrap();
+    let supervisor = ProcessSupervisor::new().unwrap();
+    let manager = WorkspaceManager::new(&ws_root, &supervisor).unwrap();
 
     let start = Instant::now();
     for i in 0..1000 {

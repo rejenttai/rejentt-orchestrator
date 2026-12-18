@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::process::{ProcessReaper, ProcessTermination};
+use crate::process::{ProcessReaper, ProcessSupervisor, ProcessTermination};
 
 /// Typed identifier for an isolated workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -217,8 +217,10 @@ pub struct WorkspaceManager {
 
 impl WorkspaceManager {
     /// Creates a new manager for `root`. The root must exist and be a
-    /// directory; it is canonicalized immediately.
-    pub fn new(root: &Path) -> Result<Self, WorkspaceError> {
+    /// directory; it is canonicalized immediately. Deferred hook cleanup is
+    /// owned by `supervisor`, which must remain alive for the manager's
+    /// lifetime so dropping the manager does not join the shared reaper.
+    pub fn new(root: &Path, supervisor: &ProcessSupervisor) -> Result<Self, WorkspaceError> {
         let canonical = root
             .canonicalize()
             .map_err(|_e| WorkspaceError::InvalidRoot {
@@ -229,13 +231,9 @@ impl WorkspaceManager {
                 root: root.to_path_buf(),
             });
         }
-        let reaper = ProcessReaper::new().map_err(|error| WorkspaceError::IoError {
-            path: canonical.clone(),
-            source: format!("process reaper unavailable: {error}"),
-        })?;
         Ok(Self {
             root: canonical,
-            reaper,
+            reaper: supervisor.reaper(),
         })
     }
 
@@ -529,9 +527,10 @@ mod tests {
 
     #[test]
     fn create_and_remove_workspace() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(1);
         let dir = manager.create(id).unwrap();
@@ -544,9 +543,10 @@ mod tests {
 
     #[test]
     fn create_duplicate_workspace_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(2);
         manager.create(id).unwrap();
@@ -556,25 +556,33 @@ mod tests {
 
     #[test]
     fn path_traversal_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let _manager = WorkspaceManager::new(&root).unwrap();
+        let _manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         // Path that would escape the root — canonicalize fails because it
         // doesn't exist, but workspace_dir is always under root by
         // construction, so this test verifies the invariant holds via
         // create with a normal id.
         let id = WorkspaceId::new(3);
-        let dir = WorkspaceManager::new(&root).unwrap().create(id).unwrap();
+        let dir = WorkspaceManager::new(&root, &supervisor)
+            .unwrap()
+            .create(id)
+            .unwrap();
         assert!(dir.starts_with(&root));
-        WorkspaceManager::new(&root).unwrap().remove(id).unwrap();
+        WorkspaceManager::new(&root, &supervisor)
+            .unwrap()
+            .remove(id)
+            .unwrap();
     }
 
     #[test]
     fn symlink_component_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let _manager = WorkspaceManager::new(&root).unwrap();
+        let _manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let target = temp_root().join("outside_target");
         fs::create_dir_all(&target).unwrap();
@@ -628,9 +636,10 @@ mod tests {
 
     #[test]
     fn workspace_under_root_is_allowed() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(4);
         let dir = manager.create(id).unwrap();
@@ -640,9 +649,10 @@ mod tests {
 
     #[test]
     fn remove_missing_workspace_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let result = manager.remove(WorkspaceId::new(999));
         assert!(matches!(result, Err(WorkspaceError::NotFound { .. })));
@@ -650,9 +660,10 @@ mod tests {
 
     #[test]
     fn hook_runs_and_succeeds() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(5);
         manager.create(id).unwrap();
@@ -673,9 +684,10 @@ mod tests {
 
     #[test]
     fn hook_timeout_detected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(6);
         manager.create(id).unwrap();
@@ -689,9 +701,10 @@ mod tests {
 
     #[test]
     fn hook_cleanup_after_timeout() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
         let id = WorkspaceId::new(7);
         manager.create(id).unwrap();
@@ -709,10 +722,11 @@ mod tests {
 
     #[test]
     fn hook_drains_high_volume_stdout_and_stderr() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root().join("high-volume");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
         let id = WorkspaceId::new(1);
         manager.create(id).unwrap();
 
@@ -731,8 +745,9 @@ mod tests {
 
     #[test]
     fn hook_already_cancelled_does_not_spawn() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = tempfile::tempdir().expect("temp root fixture");
-        let manager = WorkspaceManager::new(root.path()).unwrap();
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
         let id = WorkspaceId::new(1);
         let dir = manager.create(id).unwrap();
         let cancel = AtomicBool::new(true);
@@ -753,8 +768,9 @@ mod tests {
 
     #[test]
     fn hook_timeout_terminates_process_group_descendants() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = tempfile::tempdir().expect("temp root fixture");
-        let manager = WorkspaceManager::new(root.path()).unwrap();
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
         let id = WorkspaceId::new(1);
         let dir = manager.create(id).unwrap();
         let script = r#"echo $$ > leader.pid
@@ -798,8 +814,9 @@ sleep 5
 
     #[test]
     fn hook_cancellation_terminates_process_group_descendants() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = tempfile::tempdir().expect("temp root fixture");
-        let manager = WorkspaceManager::new(root.path()).unwrap();
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
         let id = WorkspaceId::new(1);
         let dir = manager.create(id).unwrap();
         let script = r#"echo $$ > leader.pid
@@ -852,8 +869,9 @@ sleep 5
 
     #[test]
     fn hook_completion_terminates_process_group_descendants() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = tempfile::tempdir().expect("temp root fixture");
-        let manager = WorkspaceManager::new(root.path()).unwrap();
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
         let id = WorkspaceId::new(1);
         let dir = manager.create(id).unwrap();
         let script = r#"echo $$ > leader.pid
@@ -880,6 +898,7 @@ exit 0
 
     #[test]
     fn root_replaced_by_symlink_after_init_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root().join("root-replaced");
         let backup = temp_root().join("root-replaced-backup");
         let outside = temp_root().join("root-replaced-outside");
@@ -887,7 +906,7 @@ exit 0
         let _ = fs::remove_dir_all(&backup);
         let _ = fs::remove_dir_all(&outside);
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
         let id = WorkspaceId::new(1);
         manager.create(id).unwrap();
 
@@ -916,10 +935,11 @@ exit 0
 
     #[test]
     fn concurrent_create_same_id_allows_one_success() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let root = temp_root().join("concurrent");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let mut handles = Vec::new();
         for _ in 0..2 {
@@ -945,9 +965,52 @@ exit 0
     }
 
     #[test]
+    fn dropping_manager_keeps_supervisor_reaper_alive() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = temp_root().join("manager-reaper-lifetime");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.4; exit 0"])
+            .spawn()
+            .expect("deferred child should spawn");
+        let pid = child.id();
+        supervisor.reaper().defer(child);
+        let start = Instant::now();
+        drop(manager);
+        assert!(
+            start.elapsed() < Duration::from_millis(150),
+            "dropping a manager must not join the shared worker"
+        );
+        assert!(
+            matches!(
+                crate::process::process_status(pid),
+                Ok(crate::process::ProcessStatus::Running | crate::process::ProcessStatus::Exited)
+            ),
+            "deferred child should remain tracked while the supervisor survives"
+        );
+        let shutdown_start = Instant::now();
+        drop(supervisor);
+        assert!(
+            shutdown_start.elapsed() >= Duration::from_millis(150),
+            "supervisor shutdown should join until deferred children exit"
+        );
+        assert!(
+            matches!(
+                crate::process::process_status(pid),
+                Ok(crate::process::ProcessStatus::Missing)
+            ),
+            "deferred child should be reaped before supervisor shutdown returns"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn invalid_root_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let missing = temp_root().join("does_not_exist");
-        let result = WorkspaceManager::new(&missing);
+        let result = WorkspaceManager::new(&missing, &supervisor);
         assert!(matches!(result, Err(WorkspaceError::InvalidRoot { .. })));
     }
 }

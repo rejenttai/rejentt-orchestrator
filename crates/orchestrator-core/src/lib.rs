@@ -10,10 +10,12 @@
 pub mod cli;
 pub mod codex_runner;
 pub mod config;
-mod process;
+pub mod process;
 pub mod scheduler;
 pub mod tracker;
 pub mod workspace;
+
+pub use process::{ProcessSupervisor, ProcessSupervisorError};
 
 /// Domain-scoped identifier for orchestration entities (task, session, turn, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

@@ -4,11 +4,14 @@
 //! process-state observation without reaping, and bounded process-group
 //! termination for supervised child processes. Safe Rust only.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,8 +23,11 @@ pub(crate) const WORKER_ENV_ALLOWLIST: &[&str] = &[
 /// Upper bound on how long the internal `kill` helper may run.
 const KILL_HELPER_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Poll interval while waiting for the bounded `kill` helper to exit.
-const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Poll interval while waiting for supervised children to exit.
+const REAP_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Bound for reaping a supervised child leader after termination.
+const CHILD_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Maximum diagnostics read from the bounded `kill` helper.
 const HELPER_DIAGNOSTIC_LIMIT: usize = 1024;
@@ -34,6 +40,137 @@ const HELPER_REAP_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Ordered candidates for the system `kill` utility.
 const KILL_PROGRAMS: &[&str] = &["/usr/bin/kill", "/bin/kill", "kill"];
+
+struct ReaperShared {
+    pending: Mutex<VecDeque<Child>>,
+    wake: Condvar,
+    shutdown: AtomicBool,
+}
+
+struct ReaperInner {
+    shared: Arc<ReaperShared>,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+/// Owned background reaper for child handles that outlived cleanup bounds.
+///
+/// Clones share one worker thread. The last clone dropped marks shutdown,
+/// keeps reaping every pending child until it exits, and joins the worker.
+#[derive(Clone)]
+pub(crate) struct ProcessReaper {
+    inner: Arc<ReaperInner>,
+}
+
+impl std::fmt::Debug for ProcessReaper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessReaper").finish_non_exhaustive()
+    }
+}
+
+impl ProcessReaper {
+    /// Spawns the owned reaping worker thread.
+    pub(crate) fn new() -> io::Result<Self> {
+        let shared = Arc::new(ReaperShared {
+            pending: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("orc-process-reaper".to_string())
+            .spawn(move || reaper_loop(worker_shared))?;
+        Ok(Self {
+            inner: Arc::new(ReaperInner {
+                shared,
+                thread: Mutex::new(Some(thread)),
+            }),
+        })
+    }
+
+    /// Transfers ownership of `child` to the reaper worker.
+    pub(crate) fn defer(&self, child: Child) {
+        let mut pending = lock_pending(&self.inner.shared);
+        pending.push_back(child);
+        self.inner.shared.wake.notify_one();
+    }
+}
+
+impl Drop for ReaperInner {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _pending = lock_pending(&self.shared);
+            self.shared.wake.notify_all();
+        }
+        let handle = match self.thread.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn lock_pending(shared: &ReaperShared) -> MutexGuard<'_, VecDeque<Child>> {
+    match shared.pending.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn wait_pending<'a>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, VecDeque<Child>>,
+) -> MutexGuard<'a, VecDeque<Child>> {
+    match condvar.wait(guard) {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn wait_pending_timeout<'a>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, VecDeque<Child>>,
+    timeout: Duration,
+) -> MutexGuard<'a, VecDeque<Child>> {
+    match condvar.wait_timeout(guard, timeout) {
+        Ok((guard, _)) => guard,
+        Err(poisoned) => poisoned.into_inner().0,
+    }
+}
+
+fn reaper_loop(shared: Arc<ReaperShared>) {
+    let mut pending = VecDeque::new();
+    loop {
+        {
+            let mut queued = lock_pending(&shared);
+            pending.append(&mut queued);
+            if pending.is_empty() {
+                if shared.shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _guard = wait_pending(&shared.wake, queued);
+                continue;
+            }
+        }
+        let mut still_running = VecDeque::new();
+        for mut child in pending.drain(..) {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => still_running.push_back(child),
+                Err(_) => {}
+            }
+        }
+        pending = still_running;
+        if pending.is_empty() {
+            continue;
+        }
+        let queued = lock_pending(&shared);
+        let mut queued = wait_pending_timeout(&shared.wake, queued, REAP_POLL_INTERVAL);
+        pending.append(&mut queued);
+    }
+}
 
 /// Filters environment pairs down to the explicit worker allowlist.
 pub(crate) fn sanitized_env_from<I>(vars: I) -> Vec<(OsString, OsString)>
@@ -78,7 +215,11 @@ enum HelperOutcome {
 }
 
 /// Runs the system `kill` utility with a bounded wait and captured stderr.
-fn run_kill_helper(program: &str, target: &str) -> io::Result<HelperOutcome> {
+fn run_kill_helper(
+    program: &str,
+    target: &str,
+    reaper: &ProcessReaper,
+) -> io::Result<HelperOutcome> {
     let (stderr_parent, stderr_child) = UnixStream::pair()?;
     let mut helper = Command::new(program)
         .args(["-KILL", "--", target])
@@ -99,13 +240,13 @@ fn run_kill_helper(program: &str, target: &str) -> io::Result<HelperOutcome> {
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    kill_and_reap_helper(&mut helper, HELPER_REAP_TIMEOUT);
+                    defer_abandoned_helper(helper, reaper);
                     return Ok(HelperOutcome::TimedOut);
                 }
-                thread::sleep(HELPER_POLL_INTERVAL);
+                thread::sleep(REAP_POLL_INTERVAL);
             }
             Err(error) => {
-                kill_and_reap_helper(&mut helper, HELPER_REAP_TIMEOUT);
+                defer_abandoned_helper(helper, reaper);
                 return Err(error);
             }
         }
@@ -147,16 +288,29 @@ fn read_helper_diagnostics(mut stream: UnixStream) -> Vec<u8> {
     bytes
 }
 
-/// Forces the helper down and waits only for the bounded reap interval.
-fn kill_and_reap_helper(helper: &mut Child, timeout: Duration) {
-    let _ = helper.kill();
+/// Waits up to `timeout` for a child to exit, returning the handle if still live.
+fn reap_child_within(mut child: Child, timeout: Duration) -> Result<(), Child> {
     let deadline = Instant::now() + timeout;
     loop {
-        match helper.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if Instant::now() < deadline => thread::sleep(HELPER_POLL_INTERVAL),
-            _ => return,
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(child);
+                }
+                thread::sleep(REAP_POLL_INTERVAL.min(remaining));
+            }
+            Err(_) => return Err(child),
         }
+    }
+}
+
+/// Forces a timed-out helper down, deferring ownership if it outlives the bound.
+fn defer_abandoned_helper(mut helper: Child, reaper: &ProcessReaper) {
+    let _ = helper.kill();
+    if let Err(abandoned) = reap_child_within(helper, HELPER_REAP_TIMEOUT) {
+        reaper.defer(abandoned);
     }
 }
 
@@ -166,15 +320,19 @@ fn kill_and_reap_helper(helper: &mut Child, timeout: Duration) {
 /// `AlreadyExited`; helper failures are reported as `Failed` so callers do not
 /// silently treat surviving descendants as cleaned up.
 #[cfg(test)]
-pub(crate) fn kill_process_group(pid: u32) -> GroupSignalResult {
-    kill_process_group_with(pid, KILL_PROGRAMS)
+pub(crate) fn kill_process_group(pid: u32, reaper: &ProcessReaper) -> GroupSignalResult {
+    kill_process_group_with(pid, KILL_PROGRAMS, reaper)
 }
 
-fn kill_process_group_with(pid: u32, programs: &[&str]) -> GroupSignalResult {
+fn kill_process_group_with(
+    pid: u32,
+    programs: &[&str],
+    reaper: &ProcessReaper,
+) -> GroupSignalResult {
     let target = format!("-{pid}");
     let mut last_spawn_error = None;
     for program in programs.iter().copied() {
-        match run_kill_helper(program, &target) {
+        match run_kill_helper(program, &target, reaper) {
             Ok(HelperOutcome::Exited(status, _)) if status.success() => {
                 return GroupSignalResult::Signaled;
             }
@@ -216,25 +374,30 @@ pub(crate) struct ProcessTermination {
     pub(crate) cleanup_error: Option<String>,
 }
 
-/// Terminates a child process and its process group, then reaps the leader.
+/// Terminates a child process and its process group, then reaps the leader
+/// within a bounded deadline.
 ///
 /// The child handle must not have been reaped yet: an unreaped zombie keeps
 /// the PID and process-group ID reserved until the group signal is issued.
-pub(crate) fn terminate_child_process(child: &mut Child) -> ProcessTermination {
-    terminate_child_process_with_programs(child, KILL_PROGRAMS)
+/// If the leader outlives the reap deadline, its handle is transferred to
+/// `reaper`, a cleanup error is reported, and reaping completes once it exits.
+pub(crate) fn terminate_child_process(child: Child, reaper: &ProcessReaper) -> ProcessTermination {
+    terminate_child_process_with_programs(child, KILL_PROGRAMS, CHILD_REAP_TIMEOUT, reaper)
 }
 
 fn terminate_child_process_with_programs(
-    child: &mut Child,
+    mut child: Child,
     programs: &[&str],
+    reap_timeout: Duration,
+    reaper: &ProcessReaper,
 ) -> ProcessTermination {
     let pid = child.id();
     let mut errors = Vec::new();
-    match kill_process_group_with(pid, programs) {
+    match kill_process_group_with(pid, programs, reaper) {
         GroupSignalResult::Signaled => {}
         GroupSignalResult::AlreadyExited => {
             // Confirm the leader actually exited; otherwise fall back to a
-            // direct kill so wait cannot block on a live process.
+            // direct kill so reaping cannot wait on a live process.
             if !matches!(unreaped_child_exited(pid), Ok(true))
                 && let Err(error) = child.kill()
             {
@@ -248,13 +411,10 @@ fn terminate_child_process_with_programs(
             }
         }
     }
-    let status = match child.wait() {
-        Ok(status) => Some(status),
-        Err(error) => {
-            errors.push(format!("child wait failed: {error}"));
-            None
-        }
-    };
+    let (status, reap_error) = reap_child_with_deadline(child, reap_timeout, reaper);
+    if let Some(error) = reap_error {
+        errors.push(error);
+    }
     ProcessTermination {
         status,
         cleanup_error: if errors.is_empty() {
@@ -262,6 +422,40 @@ fn terminate_child_process_with_programs(
         } else {
             Some(errors.join("; "))
         },
+    }
+}
+
+fn reap_child_with_deadline(
+    mut child: Child,
+    timeout: Duration,
+    reaper: &ProcessReaper,
+) -> (Option<ExitStatus>, Option<String>) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return (Some(status), None),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let pid = child.id();
+                    reaper.defer(child);
+                    return (
+                        None,
+                        Some(format!(
+                            "child process {pid} did not exit within {timeout:?} reap deadline; deferred reaping"
+                        )),
+                    );
+                }
+                thread::sleep(REAP_POLL_INTERVAL.min(remaining));
+            }
+            Err(error) => {
+                reaper.defer(child);
+                return (
+                    None,
+                    Some(format!("child wait failed: {error}; deferred reaping")),
+                );
+            }
+        }
     }
 }
 
@@ -353,6 +547,19 @@ mod tests {
         }
     }
 
+    fn wait_for_process_reaped(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if matches!(process_status(pid), Ok(ProcessStatus::Missing)) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn sanitized_env_from_keeps_allowlist_and_drops_secrets() {
         let vars = vec![
@@ -418,10 +625,11 @@ mod tests {
 
     #[test]
     fn unreaped_exit_observation_and_termination_keep_group_valid() {
+        let reaper = ProcessReaper::new().expect("create process reaper");
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "exit 7"]);
         start_process_group(&mut command);
-        let mut child = command.spawn().expect("child should spawn");
+        let child = command.spawn().expect("child should spawn");
         let pid = child.id();
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut saw_exit = false;
@@ -433,13 +641,126 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(saw_exit, "unreaped child should reach zombie state");
-        let termination = terminate_child_process(&mut child);
+        let start = Instant::now();
+        let termination = terminate_child_process(child, &reaper);
         assert_eq!(termination.cleanup_error, None);
         assert_eq!(termination.status.and_then(|status| status.code()), Some(7));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "prompt exit should reap within the bound"
+        );
         assert!(matches!(
             process_status(pid),
             Ok(ProcessStatus::Exited | ProcessStatus::Missing)
         ));
+    }
+
+    #[test]
+    fn prompt_exit_cleanup_reaps_child_within_bound() {
+        let reaper = ProcessReaper::new().expect("create process reaper");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 5"]);
+        start_process_group(&mut command);
+        let child = command.spawn().expect("child should spawn");
+        let pid = child.id();
+        let start = Instant::now();
+        let termination = terminate_child_process(child, &reaper);
+        assert_eq!(termination.cleanup_error, None);
+        assert_eq!(termination.status.and_then(|status| status.code()), Some(5));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(wait_for_process_reaped(pid, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn delayed_child_exit_is_deferred_and_reaped_with_cleanup_failure() {
+        let reaper = ProcessReaper::new().expect("create process reaper");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 0.5; exit 9"]);
+        start_process_group(&mut command);
+        let child = command.spawn().expect("child should spawn");
+        let pid = child.id();
+        let start = Instant::now();
+        // /bin/true succeeds without signaling the group, so the leader stays
+        // alive past the reap deadline and must be handed to the reaper.
+        let termination = terminate_child_process_with_programs(
+            child,
+            &["/bin/true"],
+            Duration::from_millis(50),
+            &reaper,
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "cleanup must return within its reap bound"
+        );
+        assert_eq!(termination.status, None);
+        let cleanup_error = termination
+            .cleanup_error
+            .expect("delayed exit should report a cleanup failure");
+        assert!(
+            cleanup_error.contains("reap deadline"),
+            "unexpected cleanup error: {cleanup_error}"
+        );
+        assert!(
+            matches!(
+                process_status(pid),
+                Ok(ProcessStatus::Running | ProcessStatus::Exited)
+            ),
+            "child should stay tracked after the reap deadline"
+        );
+        assert!(
+            wait_for_process_reaped(pid, Duration::from_secs(2)),
+            "deferred child should be reaped after it exits"
+        );
+    }
+
+    #[test]
+    fn abandoned_helper_is_owned_by_reaper_and_reaped_after_exit() {
+        let reaper = ProcessReaper::new().expect("create process reaper");
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.4; exit 0"])
+            .spawn()
+            .expect("helper child should spawn");
+        let pid = child.id();
+        let start = Instant::now();
+        let abandoned = reap_child_within(child, HELPER_REAP_TIMEOUT)
+            .expect_err("helper should outlive the reap window");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "abandonment must not block past the caller's bound"
+        );
+        assert!(
+            matches!(
+                process_status(pid),
+                Ok(ProcessStatus::Running | ProcessStatus::Exited)
+            ),
+            "helper should remain alive past the reap window"
+        );
+        reaper.defer(abandoned);
+        assert!(
+            wait_for_process_reaped(pid, Duration::from_secs(2)),
+            "abandoned helper should be reaped after it exits"
+        );
+    }
+
+    #[test]
+    fn dropping_reaper_joins_worker_until_deferred_child_is_reaped() {
+        let reaper = ProcessReaper::new().expect("create process reaper");
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.2; exit 0"])
+            .spawn()
+            .expect("deferred child should spawn");
+        let pid = child.id();
+        reaper.defer(child);
+        let start = Instant::now();
+        drop(reaper);
+        assert!(
+            start.elapsed() >= Duration::from_millis(100),
+            "shutdown should join the reaper until the deferred child exits"
+        );
+        assert!(
+            matches!(process_status(pid), Ok(ProcessStatus::Missing)),
+            "deferred child should already be reaped when shutdown returns"
+        );
     }
 
     #[test]
@@ -475,14 +796,16 @@ mod tests {
 
     #[test]
     fn missing_process_group_is_reported_as_already_exited() {
+        let reaper = ProcessReaper::new().expect("create process reaper");
         assert_eq!(
-            kill_process_group(4_000_000_000),
+            kill_process_group(4_000_000_000, &reaper),
             GroupSignalResult::AlreadyExited
         );
     }
 
     #[test]
     fn helper_launch_failure_is_reported_and_leader_reaped() {
+        let reaper = ProcessReaper::new().expect("create process reaper");
         let mut command = Command::new("/bin/sh");
         command
             .args([
@@ -505,8 +828,12 @@ mod tests {
             "descendant should be running before cleanup"
         );
 
-        let termination =
-            terminate_child_process_with_programs(&mut child, &["/nonexistent/orc-kill-helper"]);
+        let termination = terminate_child_process_with_programs(
+            child,
+            &["/nonexistent/orc-kill-helper"],
+            CHILD_REAP_TIMEOUT,
+            &reaper,
+        );
         assert!(termination.status.is_some(), "leader should be reaped");
         let cleanup_error = termination
             .cleanup_error
@@ -521,7 +848,10 @@ mod tests {
             "failed group signaling leaves same-group descendants running"
         );
 
-        assert_eq!(kill_process_group(child_pid), GroupSignalResult::Signaled);
+        assert_eq!(
+            kill_process_group(child_pid, &reaper),
+            GroupSignalResult::Signaled
+        );
         assert!(
             wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
             "test cleanup should stop descendant"

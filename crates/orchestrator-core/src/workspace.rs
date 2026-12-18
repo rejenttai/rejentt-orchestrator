@@ -7,10 +7,12 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::process::{ProcessReaper, ProcessTermination};
 
 /// Typed identifier for an isolated workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -209,6 +211,8 @@ pub fn has_symlink_in_path(base: &Path, path: &Path) -> bool {
 pub struct WorkspaceManager {
     /// Canonical root directory under which all workspaces are created.
     root: PathBuf,
+    /// Owned reaper shared by clones for abandoned hook cleanup handles.
+    reaper: ProcessReaper,
 }
 
 impl WorkspaceManager {
@@ -225,7 +229,14 @@ impl WorkspaceManager {
                 root: root.to_path_buf(),
             });
         }
-        Ok(Self { root: canonical })
+        let reaper = ProcessReaper::new().map_err(|error| WorkspaceError::IoError {
+            path: canonical.clone(),
+            source: format!("process reaper unavailable: {error}"),
+        })?;
+        Ok(Self {
+            root: canonical,
+            reaper,
+        })
     }
 
     /// Returns the canonical root path.
@@ -365,16 +376,17 @@ impl WorkspaceManager {
         crate::process::start_process_group(&mut process);
         crate::process::apply_sanitized_env(&mut process);
 
-        let mut child = process.spawn().map_err(|e| WorkspaceError::IoError {
+        let spawned = process.spawn().map_err(|e| WorkspaceError::IoError {
             path: PathBuf::from(command),
             source: e.to_string(),
         })?;
-        let pid = child.id();
+        let pid = spawned.id();
+        let mut child = Some(spawned);
         let start = Instant::now();
 
         loop {
             if cancel.load(Ordering::Relaxed) {
-                let termination = crate::process::terminate_child_process(&mut child);
+                let termination = terminate_hook_child(&mut child, &self.reaper);
                 if let Some(source) = termination.cleanup_error {
                     return Err(WorkspaceError::ProcessGroupCleanupFailed {
                         command: command.to_string(),
@@ -390,7 +402,7 @@ impl WorkspaceManager {
                 Ok(true) => {
                     // The leader is an unreaped zombie, so its PID and process
                     // group remain reserved while the group is signaled.
-                    let termination = crate::process::terminate_child_process(&mut child);
+                    let termination = terminate_hook_child(&mut child, &self.reaper);
                     if let Some(source) = termination.cleanup_error {
                         return Err(WorkspaceError::ProcessGroupCleanupFailed {
                             command: command.to_string(),
@@ -413,7 +425,7 @@ impl WorkspaceManager {
                 }
                 Ok(false) => {
                     if start.elapsed() >= timeout {
-                        let termination = crate::process::terminate_child_process(&mut child);
+                        let termination = terminate_hook_child(&mut child, &self.reaper);
                         if let Some(source) = termination.cleanup_error {
                             return Err(WorkspaceError::ProcessGroupCleanupFailed {
                                 command: command.to_string(),
@@ -427,7 +439,7 @@ impl WorkspaceManager {
                     thread::sleep(Duration::from_millis(20));
                 }
                 Err(error) => {
-                    let termination = crate::process::terminate_child_process(&mut child);
+                    let termination = terminate_hook_child(&mut child, &self.reaper);
                     if let Some(cleanup_error) = termination.cleanup_error {
                         return Err(WorkspaceError::ProcessGroupCleanupFailed {
                             command: command.to_string(),
@@ -443,6 +455,17 @@ impl WorkspaceManager {
                 }
             }
         }
+    }
+}
+
+/// Terminates a hook leader and transfers late reaping to the manager reaper.
+fn terminate_hook_child(child: &mut Option<Child>, reaper: &ProcessReaper) -> ProcessTermination {
+    match child.take() {
+        Some(owned) => crate::process::terminate_child_process(owned, reaper),
+        None => ProcessTermination {
+            status: None,
+            cleanup_error: Some("hook child handle was already consumed".to_string()),
+        },
     }
 }
 

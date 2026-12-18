@@ -7,6 +7,7 @@
 //! cleanup, and mock transcript tests for differential comparison.
 //! Safe Rust by default; all external inputs produce typed errors, never panics.
 
+use crate::process::ProcessReaper;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -98,6 +99,13 @@ pub enum CodexError {
         /// The underlying cleanup failure detail.
         source: String,
     },
+    /// An outbound message named a workspace other than the runner's launch workspace.
+    WorkspaceMismatch {
+        /// Canonical workspace selected at startup.
+        expected: String,
+        /// Caller-supplied workspace in the outbound message.
+        actual: String,
+    },
     /// An operation exceeded its deadline.
     Timeout {
         /// The operation that timed out.
@@ -134,6 +142,12 @@ impl std::fmt::Display for CodexError {
             }
             CodexError::CleanupFailed { source } => {
                 write!(f, "Codex child cleanup failed: {source}")
+            }
+            CodexError::WorkspaceMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "outbound workspace {actual} does not match runner workspace {expected}"
+                )
             }
             CodexError::Timeout { operation } => {
                 write!(f, "Codex operation timed out: {operation}")
@@ -323,6 +337,7 @@ pub struct CodexRunner {
     reader_thread: Option<thread::JoinHandle<()>>,
     writer_thread: Option<thread::JoinHandle<()>>,
     shutdown: Arc<AtomicBool>,
+    reaper: ProcessReaper,
     telemetry: Vec<TelemetryEvent>,
     cancelled: bool,
     cleanup_failure: Option<String>,
@@ -346,10 +361,11 @@ struct ChildGuard {
     reader_thread: Option<thread::JoinHandle<()>>,
     writer_thread: Option<thread::JoinHandle<()>>,
     shutdown: Arc<AtomicBool>,
+    reaper: ProcessReaper,
 }
 
 impl ChildGuard {
-    fn new(child: Child, shutdown: Arc<AtomicBool>) -> Self {
+    fn new(child: Child, shutdown: Arc<AtomicBool>, reaper: ProcessReaper) -> Self {
         Self {
             child: Some(child),
             writer_tx: None,
@@ -357,6 +373,7 @@ impl ChildGuard {
             reader_thread: None,
             writer_thread: None,
             shutdown,
+            reaper,
         }
     }
 
@@ -368,6 +385,7 @@ impl ChildGuard {
             &mut self.reader_rx,
             &mut self.reader_thread,
             &mut self.writer_thread,
+            &self.reaper,
         )
     }
 
@@ -403,6 +421,7 @@ fn terminate_resources(
     reader_rx: &mut Option<ReaderRx>,
     reader_thread: &mut Option<thread::JoinHandle<()>>,
     writer_thread: &mut Option<thread::JoinHandle<()>>,
+    reaper: &ProcessReaper,
 ) -> Result<Option<ExitStatus>, String> {
     terminate_resources_with(
         child,
@@ -411,7 +430,7 @@ fn terminate_resources(
         reader_rx,
         reader_thread,
         writer_thread,
-        crate::process::terminate_child_process,
+        |owned| crate::process::terminate_child_process(owned, reaper),
     )
 }
 
@@ -425,13 +444,13 @@ fn terminate_resources_with<F>(
     terminate_child: F,
 ) -> Result<Option<ExitStatus>, String>
 where
-    F: FnOnce(&mut Child) -> crate::process::ProcessTermination,
+    F: FnOnce(Child) -> crate::process::ProcessTermination,
 {
     shutdown.store(true, Ordering::SeqCst);
     *writer_tx = None;
     let mut errors = Vec::new();
-    let status = if let Some(mut child) = child.take() {
-        let termination = terminate_child(&mut child);
+    let status = if let Some(child) = child.take() {
+        let termination = terminate_child(child);
         if let Some(error) = termination.cleanup_error {
             errors.push(error);
         }
@@ -497,6 +516,9 @@ impl CodexRunner {
                 source: format!("process state observation unavailable: {error}"),
             });
         }
+        let reaper = ProcessReaper::new().map_err(|error| CodexError::StartError {
+            source: format!("process reaper unavailable: {error}"),
+        })?;
 
         let (stdin_parent, stdin_child) =
             UnixStream::pair().map_err(|error| start_io_error("stdin socket", error))?;
@@ -531,7 +553,7 @@ impl CodexRunner {
         drop(command);
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let mut guard = ChildGuard::new(child, Arc::clone(&shutdown));
+        let mut guard = ChildGuard::new(child, Arc::clone(&shutdown), reaper.clone());
 
         let (writer_tx, writer_rx) = mpsc::sync_channel::<WriterRequest>(1);
         guard.writer_tx = Some(writer_tx);
@@ -575,6 +597,7 @@ impl CodexRunner {
             reader_thread: parts.reader_thread,
             writer_thread: parts.writer_thread,
             shutdown: parts.shutdown,
+            reaper,
             telemetry: vec![TelemetryEvent::Started],
             cancelled: false,
             cleanup_failure: None,
@@ -633,8 +656,35 @@ impl CodexRunner {
     }
 
     /// Sends an outbound message to the Codex server within a bounded timeout.
+    ///
+    /// Messages carrying a workspace selector must name this runner's
+    /// canonical launch workspace; other workspaces are rejected with
+    /// `WorkspaceMismatch` before serialization or I/O.
     pub fn send(&mut self, msg: OutboundMessage) -> Result<(), CodexError> {
+        if self.cancelled {
+            return Err(CodexError::Cancelled);
+        }
+        self.validate_message_workspace(&msg)?;
         self.send_until(msg, deadline_from(DEFAULT_SEND_TIMEOUT), "send")
+    }
+
+    fn validate_message_workspace(&self, msg: &OutboundMessage) -> Result<(), CodexError> {
+        let workspace = match msg {
+            OutboundMessage::Initialize { workspace, .. }
+            | OutboundMessage::StartTurn { workspace, .. }
+            | OutboundMessage::UserInput { workspace, .. } => workspace,
+            OutboundMessage::CancelTurn { .. }
+            | OutboundMessage::ApproveTool { .. }
+            | OutboundMessage::RejectTool { .. } => return Ok(()),
+        };
+        if workspace == &self.workspace_protocol {
+            Ok(())
+        } else {
+            Err(CodexError::WorkspaceMismatch {
+                expected: self.workspace_protocol.clone(),
+                actual: workspace.clone(),
+            })
+        }
     }
 
     /// Sends an outbound message before `deadline`; terminates the child on expiry.
@@ -704,15 +754,25 @@ impl CodexRunner {
     }
 
     /// Receives one inbound message from the Codex server within `timeout`.
+    ///
+    /// A timeout returns `CodexError::Timeout` without terminating the child
+    /// or discarding transport state, so callers can poll again and receive a
+    /// late reply. Protocol errors and transport closure still retire the
+    /// child.
     pub fn receive(&mut self, timeout: Duration) -> Result<InboundMessage, CodexError> {
-        self.receive_until(deadline_from(timeout), "receive")
+        self.receive_until(deadline_from(timeout), "receive", false)
     }
 
     /// Receives one inbound message before `deadline`.
+    ///
+    /// When `terminate_on_timeout` is true (startup and turn operations), an
+    /// expired deadline stops the supervised child; otherwise the session is
+    /// left running for a later bounded receive.
     fn receive_until(
         &mut self,
         deadline: Instant,
         operation: &str,
+        terminate_on_timeout: bool,
     ) -> Result<InboundMessage, CodexError> {
         if self.cancelled {
             return Err(CodexError::Cancelled);
@@ -722,7 +782,11 @@ impl CodexRunner {
             let error = CodexError::Timeout {
                 operation: operation.to_string(),
             };
-            return Err(self.terminate_with_error(error));
+            return Err(if terminate_on_timeout {
+                self.terminate_with_error(error)
+            } else {
+                error
+            });
         }
         let event = {
             let receiver = self
@@ -761,11 +825,15 @@ impl CodexRunner {
                         }),
                         Err(source) => Err(CodexError::CleanupFailed { source }),
                     }
-                } else {
+                } else if terminate_on_timeout {
                     let error = CodexError::Timeout {
                         operation: operation.to_string(),
                     };
                     Err(self.terminate_with_error(error))
+                } else {
+                    Err(CodexError::Timeout {
+                        operation: operation.to_string(),
+                    })
                 }
             }
         }
@@ -781,18 +849,7 @@ impl CodexRunner {
         let Some(child) = self.child.as_ref() else {
             return Ok(true);
         };
-        let pid = child.id();
-        let grace_deadline = deadline.min(Instant::now() + Duration::from_millis(100));
-        loop {
-            if crate::process::unreaped_child_exited(pid)? {
-                return Ok(true);
-            }
-            let remaining = grace_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(false);
-            }
-            thread::sleep(Duration::from_millis(5).min(remaining));
-        }
+        wait_for_child_exit_with_grace(child.id(), deadline)
     }
 
     fn transport_closed_error(&mut self, deadline: Instant) -> CodexError {
@@ -841,7 +898,7 @@ impl CodexRunner {
     fn wait_for_message(&mut self, timeout: Duration) -> Result<(), CodexError> {
         let deadline = deadline_from(timeout);
         loop {
-            match self.receive_until(deadline, "startup")? {
+            match self.receive_until(deadline, "startup", true)? {
                 InboundMessage::Ready { version } => {
                     if version != CODEX_PROTOCOL_VERSION {
                         return Err(CodexError::ProtocolMismatch {
@@ -1070,7 +1127,7 @@ impl CodexRunner {
         let mut messages = Vec::new();
         let mut retained_bytes = 0usize;
         loop {
-            let message = self.receive_until(deadline, "run_turn")?;
+            let message = self.receive_until(deadline, "run_turn", true)?;
             match message {
                 InboundMessage::TurnCompleted {
                     thread_id: completed_thread,
@@ -1131,12 +1188,15 @@ impl CodexRunner {
     }
 
     fn terminate_child(&mut self) -> Result<Option<ExitStatus>, String> {
-        self.terminate_child_with(crate::process::terminate_child_process)
+        let reaper = self.reaper.clone();
+        self.terminate_child_with(move |child| {
+            crate::process::terminate_child_process(child, &reaper)
+        })
     }
 
     fn terminate_child_with<F>(&mut self, terminate: F) -> Result<Option<ExitStatus>, String>
     where
-        F: FnOnce(&mut Child) -> crate::process::ProcessTermination,
+        F: FnOnce(Child) -> crate::process::ProcessTermination,
     {
         if !self.has_supervised_resources() {
             return Ok(None);
@@ -1183,6 +1243,20 @@ fn deadline_from(timeout: Duration) -> Instant {
         .unwrap_or_else(Instant::now)
 }
 
+fn wait_for_child_exit_with_grace(pid: u32, deadline: Instant) -> io::Result<bool> {
+    let grace_deadline = deadline.min(Instant::now() + Duration::from_millis(100));
+    loop {
+        if crate::process::unreaped_child_exited(pid)? {
+            return Ok(true);
+        }
+        let remaining = grace_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(5).min(remaining));
+    }
+}
+
 fn start_io_error(context: &str, error: io::Error) -> CodexError {
     CodexError::StartError {
         source: format!("{context}: {error}"),
@@ -1195,7 +1269,7 @@ fn start_error_with_cleanup(
 ) -> CodexError {
     match cleanup {
         Ok(_) => CodexError::StartError { source: message },
-        Err(cleanup_error) => CodexError::StartError {
+        Err(cleanup_error) => CodexError::CleanupFailed {
             source: format!("{message}; cleanup failed: {cleanup_error}"),
         },
     }
@@ -1467,6 +1541,7 @@ mod tests {
             reader_thread: None,
             writer_thread: None,
             shutdown: Arc::new(AtomicBool::new(false)),
+            reaper: ProcessReaper::new().expect("create test process reaper"),
             telemetry: Vec::new(),
             cancelled,
             cleanup_failure: None,
@@ -1793,10 +1868,13 @@ sleep 5
     }
 
     #[test]
-    fn receive_deadline_is_enforced_for_partial_line() {
+    fn standalone_receive_timeout_keeps_session_for_late_result() {
         let workspace = temp_workspace("receive-timeout");
         let script = r#"echo $$ > leader.pid
-printf '{"type":"ready","version":"1.0.0"}\n{"type":"turn_compl'
+printf '{"type":"ready","version":"1.0.0"}\n'
+printf '{"type":"turn_compl'
+sleep 0.3
+printf 'eted","thread_id":1,"turn_id":2}\n'
 sleep 5
 "#;
         let mut runner =
@@ -1804,13 +1882,26 @@ sleep 5
                 .expect("starting server should succeed");
         let leader_pid = read_pid_file(&workspace.join("leader.pid"));
         let start = Instant::now();
-        let result = runner.receive(Duration::from_millis(100));
-        assert!(matches!(result, Err(CodexError::Timeout { .. })));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        let expired = runner.receive(Duration::ZERO);
+        assert!(matches!(expired, Err(CodexError::Timeout { .. })));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let timed_out = runner.receive(Duration::from_millis(50));
+        assert!(matches!(timed_out, Err(CodexError::Timeout { .. })));
+        assert!(start.elapsed() < Duration::from_secs(1));
         assert!(
-            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
-            "standalone receive timeout should stop the child"
+            crate::process::process_is_running(leader_pid),
+            "standalone receive timeout must not stop the child"
         );
+        let late = runner
+            .receive(Duration::from_secs(2))
+            .expect("late message should arrive after timeout");
+        assert!(matches!(
+            late,
+            InboundMessage::TurnCompleted {
+                thread_id,
+                turn_id
+            } if thread_id.value() == 1 && turn_id.value() == 2
+        ));
         drop(runner);
         let _ = fs::remove_dir_all(&workspace);
     }
@@ -1835,6 +1926,96 @@ sleep 5
         );
         drop(runner);
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn send_rejects_workspace_other_than_launch_workspace() {
+        let workspace = temp_workspace("send-workspace");
+        let script = r#"echo $$ > leader.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line
+printf '%s\n' "$line" > received.txt
+sleep 5
+"#;
+        let mut runner =
+            CodexRunner::start("sh", &["-c", script], &workspace, Duration::from_secs(2))
+                .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let canonical = workspace.canonicalize().expect("canonical workspace");
+        let canonical_str = canonical
+            .to_str()
+            .expect("workspace should be UTF-8")
+            .to_string();
+        let mismatched_workspace = "/tmp/other-workspace".to_string();
+        let rejected = [
+            OutboundMessage::Initialize {
+                thread_id: ThreadId::new(1),
+                workspace: mismatched_workspace.clone(),
+            },
+            OutboundMessage::StartTurn {
+                thread_id: ThreadId::new(1),
+                turn_id: TurnId::new(2),
+                workspace: mismatched_workspace.clone(),
+            },
+            OutboundMessage::UserInput {
+                thread_id: ThreadId::new(1),
+                turn_id: TurnId::new(2),
+                workspace: mismatched_workspace,
+                input: "blocked".to_string(),
+            },
+        ];
+        for message in rejected {
+            let result = runner.send(message);
+            assert!(matches!(result, Err(CodexError::WorkspaceMismatch { .. })));
+            assert!(
+                crate::process::process_is_running(leader_pid),
+                "rejected workspace must not stop the child"
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !workspace.join("received.txt").exists(),
+            "mismatched workspace must not be sent to the server"
+        );
+        runner
+            .send(OutboundMessage::UserInput {
+                thread_id: ThreadId::new(1),
+                turn_id: TurnId::new(2),
+                workspace: canonical_str.clone(),
+                input: "ok".to_string(),
+            })
+            .expect("matching workspace should send");
+        assert!(wait_for_file(
+            &workspace.join("received.txt"),
+            Duration::from_secs(2)
+        ));
+        let received =
+            fs::read_to_string(workspace.join("received.txt")).expect("read received.txt");
+        assert!(
+            received.contains(&canonical_str) && received.contains("\"ok\""),
+            "unexpected received message: {received}"
+        );
+        drop(runner);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn start_error_with_cleanup_reports_cleanup_failure_as_cleanup_failed() {
+        let start = start_error_with_cleanup("worker spawn failed".to_string(), Ok(None));
+        assert!(matches!(
+            start,
+            CodexError::StartError { ref source } if source.contains("worker spawn failed")
+        ));
+        let cleanup = start_error_with_cleanup(
+            "worker spawn failed".to_string(),
+            Err("process group signal failed".to_string()),
+        );
+        assert!(matches!(
+            cleanup,
+            CodexError::CleanupFailed { ref source }
+                if source.contains("worker spawn failed")
+                    && source.contains("process group signal failed")
+        ));
     }
 
     #[test]
@@ -2094,11 +2275,32 @@ exec sleep 5
             Err(CodexError::MessageError { source }) if source.contains("transport closed")
         ));
         assert!(
-            elapsed < Duration::from_millis(90),
-            "EOF grace should be capped by the caller timeout, took {elapsed:?}"
+            elapsed < Duration::from_secs(1),
+            "bounded receive should settle promptly, took {elapsed:?}"
         );
         drop(runner);
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn child_exit_grace_is_capped_by_caller_deadline() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .spawn()
+            .expect("long-running child should spawn");
+        let pid = child.id();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(10);
+        let exited = wait_for_child_exit_with_grace(pid, deadline)
+            .expect("process state should remain observable");
+        let elapsed = start.elapsed();
+        assert!(!exited, "child should still be running at the deadline");
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "exit grace must be capped by the caller deadline, took {elapsed:?}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
@@ -2268,7 +2470,7 @@ sleep 5
             .spawn()
             .expect("spawn test child");
         runner.child = Some(child);
-        let first = runner.terminate_child_with(|child| {
+        let first = runner.terminate_child_with(|mut child: Child| {
             let _ = child.kill();
             let status = child.wait().ok();
             crate::process::ProcessTermination {
@@ -2305,7 +2507,7 @@ sleep 5
             .spawn()
             .expect("spawn test child");
         runner.child = Some(child);
-        let cleanup = runner.terminate_child_with(|child| {
+        let cleanup = runner.terminate_child_with(|mut child: Child| {
             let _ = child.kill();
             let status = child.wait().ok();
             crate::process::ProcessTermination {

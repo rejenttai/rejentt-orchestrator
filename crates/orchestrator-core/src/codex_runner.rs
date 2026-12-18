@@ -8,10 +8,11 @@
 //! Safe Rust by default; all external inputs produce typed errors, never panics.
 
 use crate::process::{ProcessReaper, ProcessSupervisor};
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +35,7 @@ const READER_QUEUE_CAPACITY: usize = 64;
 /// Timeout for each supervised socket read/write slice and shutdown check.
 const IO_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-/// Maximum cumulative bytes retained in a single turn transcript.
+/// Maximum cumulative bytes retained for non-completion messages in a turn.
 const MAX_TURN_TRANSCRIPT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Typed identifier for a Codex thread/session.
@@ -343,6 +344,7 @@ pub struct CodexRunner {
     cleanup_failure: Option<String>,
     workspace_protocol: String,
     active_turn: Option<(ThreadId, TurnId)>,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 struct GuardParts {
@@ -387,6 +389,22 @@ impl ChildGuard {
             &mut self.writer_thread,
             &self.reaper,
         )
+    }
+
+    #[cfg(test)]
+    fn terminate_deferring_live_child(&mut self) -> Result<Option<ExitStatus>, String> {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let status = match self.child.take() {
+            Some(child) => {
+                let termination = crate::process::defer_live_child_for_test(child, &self.reaper);
+                if let Some(error) = termination.cleanup_error {
+                    return Err(error);
+                }
+                termination.status
+            }
+            None => None,
+        };
+        Ok(status)
     }
 
     fn disarm(mut self) -> GuardParts {
@@ -482,14 +500,18 @@ impl CodexRunner {
 
     /// Creates a new runner and starts the Codex app-server child process.
     ///
-    /// `executable` is resolved through `PATH` when it is not a path.
-    /// `args` are passed as separate arguments (for example `app-server`).
-    /// The child runs in the validated `workspace` directory. Its environment
-    /// is replaced with an explicit non-secret allowlist so tracker
-    /// credentials cannot reach it. `stderr` is discarded to prevent pipe
-    /// backpressure from blocking the child. Deferred child cleanup is owned
-    /// by `supervisor`, which must remain alive for the runner's lifetime so
-    /// failed startup and component teardown do not join the shared reaper.
+    /// `executable` is resolved against the caller's working directory and
+    /// the allowlisted host `PATH` before the child changes into `workspace`,
+    /// and only that pinned absolute path is launched. Relative executable
+    /// paths and relative `PATH` entries therefore cannot be selected from the
+    /// task workspace. `args` are passed as separate arguments (for example
+    /// `app-server`). The child runs in the validated `workspace` directory.
+    /// Its environment is replaced with an explicit non-secret allowlist so
+    /// tracker credentials cannot reach it. `stderr` is discarded to prevent
+    /// pipe backpressure from blocking the child. Deferred child cleanup is
+    /// owned by `supervisor`, which must remain alive for the runner's
+    /// lifetime so failed startup and component teardown do not join the
+    /// shared reaper.
     pub fn start(
         executable: &str,
         args: &[&str],
@@ -497,6 +519,27 @@ impl CodexRunner {
         startup_timeout: Duration,
         supervisor: &ProcessSupervisor,
     ) -> Result<Self, CodexError> {
+        Self::start_with_post_spawn_hook(
+            executable,
+            args,
+            workspace,
+            startup_timeout,
+            supervisor,
+            |_| Ok(()),
+        )
+    }
+
+    fn start_with_post_spawn_hook<F>(
+        executable: &str,
+        args: &[&str],
+        workspace: &Path,
+        startup_timeout: Duration,
+        supervisor: &ProcessSupervisor,
+        post_spawn: F,
+    ) -> Result<Self, CodexError>
+    where
+        F: FnOnce(&mut ChildGuard) -> Result<(), CodexError>,
+    {
         let workspace = workspace
             .canonicalize()
             .map_err(|e| CodexError::StartError {
@@ -519,6 +562,7 @@ impl CodexRunner {
                 source: format!("process state observation unavailable: {error}"),
             });
         }
+        let executable_path = resolve_codex_executable(executable)?;
         let reaper = supervisor.reaper();
 
         let (stdin_parent, stdin_child) =
@@ -530,7 +574,7 @@ impl CodexRunner {
         configure_io_stream(&stdout_parent)
             .map_err(|error| start_io_error("stdout socket timeout", error))?;
 
-        let mut command = Command::new(executable);
+        let mut command = Command::new(&executable_path);
         command
             .args(args)
             .current_dir(&workspace)
@@ -540,21 +584,14 @@ impl CodexRunner {
         crate::process::start_process_group(&mut command);
         crate::process::apply_sanitized_env(&mut command);
 
-        let child = command.spawn().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                CodexError::ExecutableNotFound {
-                    path: executable.to_string(),
-                }
-            } else {
-                CodexError::StartError {
-                    source: e.to_string(),
-                }
-            }
+        let child = command.spawn().map_err(|error| CodexError::StartError {
+            source: format!("failed to launch {}: {error}", executable_path.display()),
         })?;
         drop(command);
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut guard = ChildGuard::new(child, Arc::clone(&shutdown), reaper.clone());
+        post_spawn(&mut guard)?;
 
         let (writer_tx, writer_rx) = mpsc::sync_channel::<WriterRequest>(1);
         guard.writer_tx = Some(writer_tx);
@@ -604,6 +641,7 @@ impl CodexRunner {
             cleanup_failure: None,
             workspace_protocol,
             active_turn: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         };
 
         if let Err(error) = runner.wait_for_message(startup_timeout) {
@@ -613,9 +651,32 @@ impl CodexRunner {
         Ok(runner)
     }
 
-    /// Returns whether the runner has been cancelled.
+    /// Returns whether cancellation has been requested or completed.
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled
+        self.cancelled || self.cancel_flag.load(Ordering::SeqCst)
+    }
+
+    /// Returns a shared flag that requests cancellation when set to `true`.
+    ///
+    /// The flag can be set from another thread while a send, receive, or
+    /// active turn is blocked. In-flight operations observe it within a
+    /// bounded polling interval, terminate the supervised child process
+    /// group, record cancellation, and return `CodexError::Cancelled` (or
+    /// `CleanupFailed` if termination also fails).
+    pub fn cancellation_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    fn cancel_if_requested(&mut self) -> Result<(), CodexError> {
+        if self.cancelled {
+            return Err(CodexError::Cancelled);
+        }
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            self.cancelled = true;
+            self.active_turn = None;
+            return Err(self.terminate_with_error(CodexError::Cancelled));
+        }
+        Ok(())
     }
 
     /// Requests cancellation and stops/reaps the supervised child process.
@@ -636,6 +697,7 @@ impl CodexRunner {
                 "cancel",
             );
         }
+        self.cancel_flag.store(true, Ordering::SeqCst);
         self.cancelled = true;
         self.active_turn = None;
         let _ = self.terminate_child();
@@ -695,9 +757,7 @@ impl CodexRunner {
         deadline: Instant,
         operation: &str,
     ) -> Result<(), CodexError> {
-        if self.cancelled {
-            return Err(CodexError::Cancelled);
-        }
+        self.cancel_if_requested()?;
         let line = serde_json::to_string(&msg).map_err(|e| CodexError::MessageError {
             source: e.to_string(),
         })?;
@@ -730,26 +790,32 @@ impl CodexRunner {
             return Err(self.terminate_with_error(error));
         }
         drop(writer_tx);
-        match done_rx.recv_timeout(remaining) {
-            Ok(Ok(())) => {
-                self.telemetry.push(TelemetryEvent::MessageSent);
-                Ok(())
-            }
-            Ok(Err(source)) => {
-                let error = CodexError::MessageError { source };
-                Err(self.terminate_with_error(error))
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        loop {
+            self.cancel_if_requested()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 let error = CodexError::Timeout {
                     operation: operation.to_string(),
                 };
-                Err(self.terminate_with_error(error))
+                return Err(self.terminate_with_error(error));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let error = CodexError::MessageError {
-                    source: "stdin writer disconnected".to_string(),
-                };
-                Err(self.terminate_with_error(error))
+            let wait = remaining.min(IO_POLL_INTERVAL);
+            match done_rx.recv_timeout(wait) {
+                Ok(Ok(())) => {
+                    self.telemetry.push(TelemetryEvent::MessageSent);
+                    return Ok(());
+                }
+                Ok(Err(source)) => {
+                    let error = CodexError::MessageError { source };
+                    return Err(self.terminate_with_error(error));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let error = CodexError::MessageError {
+                        source: "stdin writer disconnected".to_string(),
+                    };
+                    return Err(self.terminate_with_error(error));
+                }
             }
         }
     }
@@ -775,66 +841,75 @@ impl CodexRunner {
         operation: &str,
         terminate_on_timeout: bool,
     ) -> Result<InboundMessage, CodexError> {
-        if self.cancelled {
-            return Err(CodexError::Cancelled);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let error = CodexError::Timeout {
-                operation: operation.to_string(),
-            };
-            return Err(if terminate_on_timeout {
-                self.terminate_with_error(error)
-            } else {
-                error
-            });
-        }
-        let event = {
-            let receiver = self
-                .reader_rx
-                .as_ref()
-                .ok_or_else(|| CodexError::MessageError {
-                    source: "stdout reader unavailable".to_string(),
-                })?;
-            receiver.recv_timeout(remaining)
-        };
-        match event {
-            Ok(ReaderEvent::Line(line)) => {
-                self.telemetry.push(TelemetryEvent::MessageReceived);
-                match self.parse_inbound(&line) {
-                    Ok(message) => Ok(message),
-                    Err(error) => Err(self.terminate_with_error(error)),
-                }
-            }
-            Ok(ReaderEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(self.transport_closed_error(deadline))
-            }
-            Ok(ReaderEvent::IoError(source)) => match self.terminate_child() {
-                Ok(_) => Err(CodexError::MessageError { source }),
-                Err(cleanup) => Err(CodexError::CleanupFailed {
-                    source: format!("{source}; cleanup failed: {cleanup}"),
-                }),
-            },
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if self.child_exited_unreaped() {
-                    match self.terminate_child() {
-                        Ok(Some(status)) => Err(CodexError::ProcessExited {
-                            code: status.code(),
-                        }),
-                        Ok(None) => Err(CodexError::MessageError {
-                            source: "child exited without a wait status".to_string(),
-                        }),
-                        Err(source) => Err(CodexError::CleanupFailed { source }),
-                    }
-                } else if terminate_on_timeout {
-                    let error = CodexError::Timeout {
-                        operation: operation.to_string(),
-                    };
-                    Err(self.terminate_with_error(error))
+        loop {
+            self.cancel_if_requested()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let error = CodexError::Timeout {
+                    operation: operation.to_string(),
+                };
+                return Err(if terminate_on_timeout {
+                    self.terminate_with_error(error)
                 } else {
-                    Err(CodexError::Timeout {
+                    error
+                });
+            }
+            let wait = remaining.min(IO_POLL_INTERVAL);
+            let event = {
+                let receiver = self
+                    .reader_rx
+                    .as_ref()
+                    .ok_or_else(|| CodexError::MessageError {
+                        source: "stdout reader unavailable".to_string(),
+                    })?;
+                receiver.recv_timeout(wait)
+            };
+            match event {
+                Ok(ReaderEvent::Line(line)) => {
+                    self.cancel_if_requested()?;
+                    self.telemetry.push(TelemetryEvent::MessageReceived);
+                    return match self.parse_inbound(&line) {
+                        Ok(message) => Ok(message),
+                        Err(error) => Err(self.terminate_with_error(error)),
+                    };
+                }
+                Ok(ReaderEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.cancel_if_requested()?;
+                    return Err(self.transport_closed_error(deadline));
+                }
+                Ok(ReaderEvent::IoError(source)) => {
+                    self.cancel_if_requested()?;
+                    return match self.terminate_child() {
+                        Ok(_) => Err(CodexError::MessageError { source }),
+                        Err(cleanup) => Err(CodexError::CleanupFailed {
+                            source: format!("{source}; cleanup failed: {cleanup}"),
+                        }),
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() < deadline {
+                        continue;
+                    }
+                    if self.child_exited_unreaped() {
+                        return match self.terminate_child() {
+                            Ok(Some(status)) => Err(CodexError::ProcessExited {
+                                code: status.code(),
+                            }),
+                            Ok(None) => Err(CodexError::MessageError {
+                                source: "child exited without a wait status".to_string(),
+                            }),
+                            Err(source) => Err(CodexError::CleanupFailed { source }),
+                        };
+                    }
+                    if terminate_on_timeout {
+                        let error = CodexError::Timeout {
+                            operation: operation.to_string(),
+                        };
+                        return Err(self.terminate_with_error(error));
+                    }
+                    return Err(CodexError::Timeout {
                         operation: operation.to_string(),
-                    })
+                    });
                 }
             }
         }
@@ -1040,12 +1115,15 @@ impl CodexRunner {
 
     /// Runs a complete turn: initialize, start, input, wait for completion.
     ///
-    /// The deadline covers outbound writes and inbound reads. Unrelated
-    /// completion messages are retained but do not finish the turn. Approval
-    /// requests are recorded without an automatic decision, and server errors
-    /// return a typed `MessageError` after the child session is stopped. Any
-    /// error stops the supervised child so a later call cannot overlap an
-    /// unfinished turn.
+    /// The deadline covers outbound writes and inbound reads. Non-completion
+    /// messages are retained until the cumulative transcript budget is
+    /// reached; later over-budget messages are omitted from the result
+    /// without stopping the session. Unrelated completion messages do not
+    /// finish the turn, while a matching completion is always returned.
+    /// Approval requests are recorded without an automatic decision, and
+    /// server errors return a typed `MessageError` after the child session is
+    /// stopped. Any error stops the supervised child so a later call cannot
+    /// overlap an unfinished turn.
     pub fn run_turn(
         &mut self,
         thread_id: ThreadId,
@@ -1070,9 +1148,7 @@ impl CodexRunner {
         timeout: Duration,
         transcript_limit: usize,
     ) -> Result<TurnResult, CodexError> {
-        if self.cancelled {
-            return Err(CodexError::Cancelled);
-        }
+        self.cancel_if_requested()?;
         self.active_turn = Some((thread_id, turn_id));
         let result = self.run_turn_until(
             thread_id,
@@ -1150,8 +1226,10 @@ impl CodexRunner {
                             messages,
                         });
                     }
-                    note_transcript_message(&mut retained_bytes, transcript_limit, &completed)?;
-                    messages.push(completed);
+                    if retain_transcript_message(&mut retained_bytes, transcript_limit, &completed)
+                    {
+                        messages.push(completed);
+                    }
                 }
                 InboundMessage::ApprovalRequested {
                     thread_id: request_thread,
@@ -1165,11 +1243,14 @@ impl CodexRunner {
                         tool_call_id,
                         tool,
                     };
-                    note_transcript_message(&mut retained_bytes, transcript_limit, &request)?;
+                    let retained =
+                        retain_transcript_message(&mut retained_bytes, transcript_limit, &request);
                     if request_thread == thread_id && request_turn == turn_id {
                         self.telemetry.push(TelemetryEvent::ApprovalRequested);
                     }
-                    messages.push(request);
+                    if retained {
+                        messages.push(request);
+                    }
                 }
                 InboundMessage::Error { message } => {
                     return Err(CodexError::MessageError {
@@ -1177,8 +1258,9 @@ impl CodexRunner {
                     });
                 }
                 other => {
-                    note_transcript_message(&mut retained_bytes, transcript_limit, &other)?;
-                    messages.push(other);
+                    if retain_transcript_message(&mut retained_bytes, transcript_limit, &other) {
+                        messages.push(other);
+                    }
                 }
             }
         }
@@ -1270,6 +1352,84 @@ fn wait_for_child_exit_with_grace_limit(
     }
 }
 
+/// Resolves an executable against the caller's working directory and PATH.
+fn resolve_codex_executable(executable: &str) -> Result<PathBuf, CodexError> {
+    let cwd = std::env::current_dir().map_err(|error| CodexError::StartError {
+        source: format!("current directory unavailable for executable lookup: {error}"),
+    })?;
+    let path_var = std::env::var_os("PATH");
+    resolve_codex_executable_in(executable, &cwd, path_var.as_deref())
+}
+
+fn resolve_codex_executable_in(
+    executable: &str,
+    host_cwd: &Path,
+    path_var: Option<&OsStr>,
+) -> Result<PathBuf, CodexError> {
+    if executable.is_empty() {
+        return Err(CodexError::ExecutableNotFound {
+            path: executable.to_string(),
+        });
+    }
+    let path = Path::new(executable);
+    if executable.contains('/') {
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            host_cwd.join(path)
+        };
+        return match std::fs::metadata(&candidate) {
+            Ok(_) => Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(CodexError::ExecutableNotFound {
+                    path: executable.to_string(),
+                })
+            }
+            Err(_) => Ok(candidate),
+        };
+    }
+    let path_var = path_var.unwrap_or_else(|| OsStr::new("/bin:/usr/bin"));
+    let mut existing_non_executable = None;
+    for entry in std::env::split_paths(path_var) {
+        let base = if entry.as_os_str().is_empty() {
+            host_cwd.to_path_buf()
+        } else if entry.is_absolute() {
+            entry
+        } else {
+            host_cwd.join(entry)
+        };
+        let candidate = base.join(executable);
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) => {
+                if metadata.is_file() {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o111 != 0 {
+                        return Ok(candidate);
+                    }
+                }
+                if existing_non_executable.is_none() {
+                    existing_non_executable = Some(candidate);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CodexError::StartError {
+                    source: format!(
+                        "failed to inspect executable candidate {}: {error}",
+                        candidate.display()
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(candidate) = existing_non_executable {
+        return Ok(candidate);
+    }
+    Err(CodexError::ExecutableNotFound {
+        path: executable.to_string(),
+    })
+}
+
 fn start_io_error(context: &str, error: io::Error) -> CodexError {
     CodexError::StartError {
         source: format!("{context}: {error}"),
@@ -1307,19 +1467,17 @@ fn inbound_message_bytes(message: &InboundMessage) -> usize {
     std::mem::size_of::<InboundMessage>().saturating_add(heap_bytes)
 }
 
-fn note_transcript_message(
+fn retain_transcript_message(
     retained_bytes: &mut usize,
     limit: usize,
     message: &InboundMessage,
-) -> Result<(), CodexError> {
+) -> bool {
     let next = retained_bytes.saturating_add(inbound_message_bytes(message));
     if next > limit {
-        return Err(CodexError::MessageError {
-            source: format!("turn transcript exceeds {limit} bytes"),
-        });
+        return false;
     }
     *retained_bytes = next;
-    Ok(())
+    true
 }
 
 fn writer_loop(
@@ -1560,6 +1718,7 @@ mod tests {
             cleanup_failure: None,
             workspace_protocol: String::new(),
             active_turn: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1790,6 +1949,134 @@ sleep 0.2
     }
 
     #[test]
+    fn executable_resolution_anchors_relative_paths_and_path_entries_to_host_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let host_cwd = fixture.path().join("host");
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir_all(host_cwd.join("relbin")).expect("create host relbin");
+        fs::create_dir_all(workspace.join("relbin")).expect("create workspace relbin");
+        let host_tool = host_cwd.join("relbin").join("codex");
+        let workspace_tool = workspace.join("relbin").join("codex");
+        fs::write(&host_tool, "#!/bin/sh\n").expect("write host tool");
+        fs::write(&workspace_tool, "#!/bin/sh\n").expect("write workspace tool");
+        fs::set_permissions(&host_tool, fs::Permissions::from_mode(0o755))
+            .expect("make host tool executable");
+        fs::set_permissions(&workspace_tool, fs::Permissions::from_mode(0o755))
+            .expect("make workspace tool executable");
+
+        let bare = resolve_codex_executable_in("codex", &host_cwd, Some(OsStr::new("relbin")))
+            .expect("bare command should resolve through relative PATH entry");
+        assert_eq!(bare, host_tool);
+        let relative = resolve_codex_executable_in("relbin/codex", &host_cwd, None)
+            .expect("relative executable path should resolve");
+        assert_eq!(relative, host_cwd.join("relbin").join("codex"));
+        assert_ne!(relative, workspace_tool);
+
+        let missing_bare = resolve_codex_executable_in(
+            "__orc_missing_binary__",
+            &host_cwd,
+            Some(OsStr::new("relbin")),
+        );
+        assert!(matches!(
+            missing_bare,
+            Err(CodexError::ExecutableNotFound { .. })
+        ));
+        let missing_path = resolve_codex_executable_in("relbin/missing", &host_cwd, None);
+        assert!(matches!(
+            missing_path,
+            Err(CodexError::ExecutableNotFound { .. })
+        ));
+        let missing_absolute =
+            resolve_codex_executable_in("/nonexistent/orc-missing-codex", &host_cwd, None);
+        assert!(matches!(
+            missing_absolute,
+            Err(CodexError::ExecutableNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn start_resolves_relative_executable_and_relative_path_from_host_cwd() {
+        const FIXTURE_ENV: &str = "ORC_CODEX_EXECUTABLE_FIXTURE_WORKSPACE";
+        if let Some(workspace) = std::env::var_os(FIXTURE_ENV) {
+            let workspace = PathBuf::from(workspace);
+            let supervisor = ProcessSupervisor::new().expect("create supervisor");
+            for executable in ["relbin/codex", "codex"] {
+                let runner = CodexRunner::start(
+                    executable,
+                    &[],
+                    &workspace,
+                    Duration::from_secs(2),
+                    &supervisor,
+                )
+                .expect("host-relative executable should start without selecting workspace");
+                drop(runner);
+            }
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let host = fixture.path().join("host");
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir_all(host.join("relbin")).expect("create host relbin");
+        fs::create_dir_all(workspace.join("relbin")).expect("create workspace relbin");
+        let write_script = |dir: &Path, label: &str| {
+            let path = dir.join("relbin").join("codex");
+            let body = format!(
+                "#!/bin/sh\nprintf '{label}' > {label}.marker\nprintf '{{\"type\":\"ready\",\"version\":\"1.0.0\"}}\\n'\n/bin/sleep 0.1\n"
+            );
+            fs::write(&path, body).expect("write fixture tool");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("make fixture tool executable");
+        };
+        write_script(&host, "host-ran");
+        write_script(&workspace, "workspace-ran");
+
+        let status = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "--exact",
+                "codex_runner::tests::start_resolves_relative_executable_and_relative_path_from_host_cwd",
+                "--nocapture",
+            ])
+            .env(FIXTURE_ENV, &workspace)
+            .env("PATH", "relbin")
+            .current_dir(&host)
+            .status()
+            .expect("launch fixture test process");
+        assert!(status.success(), "fixture test process should pass");
+        assert!(
+            workspace.join("host-ran.marker").exists(),
+            "host-relative executable should run in the task workspace"
+        );
+        assert!(
+            !workspace.join("workspace-ran.marker").exists(),
+            "task workspace executable must not be selected"
+        );
+    }
+
+    #[test]
+    fn start_reports_existing_script_with_missing_interpreter_as_start_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let script = fixture.path().join("broken-codex");
+        fs::write(&script, "#!/nonexistent/orc-codex-interpreter\n").expect("write broken script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .expect("make broken script executable");
+        let result = CodexRunner::start(
+            script.to_str().expect("script path should be UTF-8"),
+            &[],
+            &workspace,
+            Duration::from_millis(200),
+            &supervisor,
+        );
+        assert!(matches!(result, Err(CodexError::StartError { .. })));
+    }
+
+    #[test]
     fn start_rejects_non_utf8_workspace_before_spawning() {
         let supervisor = ProcessSupervisor::new().expect("create supervisor");
         use std::os::unix::ffi::OsStringExt;
@@ -1817,47 +2104,74 @@ sleep 0.2
     #[test]
     fn failed_startup_returns_while_supervisor_owns_deferred_reaper_work() {
         let supervisor = ProcessSupervisor::new().expect("create supervisor");
-        let workspace = temp_workspace("failed-start-supervisor");
-        let child = Command::new("/bin/sh")
-            .args(["-c", "sleep 0.5; exit 0"])
-            .spawn()
-            .expect("deferred child should spawn");
-        let pid = child.id();
-        supervisor.reaper().defer(child);
-        let start = Instant::now();
-        let result = CodexRunner::start(
-            "__orc_missing_codex_binary__",
-            &[],
-            &workspace,
-            Duration::from_millis(200),
-            &supervisor,
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let release = fixture.path().join("release");
+        let script = format!(
+            "echo $$ > leader.pid\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexit 0\n",
+            release.display()
         );
-        assert!(matches!(result, Err(CodexError::ExecutableNotFound { .. })));
-        assert!(
-            start.elapsed() < Duration::from_millis(250),
-            "failed startup must not join the supervisor-owned reaper"
-        );
+        let workspace_for_start = workspace.clone();
+        let supervisor_for_start = supervisor.clone();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let start_thread = thread::spawn(move || {
+            let result = CodexRunner::start_with_post_spawn_hook(
+                "sh",
+                &["-c", &script],
+                &workspace_for_start,
+                Duration::from_millis(200),
+                &supervisor_for_start,
+                |guard| {
+                    let Err(source) = guard.terminate_deferring_live_child() else {
+                        panic!("release-gated child should outlive the reap deadline");
+                    };
+                    Err(CodexError::StartError { source })
+                },
+            )
+            .map(|_| ());
+            let _ = result_tx.send(result);
+        });
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("failed startup must return without joining the supervisor reaper");
+        assert!(matches!(result, Err(CodexError::StartError { .. })));
+        start_thread
+            .join()
+            .expect("startup thread should not panic");
+        let pid = read_pid_file(&workspace.join("leader.pid"));
         assert!(
             matches!(
                 crate::process::process_status(pid),
-                Ok(crate::process::ProcessStatus::Running | crate::process::ProcessStatus::Exited)
+                Ok(crate::process::ProcessStatus::Running)
             ),
-            "deferred child should remain tracked by the supervisor"
+            "deferred startup child should remain held by the supervisor"
         );
-        let shutdown_start = Instant::now();
-        drop(supervisor);
+
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+        let shutdown_thread = thread::spawn(move || {
+            drop(supervisor);
+            let _ = shutdown_tx.send(());
+        });
+        thread::sleep(Duration::from_millis(50));
         assert!(
-            shutdown_start.elapsed() >= Duration::from_millis(150),
-            "supervisor shutdown should join until deferred children exit"
+            shutdown_rx.try_recv().is_err(),
+            "supervisor shutdown should wait for the held startup child"
         );
+        fs::write(&release, b"release").expect("release startup child");
+        shutdown_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("supervisor shutdown should return after reaping the startup child");
+        shutdown_thread
+            .join()
+            .expect("supervisor drop thread should not panic");
         assert!(
             matches!(
                 crate::process::process_status(pid),
                 Ok(crate::process::ProcessStatus::Missing)
             ),
-            "deferred child should be reaped before supervisor shutdown returns"
+            "failed startup child should be reaped by supervisor shutdown"
         );
-        let _ = fs::remove_dir_all(&workspace);
     }
 
     #[test]
@@ -2319,7 +2633,7 @@ sleep 5
     }
 
     #[test]
-    fn turn_transcript_budget_terminates_unfinished_turn() {
+    fn turn_transcript_budget_drops_over_budget_messages_and_returns_completion() {
         let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let workspace = temp_workspace("transcript-budget");
         let script = r#"echo $$ > leader.pid
@@ -2341,23 +2655,39 @@ sleep 5
             &supervisor,
         )
         .expect("mock server should start");
-        let limit = std::mem::size_of::<InboundMessage>() * 2 + 6;
-        let start = Instant::now();
-        let result = runner.run_turn_with_limit(
-            ThreadId::new(1),
-            TurnId::new(2),
-            "hello",
-            Duration::from_secs(2),
-            limit,
-        );
-        assert!(matches!(
-            result,
-            Err(CodexError::MessageError { source }) if source.contains("transcript")
-        ));
-        assert!(start.elapsed() < Duration::from_secs(2));
         let leader_pid = read_pid_file(&workspace.join("leader.pid"));
-        assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
+        let limit = std::mem::size_of::<InboundMessage>() * 2 + 6;
+        let result = runner
+            .run_turn_with_limit(
+                ThreadId::new(1),
+                TurnId::new(2),
+                "hello",
+                Duration::from_secs(2),
+                limit,
+            )
+            .expect("over-budget transcript messages should be dropped without stopping the turn");
+        assert_eq!(result.messages.len(), 3);
+        assert!(matches!(
+            &result.messages[0],
+            InboundMessage::Telemetry { event } if event == "abc"
+        ));
+        assert!(matches!(
+            &result.messages[1],
+            InboundMessage::Telemetry { event } if event == "def"
+        ));
+        assert!(matches!(
+            result.messages.last(),
+            Some(InboundMessage::TurnCompleted {
+                thread_id,
+                turn_id
+            }) if thread_id.value() == 1 && turn_id.value() == 2
+        ));
+        assert!(
+            crate::process::process_is_running(leader_pid),
+            "session should remain running after transcript overflow"
+        );
         drop(runner);
+        assert!(wait_for_process_exit(leader_pid, Duration::from_secs(2)));
         let _ = fs::remove_dir_all(&workspace);
     }
 
@@ -2678,6 +3008,67 @@ sleep 5
             Duration::from_secs(1),
         );
         assert!(matches!(result, Err(CodexError::Cancelled)));
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn active_turn_cancellation_flag_stops_child_and_returns_cancelled() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let workspace = temp_workspace("active-turn-cancel");
+        let script = r#"echo $$ > leader.pid
+(exec sleep 5) &
+descendant=$!
+printf '%s\n' "$descendant" > descendant.pid
+printf '{"type":"ready","version":"1.0.0"}\n'
+IFS= read -r line1
+IFS= read -r line2
+IFS= read -r line3
+printf received > received.txt
+sleep 5
+"#;
+        let mut runner = CodexRunner::start(
+            "sh",
+            &["-c", script],
+            &workspace,
+            Duration::from_secs(2),
+            &supervisor,
+        )
+        .expect("mock server should start");
+        let leader_pid = read_pid_file(&workspace.join("leader.pid"));
+        let descendant_pid = read_pid_file(&workspace.join("descendant.pid"));
+        assert_ne!(
+            leader_pid, descendant_pid,
+            "descendant must be a distinct process from the runner leader"
+        );
+        let cancel_flag = runner.cancellation_flag();
+        let handle = thread::spawn(move || {
+            let result = runner.run_turn(
+                ThreadId::new(1),
+                TurnId::new(2),
+                "hello",
+                Duration::from_secs(5),
+            );
+            (result, runner)
+        });
+        assert!(
+            wait_for_file(&workspace.join("received.txt"), Duration::from_secs(2)),
+            "server should receive turn input before cancellation"
+        );
+        let cancel_start = Instant::now();
+        cancel_flag.store(true, Ordering::SeqCst);
+        let (result, runner) = handle.join().expect("turn thread should not panic");
+        assert!(matches!(result, Err(CodexError::Cancelled)));
+        assert!(cancel_start.elapsed() < Duration::from_secs(2));
+        assert!(runner.is_cancelled());
+        assert!(
+            wait_for_process_exit(leader_pid, Duration::from_secs(2)),
+            "runner leader survived active-turn cancellation"
+        );
+        assert!(
+            wait_for_process_exit(descendant_pid, Duration::from_secs(2)),
+            "descendant survived active-turn cancellation"
+        );
+        drop(runner);
         let _ = fs::remove_dir_all(&workspace);
     }
 

@@ -69,12 +69,16 @@ impl std::fmt::Debug for ProcessReaper {
 
 /// Owns the shared background reaper used by supervised runtime components.
 ///
-/// Clones share one reaping worker. [`crate::codex_runner::CodexRunner`] and
-/// [`crate::workspace::WorkspaceManager`] borrow a clone of the supervisor's
-/// reaper, so dropping a failed or finished component does not join the
-/// worker while another supervisor handle remains alive. Dropping the last
-/// supervisor handle marks shutdown, keeps reaping every deferred child until
-/// it exits, and then joins the worker thread.
+/// A supervisor must outlive every [`crate::codex_runner::CodexRunner`] and
+/// [`crate::workspace::WorkspaceManager`] that borrows its reaper handle.
+/// While the supervisor remains alive, dropping a failed or finished
+/// component drops only its borrowed handle, so the drop returns after bounded
+/// foreground cleanup instead of joining the worker. Dropping the last reaper
+/// handle—whether the last supervisor handle or a component dropped after its
+/// supervisor—marks shutdown, keeps reaping every deferred child until it
+/// exits, and then joins the worker thread. The deferred-child queue is not
+/// capacity-bounded; callers must limit process admission and expect final
+/// shutdown to wait until all deferred children exit.
 #[derive(Clone, Debug)]
 pub struct ProcessSupervisor {
     reaper: ProcessReaper,
@@ -130,6 +134,9 @@ impl ProcessReaper {
     }
 
     /// Transfers ownership of `child` to the reaper worker.
+    ///
+    /// Pending deferred children are not capacity-bounded; callers must limit
+    /// process admission while cleanup timeouts can accumulate live children.
     pub(crate) fn defer(&self, child: Child) {
         let mut pending = lock_pending(&self.inner.shared);
         pending.push_back(child);
@@ -359,6 +366,16 @@ fn reap_child_within(mut child: Child, timeout: Duration) -> Result<(), Child> {
             Err(_) => return Err(child),
         }
     }
+}
+
+/// Test helper that leaves a live child unsignaled so it is deferred to the
+/// shared reaper after a short reap deadline.
+#[cfg(test)]
+pub(crate) fn defer_live_child_for_test(
+    child: Child,
+    reaper: &ProcessReaper,
+) -> ProcessTermination {
+    terminate_child_process_with_programs(child, &["/bin/true"], Duration::from_millis(50), reaper)
 }
 
 /// Forces a timed-out helper down, deferring ownership if it outlives the bound.
@@ -808,35 +825,61 @@ mod tests {
         );
     }
 
+    fn spawn_release_gated_child(release: &std::path::Path) -> Child {
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "while [ ! -e \"$1\" ]; do sleep 0.01; done",
+                "sh",
+                release.to_str().expect("release path should be UTF-8"),
+            ])
+            .spawn()
+            .expect("release-gated child should spawn")
+    }
+
     #[test]
     fn dropping_reaper_handle_does_not_join_until_supervisor_shutdown() {
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let release = fixture.path().join("release");
         let supervisor = ProcessSupervisor::new().expect("create supervisor");
         let component_reaper = supervisor.reaper();
-        let child = Command::new("/bin/sh")
-            .args(["-c", "sleep 0.4; exit 0"])
-            .spawn()
-            .expect("deferred child should spawn");
+        let child = spawn_release_gated_child(&release);
         let pid = child.id();
         supervisor.reaper().defer(child);
-        let start = Instant::now();
-        drop(component_reaper);
-        assert!(
-            start.elapsed() < Duration::from_millis(150),
-            "dropping a component handle must not join the shared worker"
+
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let drop_handle = thread::spawn(move || {
+            drop(component_reaper);
+            let _ = dropped_tx.send(());
+        });
+        dropped_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "dropping a component handle must not join the shared worker while child is held",
         );
+        drop_handle
+            .join()
+            .expect("component drop thread should not panic");
         assert!(
-            matches!(
-                process_status(pid),
-                Ok(ProcessStatus::Running | ProcessStatus::Exited)
-            ),
-            "deferred child should remain tracked while the supervisor survives"
+            matches!(process_status(pid), Ok(ProcessStatus::Running)),
+            "deferred child should remain held while the supervisor survives"
         );
-        let shutdown_start = Instant::now();
-        drop(supervisor);
+
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+        let shutdown_handle = thread::spawn(move || {
+            drop(supervisor);
+            let _ = shutdown_tx.send(());
+        });
+        thread::sleep(Duration::from_millis(50));
         assert!(
-            shutdown_start.elapsed() >= Duration::from_millis(150),
-            "supervisor shutdown should join until deferred children exit"
+            shutdown_rx.try_recv().is_err(),
+            "supervisor shutdown should wait while the deferred child is held"
         );
+        std::fs::write(&release, b"release").expect("release deferred child");
+        shutdown_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("supervisor shutdown should return after the child is released and reaped");
+        shutdown_handle
+            .join()
+            .expect("supervisor drop thread should not panic");
         assert!(
             matches!(process_status(pid), Ok(ProcessStatus::Missing)),
             "deferred child should be reaped before supervisor shutdown returns"
@@ -865,23 +908,92 @@ mod tests {
             run_kill_helper("kill", "-1", &reaper),
             Err(error) if error.kind() == io::ErrorKind::InvalidInput
         ));
+
+        const FIXTURE_ENV: &str = "ORC_KILL_HELPER_FIXTURE";
+        const DUMMY_ENV: &str = "ORC_KILL_HELPER_FIXTURE_SECRET";
+        if std::env::var_os(FIXTURE_ENV).is_some() {
+            let fixture_dir = std::env::current_dir().expect("fixture current directory");
+            let probe = fixture_dir.join("probe.sh");
+            let outcome = run_kill_helper(
+                probe.to_str().expect("probe path should be UTF-8"),
+                "-123",
+                &ProcessReaper::new().expect("create process reaper"),
+            )
+            .expect("fixture helper should launch");
+            match outcome {
+                HelperOutcome::Exited(status, stderr) => {
+                    assert!(status.success(), "fixture helper failed: {stderr}");
+                    assert!(stderr.is_empty(), "unexpected helper stderr: {stderr}");
+                }
+                HelperOutcome::TimedOut => panic!("fixture helper timed out"),
+            }
+            let env = std::fs::read_to_string(fixture_dir.join("env.out"))
+                .expect("helper should write its environment");
+            assert!(
+                env.lines().any(|line| line == "LC_ALL=C"),
+                "helper should receive LC_ALL=C, got: {env}"
+            );
+            assert!(
+                !env.lines().any(|line| line.starts_with("PATH=")),
+                "helper must not inherit host PATH, got: {env}"
+            );
+            assert!(
+                !env.lines()
+                    .any(|line| line.starts_with(&format!("{DUMMY_ENV}="))),
+                "helper must not inherit fixture dummy variable, got: {env}"
+            );
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let probe = fixture.path().join("probe.sh");
+        std::fs::write(&probe, "#!/bin/sh\n/usr/bin/env > env.out\n")
+            .expect("write fixture helper");
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))
+            .expect("make fixture helper executable");
+        let status = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "--exact",
+                "process::tests::kill_helper_uses_absolute_program_and_cleared_environment",
+                "--nocapture",
+            ])
+            .current_dir(fixture.path())
+            .env(FIXTURE_ENV, "1")
+            .env(DUMMY_ENV, "fixture-secret")
+            .status()
+            .expect("launch fixture test process");
+        assert!(status.success(), "fixture test process should pass");
     }
 
     #[test]
     fn dropping_reaper_joins_worker_until_deferred_child_is_reaped() {
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let release = fixture.path().join("release");
         let reaper = ProcessReaper::new().expect("create process reaper");
-        let child = Command::new("/bin/sh")
-            .args(["-c", "sleep 0.2; exit 0"])
-            .spawn()
-            .expect("deferred child should spawn");
+        let child = spawn_release_gated_child(&release);
         let pid = child.id();
         reaper.defer(child);
-        let start = Instant::now();
-        drop(reaper);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            drop(reaper);
+            let _ = done_tx.send(());
+        });
+        thread::sleep(Duration::from_millis(50));
         assert!(
-            start.elapsed() >= Duration::from_millis(100),
-            "shutdown should join the reaper until the deferred child exits"
+            done_rx.try_recv().is_err(),
+            "shutdown should wait while the deferred child is held"
         );
+        assert!(
+            matches!(process_status(pid), Ok(ProcessStatus::Running)),
+            "child should stay pending while release is held"
+        );
+        std::fs::write(&release, b"release").expect("release deferred child");
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown should join the reaper until the released child exits");
+        handle.join().expect("reaper drop thread should not panic");
         assert!(
             matches!(process_status(pid), Ok(ProcessStatus::Missing)),
             "deferred child should already be reaped when shutdown returns"

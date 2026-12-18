@@ -41,7 +41,14 @@ canonical root (e.g. `../../../etc/passwd`) or a symlink pointing outside root.
 - `create` claims the workspace leaf atomically with `create_dir`; `remove`
   and `run_hook` verify containment before acting.
 
-**Residual risk:** None identified for baseline path construction.
+**Residual risk:** Containment checks and pathname operations are separate and
+are not bound to an open directory handle, so a TOCTOU race is possible if an
+untrusted process can replace the stored canonical root, an ancestor, or a
+workspace leaf between check and use. The baseline trust boundary requires
+deployed workers to run without write access to the workspace root and its
+ancestors. Path construction itself prevents `..` and separator injection;
+binding operations to directory handles would require OS support outside the
+safe baseline API and dependencies.
 
 ### T2 — Credential leakage into child process environment
 
@@ -92,42 +99,73 @@ starving the scheduler.
   `ProcessGroupCleanupFailed` with both causes. A hook leader may already have
   exited, including successfully, before cleanup fails, so callers must not
   treat that error as proof the hook had no effect or blindly replay it.
+  Cleanup signals the whole process group before returning, including after a
+  successful leader exit; an integration that needs same-group background work
+  to finish must join it within the hook or transfer ownership to a separately
+  managed service.
 - `CodexRunner` supervises child stdin/stdout over local sockets with bounded
   read/write timeouts and a shared shutdown flag, so cleanup can interrupt
   blocked I/O workers and join them even if a process outside the group still
   holds a socket open. It applies a bounded reader queue, maximum inbound line
-  length, cumulative per-turn transcript byte budget, and monotonic deadlines
-  on every send, receive, startup, and turn operation; EOF diagnosis grace is
-  capped by the caller's remaining deadline. A matching turn completion is
-  authoritative and returned even if retaining it crosses the transcript
-  budget, so retained transcript memory stays bounded by the budget plus that
-  completion message. A standalone `receive` timeout leaves the session
-  running so a caller can poll again for a late reply; startup and turn
-  deadlines, cancellation, protocol errors, and malformed or closed transports
-  terminate the child process group. Cleanup reports typed `CleanupFailed`
-  errors when a group signal or bounded leader reap fails and retains them
-  across repeated cancellation; a leader that outlives the reap deadline is
-  transferred to the shared reaper instead of being dropped. Startup
-  worker-spawn failures whose cleanup fails also surface as `CleanupFailed`.
-  `kill` helpers are selected only from absolute system paths with cleared
-  environments and bounded timeouts and diagnostic reads; a helper that
-  outlives its reap window is likewise transferred to the shared reaper.
+  length, cumulative per-turn transcript byte budget for non-completion
+  messages, and monotonic deadlines on every send, receive, startup, and turn
+  operation; EOF diagnosis grace is capped by the caller's remaining deadline.
+  Non-completion messages that exceed the transcript budget are omitted from
+  the retained transcript without stopping the session. A matching turn
+  completion is authoritative and always returned, even if retaining it
+  crosses the budget, so retained transcript memory stays bounded by the
+  budget plus that completion message. A standalone `receive` timeout leaves
+  the session running so a caller can poll again for a late reply; startup and
+  turn deadlines, cancellation (including an independent shared flag checked
+  during an active turn), protocol errors, and malformed or closed transports
+  terminate the child process group. Executable paths and relative `PATH`
+  entries are resolved against the caller's host working directory before the
+  child changes into the workspace, and only the pinned absolute program is
+  launched, so task workspace contents cannot redirect which binary runs.
+  Cleanup reports typed `CleanupFailed` errors when a group signal or bounded
+  leader reap fails and retains them across repeated cancellation; a leader
+  that outlives the reap deadline is transferred to the shared reaper instead
+  of being dropped. Startup worker-spawn failures whose cleanup fails also
+  surface as `CleanupFailed`. `kill` helpers are selected only from absolute
+  system paths with cleared environments and bounded timeouts and diagnostic
+  reads; a helper that outlives its reap window is likewise transferred to the
+  shared reaper.
 - `ProcessSupervisor` owns the reaper shared by `CodexRunner` and
-  `WorkspaceManager`. Failed startup and component teardown drop only their
-  borrowed reaper handle, so they return after bounded foreground cleanup while
-  the supervisor keeps reaping abandoned helpers and leaders after exit.
-  Dropping the final supervisor handle joins the worker after tracked children
-  exit and does not detach it. Stderr is discarded so it cannot fill a pipe.
+  `WorkspaceManager`; a supervisor must outlive every component that borrows
+  its reaper handle. While the supervisor remains alive, failed startup and
+  component teardown drop only their borrowed reaper handle, so they return
+  after bounded foreground cleanup while the supervisor keeps reaping
+  abandoned helpers and leaders after exit. If the supervisor is dropped first,
+  dropping a remaining component drops the last reaper handle, which may join
+  the worker and wait for deferred children. Dropping the last reaper
+  handle—not necessarily the last supervisor handle—marks shutdown, keeps
+  reaping every deferred child until it exits, and joins the worker instead of
+  detaching it. The deferred-child queue is not capacity-bounded: repeated
+  cleanup timeouts can accumulate pending live children if the host keeps
+  admitting replacements, and final shutdown waits until all of them exit.
+  Callers must limit process admission. Stderr is discarded so it cannot fill
+  a pipe.
 - `RetryPolicy.max_retries` bounds retry attempts; terminal state prevents
   unbounded retries.
-- No unbounded queues or detached workers (per Rust Engineering Standard).
+- Scheduler, reader, and transcript-retention queues are bounded; the
+  deferred-child cleanup queue is not capacity-bounded (see above and Residual
+  risk), and no worker is detached because the last reaper handle joins it
+  (per Rust Engineering Standard).
 
 **Residual risk:** Per-task memory limits not enforced at OS level; future
 cgroups/ulimit integration may be needed. Process-group signaling only reaches
 processes that remain in the child's group; a process that creates a new
 session or process group can escape termination (cleanup still reports success
 for the group it could signal, bounds shutdown of I/O workers, and does not
-claim the escaped process exited).
+claim the escaped process exited). The shared deferred-child cleanup queue is
+not capacity-bounded: repeated cleanup attempts that leave children alive can
+accumulate deferred children beyond active-work limits if replacements keep
+being admitted, increasing resource use and delaying final shutdown until
+every deferred child exits. Callers must bound process admission; enforcing a
+hard bound would require reserving capacity before spawning processes that may
+need deferral. Hooks that leave same-group background work running after the
+leader exits, including success, have that work killed by cleanup before
+returning and must join it in the hook or use a separately managed service.
 
 ### T4 — Unsafe code / FFI vulnerabilities
 
@@ -187,9 +225,12 @@ task execution.
 ## Security Properties (Baseline)
 
 1. **Workspace containment:** No workspace path escapes the canonical root;
-   symlinks are rejected.
+   symlinks are rejected, provided deployed workers cannot write to the root
+   or its ancestors (see T1 residual risk).
 2. **Secret isolation:** No tracker credentials reach child processes or logs.
-3. **Bounded concurrency:** Slot count is fixed; no unbounded queues.
+3. **Bounded concurrency:** Slot count is fixed; scheduler, reader, and
+   transcript-retention queues are bounded. The deferred-child cleanup queue is
+   not capacity-bounded and requires caller admission limits (see T3).
 4. **Bounded retries:** Max retries enforced; terminal state prevents loops.
 5. **Safe Rust:** `#![forbid(unsafe_code)]`; no first-party unsafe code.
 6. **Deterministic cleanup:** Child process groups are signaled before leader

@@ -218,8 +218,13 @@ pub struct WorkspaceManager {
 impl WorkspaceManager {
     /// Creates a new manager for `root`. The root must exist and be a
     /// directory; it is canonicalized immediately. Deferred hook cleanup is
-    /// owned by `supervisor`, which must remain alive for the manager's
-    /// lifetime so dropping the manager does not join the shared reaper.
+    /// owned by `supervisor`, which must outlive the manager: while it remains
+    /// alive, dropping the manager only drops its borrowed reaper handle. If
+    /// `supervisor` was already dropped, dropping the manager drops the last
+    /// reaper handle and may join the worker while deferred hook children
+    /// finish. Deployments must also ensure untrusted workers cannot modify
+    /// the canonical root or its ancestors; containment checks and pathname
+    /// operations are not bound to an open directory handle.
     pub fn new(root: &Path, supervisor: &ProcessSupervisor) -> Result<Self, WorkspaceError> {
         let canonical = root
             .canonicalize()
@@ -317,7 +322,11 @@ impl WorkspaceManager {
     /// perform shell interpolation. The hook runs in its own process group
     /// with a sanitized environment. The whole group is signaled before the
     /// leader is reaped on completion, timeout, cancellation, or error;
-    /// cleanup failures are reported rather than ignored.
+    /// cleanup failures are reported rather than ignored. A hook that returns
+    /// successfully while leaving background work in the same process group
+    /// will have that work terminated before this function returns; an
+    /// integration that needs background work to finish must join it inside
+    /// the hook or transfer ownership to a separately managed service.
     pub fn run_hook(
         &self,
         id: WorkspaceId,
@@ -332,7 +341,8 @@ impl WorkspaceManager {
     /// `cancel` before spawning and between bounded polling intervals.
     /// Cancellation terminates the hook's process group and returns
     /// [`WorkspaceError::HookCancelled`]; an already-set flag avoids starting
-    /// the hook at all.
+    /// the hook at all. The same group-lifetime policy applies: background
+    /// work left in the hook's process group is terminated before returning.
     pub fn run_hook_cancellable(
         &self,
         id: WorkspaceId,
@@ -966,36 +976,58 @@ exit 0
 
     #[test]
     fn dropping_manager_keeps_supervisor_reaper_alive() {
+        let fixture = tempfile::tempdir().expect("temp fixture");
+        let release = fixture.path().join("release");
         let supervisor = ProcessSupervisor::new().expect("create supervisor");
-        let root = temp_root().join("manager-reaper-lifetime");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
+        let manager = WorkspaceManager::new(fixture.path(), &supervisor).unwrap();
         let child = Command::new("/bin/sh")
-            .args(["-c", "sleep 0.4; exit 0"])
+            .args([
+                "-c",
+                "while [ ! -e \"$1\" ]; do sleep 0.01; done",
+                "sh",
+                release.to_str().expect("release path should be UTF-8"),
+            ])
             .spawn()
-            .expect("deferred child should spawn");
+            .expect("release-gated child should spawn");
         let pid = child.id();
         supervisor.reaper().defer(child);
-        let start = Instant::now();
-        drop(manager);
-        assert!(
-            start.elapsed() < Duration::from_millis(150),
-            "dropping a manager must not join the shared worker"
-        );
+
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let manager_drop = thread::spawn(move || {
+            drop(manager);
+            let _ = dropped_tx.send(());
+        });
+        dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dropping a manager must not join the shared reaper while child is held");
+        manager_drop
+            .join()
+            .expect("manager drop thread should not panic");
         assert!(
             matches!(
                 crate::process::process_status(pid),
-                Ok(crate::process::ProcessStatus::Running | crate::process::ProcessStatus::Exited)
+                Ok(crate::process::ProcessStatus::Running)
             ),
-            "deferred child should remain tracked while the supervisor survives"
+            "deferred child should remain held while the supervisor survives"
         );
-        let shutdown_start = Instant::now();
-        drop(supervisor);
+
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            drop(supervisor);
+            let _ = shutdown_tx.send(());
+        });
+        thread::sleep(Duration::from_millis(50));
         assert!(
-            shutdown_start.elapsed() >= Duration::from_millis(150),
-            "supervisor shutdown should join until deferred children exit"
+            shutdown_rx.try_recv().is_err(),
+            "supervisor shutdown should wait for the held child"
         );
+        fs::write(&release, b"release").expect("release deferred child");
+        shutdown_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("supervisor shutdown should return after reaping the deferred child");
+        shutdown
+            .join()
+            .expect("supervisor drop thread should not panic");
         assert!(
             matches!(
                 crate::process::process_status(pid),
@@ -1003,7 +1035,6 @@ exit 0
             ),
             "deferred child should be reaped before supervisor shutdown returns"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -68,25 +68,40 @@ metrics_enabled = false"#,
         config_elapsed / 1000
     );
 
-    // 3. Workspace create + remove latency
+    // 3. Workspace create + remove latency (validation checks are untimed)
     let ws_root = temp_dir.join("workspaces");
     fs::create_dir_all(&ws_root).unwrap();
     let supervisor = ProcessSupervisor::new().unwrap();
     let manager = WorkspaceManager::new(&ws_root, &supervisor).unwrap();
+    let workspace_ids: Vec<WorkspaceId> = (0..1000).map(WorkspaceId::new).collect();
 
-    let start = Instant::now();
-    for i in 0..1000 {
-        let id = WorkspaceId::new(i);
-        let dir = manager.create(id).unwrap();
-        assert!(dir.exists());
+    let create_start = Instant::now();
+    let created: Vec<_> = workspace_ids
+        .iter()
+        .map(|&id| manager.create(id).unwrap())
+        .collect();
+    let create_elapsed = create_start.elapsed();
+    assert!(
+        created.iter().all(|dir| dir.exists()),
+        "every created workspace should exist"
+    );
+
+    let remove_start = Instant::now();
+    for &id in &workspace_ids {
         manager.remove(id).unwrap();
-        assert!(!dir.exists());
     }
-    let workspace_elapsed = start.elapsed();
+    let remove_elapsed = remove_start.elapsed();
+    assert!(
+        created.iter().all(|dir| !dir.exists()),
+        "every workspace should be removed"
+    );
+    let workspace_elapsed = create_elapsed + remove_elapsed;
     println!(
-        "workspace_latency: 1000 create/remove cycles in {:?} ({:?} per op)",
+        "workspace_latency: 1000 create/remove cycles in {:?} (create {:?}, remove {:?}, {:?} per op)",
         workspace_elapsed,
-        workspace_elapsed / 1000
+        create_elapsed,
+        remove_elapsed,
+        workspace_elapsed / workspace_ids.len() as u32
     );
 
     // 4. Concurrency slot accounting

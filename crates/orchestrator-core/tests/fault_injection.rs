@@ -121,41 +121,42 @@ fn reconcile_detects_leaked_slot() {
 #[test]
 fn workspace_symlink_rejected_under_root() {
     let supervisor = ProcessSupervisor::new().unwrap();
-    let root = std::env::temp_dir().join(format!("orc-fault-test-{}", std::process::id()));
+    let fixture = tempfile::tempdir().expect("temp fixture");
+    let root = fixture.path().join("root");
     fs::create_dir_all(&root).unwrap();
-    let _manager = WorkspaceManager::new(&root, &supervisor).unwrap();
+    let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
-    let target = std::env::temp_dir().join(format!("orc-fault-target-{}", std::process::id()));
+    let target = fixture.path().join("target");
     fs::create_dir_all(&target).unwrap();
 
     let link = root.join("evil_link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
     assert!(orchestrator_core::workspace::has_symlink_in_path(
-        &root, &link
+        manager.root(),
+        &link
     ));
 
     // Creating a workspace whose directory name matches the symlink should
     // detect the symlink component.
     // Since workspace_dir = root.join(id_string), we test via the link path
     // directly.
-    let id = WorkspaceManager::new(&root, &supervisor)
-        .unwrap()
-        .workspace_dir(orchestrator_core::workspace::WorkspaceId::new(1));
-    assert!(id.starts_with(&root));
+    let id = manager.workspace_dir(orchestrator_core::workspace::WorkspaceId::new(1));
+    assert!(id.starts_with(manager.root()));
 }
 
 #[test]
 fn path_traversal_contained_by_construction() {
     let supervisor = ProcessSupervisor::new().unwrap();
-    let root = std::env::temp_dir().join(format!("orc-fault-test-{}", std::process::id()));
+    let fixture = tempfile::tempdir().expect("temp fixture");
+    let root = fixture.path().join("root");
     fs::create_dir_all(&root).unwrap();
     let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
     // workspace_dir is always root.join(decimal_id) — cannot escape root.
     let id = orchestrator_core::workspace::WorkspaceId::new(42);
     let dir = manager.workspace_dir(id);
-    assert!(dir.starts_with(&root));
+    assert!(dir.starts_with(manager.root()));
     assert!(!dir.to_string_lossy().contains(".."));
 }
 
@@ -176,7 +177,8 @@ fn secret_keys_detected_and_allowed_keys_pass() {
 #[test]
 fn timeout_detected_for_long_running_hook() {
     let supervisor = ProcessSupervisor::new().unwrap();
-    let root = std::env::temp_dir().join(format!("orc-fault-test-{}", std::process::id()));
+    let fixture = tempfile::tempdir().expect("temp fixture");
+    let root = fixture.path().join("root");
     fs::create_dir_all(&root).unwrap();
     let manager = WorkspaceManager::new(&root, &supervisor).unwrap();
 
@@ -268,9 +270,8 @@ fn thread_and_turn_ids_unique() {
 
 #[test]
 fn loader_rejects_invalid_toml() {
-    let temp = std::env::temp_dir().join(format!("orc-fault-test-{}", std::process::id()));
-    fs::create_dir_all(&temp).unwrap();
-    let path = temp.join("bad.toml");
+    let fixture = tempfile::tempdir().expect("temp fixture");
+    let path = fixture.path().join("bad.toml");
     fs::write(&path, "not valid toml [[[").unwrap();
 
     let loader = ConfigLoader::new().with_path(&path);

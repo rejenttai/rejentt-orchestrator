@@ -178,13 +178,11 @@ impl ProcessSupervisor {
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);
         loop {
-            if let Some(cf) = cancel_flag {
-                if cf.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(WorkspaceCleanupError::UnresolvablePath {
-                        path: workspace.to_path_buf(),
-                        source: "wait cancelled".to_string(),
-                    });
-                }
+            if cancel_flag.is_some_and(|cf| cf.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(WorkspaceCleanupError::UnresolvablePath {
+                    path: workspace.to_path_buf(),
+                    source: "wait cancelled".to_string(),
+                });
             }
             if !self.reaper.is_key_cleanup_pending(&key) {
                 return Ok(true);

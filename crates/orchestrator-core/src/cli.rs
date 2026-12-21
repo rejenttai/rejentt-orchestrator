@@ -179,28 +179,38 @@ impl CliApp {
         }
 
         let mut verbose = false;
-        let mut config_path = None;
+        let mut config_path: Option<String> = None;
+        let mut no_config = false;
         let mut command_name: Option<&str> = None;
         let mut goal: Option<String> = None;
         let mut max_actions: Option<u64> = None;
         let mut i = 1;
 
         while i < argv.len() {
-            match argv[i].as_str() {
+            let token = argv[i].as_str();
+            match token {
                 "--verbose" | "-v" => {
                     verbose = true;
                 }
                 "--config" | "-c" => {
-                    i += 1;
-                    if i >= argv.len() {
+                    if no_config || config_path.is_some() {
                         return Err(CliError::InvalidArguments {
-                            message: "--config requires a value".to_string(),
+                            message: "--config cannot be combined with --no-config or repeated"
+                                .to_string(),
                         });
                     }
-                    config_path = Some(argv[i].clone());
+                    let value = Self::option_value(argv, i, token)?;
+                    config_path = Some(value.to_string());
+                    i += 1;
                 }
                 "--no-config" => {
-                    config_path = None;
+                    if config_path.is_some() || no_config {
+                        return Err(CliError::InvalidArguments {
+                            message: "--no-config cannot be combined with --config or repeated"
+                                .to_string(),
+                        });
+                    }
+                    no_config = true;
                 }
                 "task" => {
                     Self::set_command(&mut command_name, "task")?;
@@ -217,13 +227,14 @@ impl CliApp {
                             message: "--goal is only valid for the task command".to_string(),
                         });
                     }
-                    i += 1;
-                    if i >= argv.len() {
+                    if goal.is_some() {
                         return Err(CliError::InvalidArguments {
-                            message: "--goal requires a value".to_string(),
+                            message: "--goal may only be provided once".to_string(),
                         });
                     }
-                    goal = Some(argv[i].clone());
+                    let value = Self::option_value(argv, i, token)?;
+                    goal = Some(value.to_string());
+                    i += 1;
                 }
                 "--max-actions" => {
                     if command_name != Some("task") {
@@ -231,20 +242,24 @@ impl CliApp {
                             message: "--max-actions is only valid for the task command".to_string(),
                         });
                     }
-                    i += 1;
-                    if i >= argv.len() {
+                    if max_actions.is_some() {
                         return Err(CliError::InvalidArguments {
-                            message: "--max-actions requires a value".to_string(),
+                            message: "--max-actions may only be provided once".to_string(),
                         });
                     }
-                    max_actions =
-                        Some(
-                            argv[i]
-                                .parse::<u64>()
-                                .map_err(|_| CliError::InvalidArguments {
-                                    message: "--max-actions must be a number".to_string(),
-                                })?,
-                        );
+                    let value = Self::option_value(argv, i, token)?;
+                    let parsed = value
+                        .parse::<u64>()
+                        .map_err(|_| CliError::InvalidArguments {
+                            message: "--max-actions must be a number".to_string(),
+                        })?;
+                    if parsed == 0 {
+                        return Err(CliError::InvalidArguments {
+                            message: "--max-actions must be at least 1".to_string(),
+                        });
+                    }
+                    max_actions = Some(parsed);
+                    i += 1;
                 }
                 other => {
                     return Err(CliError::InvalidArguments {
@@ -281,6 +296,26 @@ impl CliApp {
         })
     }
 
+    /// Returns the value following an option token, rejecting missing values
+    /// and values that look like another option.
+    fn option_value<'a>(
+        argv: &'a [String],
+        index: usize,
+        option: &str,
+    ) -> Result<&'a str, CliError> {
+        let Some(value) = argv.get(index + 1) else {
+            return Err(CliError::InvalidArguments {
+                message: format!("{option} requires a value"),
+            });
+        };
+        if value.is_empty() || value.starts_with('-') {
+            return Err(CliError::InvalidArguments {
+                message: format!("{option} requires a value"),
+            });
+        }
+        Ok(value.as_str())
+    }
+
     /// Records a subcommand name, rejecting duplicate or conflicting commands.
     fn set_command<'a>(slot: &mut Option<&'a str>, name: &'a str) -> Result<(), CliError> {
         if slot.is_some() {
@@ -293,20 +328,24 @@ impl CliApp {
     }
 
     /// Runs the CLI application and returns an exit code.
+    ///
+    /// Actions are counted only after shutdown, goal, and budget validation
+    /// pass; invalid invocations record an error without counting an action.
     pub fn run(&mut self) -> ExitCodeKind {
+        if self.shutdown_requested {
+            return ExitCodeKind::Shutdown;
+        }
         match &self.args.command {
-            Command::Task {
-                goal,
-                max_actions: _,
-            } => {
-                self.accounting.execute_action();
+            Command::Task { goal, max_actions } => {
                 if goal.is_empty() {
                     self.accounting.record_error();
                     return ExitCodeKind::UsageError;
                 }
-                if self.shutdown_requested {
-                    return ExitCodeKind::Shutdown;
+                if *max_actions == 0 {
+                    self.accounting.record_error();
+                    return ExitCodeKind::UsageError;
                 }
+                self.accounting.execute_action();
                 ExitCodeKind::Success
             }
             Command::Models => {
@@ -407,6 +446,117 @@ mod tests {
     fn parse_unknown_command_errors() {
         let result = CliApp::parse_args(&["rejentt".to_string(), "frobnicate".to_string()]);
         assert!(matches!(result, Err(CliError::InvalidArguments { .. })));
+    }
+
+    #[test]
+    fn parse_task_with_explicit_action_limit() {
+        let args = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "task".to_string(),
+            "--goal".to_string(),
+            "ok".to_string(),
+            "--verbose".to_string(),
+            "--max-actions".to_string(),
+            "3".to_string(),
+        ])
+        .unwrap();
+        assert!(args.verbose);
+        match args.command {
+            Command::Task { goal, max_actions } => {
+                assert_eq!(goal, "ok");
+                assert_eq!(max_actions, 3);
+            }
+            _ => panic!("expected Task command"),
+        }
+    }
+
+    #[test]
+    fn parse_rejects_unknown_task_option() {
+        let result = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "task".to_string(),
+            "--goal".to_string(),
+            "ok".to_string(),
+            "--typo".to_string(),
+        ]);
+        assert!(matches!(result, Err(CliError::InvalidArguments { .. })));
+    }
+
+    #[test]
+    fn parse_rejects_missing_option_value() {
+        for argv in [
+            vec!["rejentt", "task", "--goal"],
+            vec!["rejentt", "task", "--goal", "--max-actions", "5"],
+            vec!["rejentt", "task", "--goal", "ok", "--config"],
+            vec!["rejentt", "task", "--goal", "ok", "--config", "--verbose"],
+        ] {
+            let args: Vec<String> = argv.into_iter().map(str::to_string).collect();
+            let result = CliApp::parse_args(&args);
+            assert!(
+                matches!(result, Err(CliError::InvalidArguments { .. })),
+                "expected invalid arguments for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_multiple_subcommands() {
+        for argv in [
+            vec!["rejentt", "models", "version"],
+            vec!["rejentt", "task", "--goal", "ok", "models"],
+        ] {
+            let args: Vec<String> = argv.into_iter().map(str::to_string).collect();
+            let result = CliApp::parse_args(&args);
+            assert!(
+                matches!(result, Err(CliError::InvalidArguments { .. })),
+                "expected invalid arguments for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_zero_max_actions() {
+        let result = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "task".to_string(),
+            "--goal".to_string(),
+            "ok".to_string(),
+            "--max-actions".to_string(),
+            "0".to_string(),
+        ]);
+        assert!(matches!(result, Err(CliError::InvalidArguments { .. })));
+    }
+
+    #[test]
+    fn run_invalid_task_does_not_count_action() {
+        let mut app = CliApp::new(CliArgs {
+            command: Command::Task {
+                goal: "".to_string(),
+                max_actions: 5,
+            },
+            verbose: false,
+            config_path: None,
+        });
+        let code = app.run();
+        assert_eq!(code, ExitCodeKind::UsageError);
+        assert_eq!(app.accounting().errors, 1);
+        assert_eq!(app.accounting().actions_executed, 0);
+    }
+
+    #[test]
+    fn run_shutdown_does_not_count_action() {
+        let mut app = CliApp::new(CliArgs {
+            command: Command::Task {
+                goal: "do something".to_string(),
+                max_actions: 5,
+            },
+            verbose: false,
+            config_path: None,
+        });
+        app.request_shutdown();
+        let code = app.run();
+        assert_eq!(code, ExitCodeKind::Shutdown);
+        assert_eq!(app.accounting().actions_executed, 0);
     }
 
     #[test]

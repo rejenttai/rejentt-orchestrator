@@ -108,7 +108,7 @@ pub struct WorkspaceConfig {
 }
 
 /// Tracker adapter configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TrackerConfig {
     /// Whether tracker integration is enabled.
     #[serde(default)]
@@ -130,7 +130,7 @@ pub struct ObservabilityConfig {
 }
 
 /// Top-level orchestrator configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OrchestratorConfig {
     /// Scheduler settings.
     #[serde(default)]
@@ -184,31 +184,11 @@ impl Default for WorkspaceConfig {
     }
 }
 
-impl Default for TrackerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            base_url: None,
-        }
-    }
-}
-
 impl Default for ObservabilityConfig {
     fn default() -> Self {
         Self {
             log_level: default_log_level(),
             metrics_enabled: false,
-        }
-    }
-}
-
-impl Default for OrchestratorConfig {
-    fn default() -> Self {
-        Self {
-            scheduler: SchedulerConfig::default(),
-            workspace: WorkspaceConfig::default(),
-            tracker: TrackerConfig::default(),
-            observability: ObservabilityConfig::default(),
         }
     }
 }
@@ -444,10 +424,7 @@ pub fn normalize_path(input: &str) -> Result<PathBuf, ConfigError> {
 mod tests {
     use super::*;
     use std::fs;
-
-    fn temp_dir() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("orc-config-test-{}", std::process::id()))
-    }
+    use tempfile::tempdir;
 
     #[test]
     fn default_config_is_valid() {
@@ -505,24 +482,23 @@ mod tests {
 
     #[test]
     fn loader_applies_documented_defaults_for_omitted_sections() {
-        let dir = temp_dir().join("omitted");
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tempdir().expect("create temp dir");
 
-        let empty_path = dir.join("empty.toml");
+        let empty_path = dir.path().join("empty.toml");
         fs::write(&empty_path, "").unwrap();
         let loaded = ConfigLoader::new()
             .with_path(&empty_path)
             .load()
             .expect("empty config should use defaults");
         assert_eq!(loaded.config.scheduler, SchedulerConfig::default());
-        assert_eq!(loaded.config.workspace.isolate_per_issue, true);
+        assert!(loaded.config.workspace.isolate_per_issue);
         assert_eq!(loaded.config.observability.log_level, "info");
         assert_eq!(
             loaded.config.workspace.root,
             normalize_path("./workspaces").unwrap()
         );
 
-        let partial_path = dir.join("partial.toml");
+        let partial_path = dir.path().join("partial.toml");
         fs::write(
             &partial_path,
             "[scheduler]\nmax_concurrent_tasks = 4\n[workspace]\nroot = \"relative/ws\"\n",
@@ -543,6 +519,24 @@ mod tests {
     }
 
     #[test]
+    fn loader_preserves_explicit_false_and_other_overrides() {
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("override.toml");
+        fs::write(
+            &path,
+            "[workspace]\nroot = \"/tmp/orc-override\"\nisolate_per_issue = false\n[observability]\nlog_level = \"debug\"\n",
+        )
+        .unwrap();
+        let loaded = ConfigLoader::new()
+            .with_path(&path)
+            .load()
+            .expect("explicit overrides should load");
+        assert!(!loaded.config.workspace.isolate_per_issue);
+        assert_eq!(loaded.config.observability.log_level, "debug");
+        assert_eq!(loaded.config.scheduler, SchedulerConfig::default());
+    }
+
+    #[test]
     fn loader_expands_and_normalizes_workspace_root() {
         let var = if std::env::var("HOME").is_ok() {
             "HOME"
@@ -550,9 +544,8 @@ mod tests {
             "PATH"
         };
         let value = std::env::var(var).expect("environment variable should exist");
-        let dir = temp_dir().join("expand-root");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("config.toml");
         fs::write(
             &path,
             format!("[workspace]\nroot = \"${{{var}}}/orc-expanded-root\"\n"),
@@ -572,9 +565,8 @@ mod tests {
 
     #[test]
     fn loader_rejects_undefined_env_var_in_root() {
-        let dir = temp_dir().join("undefined-root");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("config.toml");
         fs::write(
             &path,
             "[workspace]\nroot = \"${__ORC_UNDEFINED_CONFIG_VAR__}/ws\"\n",
@@ -587,12 +579,11 @@ mod tests {
 
     #[test]
     fn loader_does_not_fall_back_on_inaccessible_candidate() {
-        let dir = temp_dir().join("inaccessible");
-        fs::create_dir_all(&dir).unwrap();
-        let blocker = dir.join("blocker");
+        let dir = tempdir().expect("create temp dir");
+        let blocker = dir.path().join("blocker");
         fs::write(&blocker, "not a directory").unwrap();
         let higher_priority = blocker.join("config.toml");
-        let lower_priority = dir.join("low.toml");
+        let lower_priority = dir.path().join("low.toml");
         fs::write(&lower_priority, valid_toml()).unwrap();
 
         let loader = ConfigLoader::new()
@@ -619,10 +610,9 @@ metrics_enabled = false"#
 
     #[test]
     fn loader_uses_first_existing_path() {
-        let dir = temp_dir();
-        fs::create_dir_all(&dir).unwrap();
-        let path1 = dir.join("nonexistent.toml");
-        let path2 = dir.join("config.toml");
+        let dir = tempdir().expect("create temp dir");
+        let path1 = dir.path().join("nonexistent.toml");
+        let path2 = dir.path().join("config.toml");
         fs::write(&path2, valid_toml()).unwrap();
 
         let loader = ConfigLoader::new().with_path(&path1).with_path(&path2);
@@ -633,9 +623,8 @@ metrics_enabled = false"#
 
     #[test]
     fn loader_invalid_toml_returns_parse_error() {
-        let dir = temp_dir();
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("bad.toml");
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("bad.toml");
         fs::write(&path, "not valid toml [[[").unwrap();
 
         let loader = ConfigLoader::new().with_path(&path);
@@ -645,9 +634,8 @@ metrics_enabled = false"#
 
     #[test]
     fn loader_validation_error_returns_typed_error() {
-        let dir = temp_dir();
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("invalid.toml");
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("invalid.toml");
         fs::write(
             &path,
             "[scheduler]\nmax_concurrent_tasks = 0\ndefault_timeout_seconds = 60\n",
@@ -705,9 +693,8 @@ metrics_enabled = false"#
 
     #[test]
     fn reload_preserves_last_good_on_failure() {
-        let dir = temp_dir().join("reload-failure");
-        fs::create_dir_all(&dir).unwrap();
-        let good_path = dir.join("good.toml");
+        let dir = tempdir().expect("create temp dir");
+        let good_path = dir.path().join("good.toml");
         fs::write(&good_path, valid_toml()).unwrap();
 
         let mut loader = ConfigLoader::new().with_path(&good_path);
@@ -727,9 +714,8 @@ metrics_enabled = false"#
 
     #[test]
     fn reload_preserves_last_good_when_source_disappears() {
-        let dir = temp_dir().join("reload-missing");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("config.toml");
         fs::write(&path, valid_toml()).unwrap();
 
         let mut loader = ConfigLoader::new().with_path(&path);

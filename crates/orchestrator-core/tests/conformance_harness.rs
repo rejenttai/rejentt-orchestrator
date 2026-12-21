@@ -6,6 +6,8 @@
 //! trace capture, normalization, and comparison utilities.
 //! Safe Rust by default; all external inputs produce typed errors.
 
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;

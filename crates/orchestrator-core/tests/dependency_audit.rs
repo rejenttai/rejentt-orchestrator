@@ -3,6 +3,8 @@
 //! Verifies that dependencies are minimal, reviewed, and free of heavyweight
 //! services not required by the baseline. Safe Rust by default.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashSet;
 
 /// Expected baseline dependencies (runtime).
@@ -31,31 +33,52 @@ fn repo_root() -> String {
     format!("{}/../..", manifest_dir())
 }
 
-/// Parse a simple TOML [dependencies] / [dev-dependencies] section.
-fn parse_dep_section(content: &str, section: &str) -> HashSet<String> {
-    let mut deps = HashSet::new();
-    let mut in_section = false;
+/// Collects dependency package names from one dependency table.
+fn collect_dependency_table(table: &toml::Table, deps: &mut HashSet<String>) {
+    for (key, value) in table {
+        let package = value
+            .as_table()
+            .and_then(|entry| entry.get("package"))
+            .and_then(toml::Value::as_str);
+        deps.insert(package.unwrap_or(key).to_string());
+    }
+}
 
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == format!("[{section}]") {
-            in_section = true;
-            continue;
-        }
-        if in_section {
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                break; // next section
-            }
-            // dependency line: name = "version" or name = { ... }
-            if let Some(name) = trimmed.split('=').next() {
-                let name = name.trim();
-                if !name.is_empty() {
-                    deps.insert(name.to_string());
-                }
+/// Parses a Cargo manifest and collects dependency package names from the
+/// top-level and target-specific `[dependencies]` / `[dev-dependencies]`
+/// tables, including table-form entries and renamed packages.
+fn parse_dep_names(content: &str, section: &str) -> HashSet<String> {
+    let manifest: toml::Table = content.parse().expect("Cargo.toml must be valid TOML");
+    let mut deps = HashSet::new();
+
+    if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
+        collect_dependency_table(table, &mut deps);
+    }
+
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values() {
+            if let Some(table) = target
+                .as_table()
+                .and_then(|target| target.get(section))
+                .and_then(toml::Value::as_table)
+            {
+                collect_dependency_table(table, &mut deps);
             }
         }
     }
+
     deps
+}
+
+/// Returns the dependency names that violate the reviewed allowlist for a
+/// manifest content string.
+fn audit_dependency_names(content: &str, section: &str, allowed: &[&str]) -> Vec<String> {
+    let mut violations: Vec<String> = parse_dep_names(content, section)
+        .into_iter()
+        .filter(|dep| !allowed.contains(&dep.as_str()))
+        .collect();
+    violations.sort();
+    violations
 }
 
 fn read_crate_cargo_toml() -> String {
@@ -66,7 +89,7 @@ fn read_crate_cargo_toml() -> String {
 #[test]
 fn runtime_deps_are_minimal_and_reviewed() {
     let content = read_crate_cargo_toml();
-    let deps = parse_dep_section(&content, "dependencies");
+    let deps = parse_dep_names(&content, "dependencies");
 
     // No forbidden heavyweight services in baseline.
     for dep in &deps {
@@ -88,7 +111,7 @@ fn runtime_deps_are_minimal_and_reviewed() {
 #[test]
 fn dev_deps_are_tests_only() {
     let content = read_crate_cargo_toml();
-    let deps = parse_dep_section(&content, "dev-dependencies");
+    let deps = parse_dep_names(&content, "dev-dependencies");
 
     for dep in &deps {
         assert!(
@@ -99,14 +122,121 @@ fn dev_deps_are_tests_only() {
 }
 
 #[test]
-fn no_unsafe_code_in_library() {
-    // Verify the crate root forbids unsafe_code by checking source files.
-    let lib_rs = std::fs::read_to_string(format!("{}/src/lib.rs", manifest_dir()))
-        .expect("lib.rs must exist");
-    assert!(
-        lib_rs.contains("#![forbid(unsafe_code)]"),
-        "crate root must forbid unsafe_code"
+fn dependency_parser_handles_comments_inline_tables_and_table_forms() {
+    let manifest = r#"
+[dependencies]
+# commented-out = "0.1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[dependencies.sha2]
+version = "0.10"
+
+[dependencies.renamed]
+package = "uuid"
+version = "1"
+"#;
+    let deps = parse_dep_names(manifest, "dependencies");
+    let expected = HashSet::from([
+        "serde".to_string(),
+        "toml".to_string(),
+        "sha2".to_string(),
+        "uuid".to_string(),
+    ]);
+    assert_eq!(deps, expected);
+
+    let deps_with_comment = parse_dep_names(
+        "[dependencies]\nserde = \"1\"\n# removed = \"1\"\n",
+        "dependencies",
     );
+    assert_eq!(deps_with_comment, HashSet::from(["serde".to_string()]));
+}
+
+#[test]
+fn dependency_parser_includes_target_specific_tables() {
+    let runtime_manifest = r#"
+[dependencies]
+serde = "1"
+
+[target.'cfg(unix)'.dependencies]
+reqwest = "0.12"
+"#;
+    let runtime_deps = parse_dep_names(runtime_manifest, "dependencies");
+    assert!(runtime_deps.contains("reqwest"));
+    assert_eq!(
+        audit_dependency_names(runtime_manifest, "dependencies", BASELINE_DEPS),
+        vec!["reqwest".to_string()]
+    );
+
+    let dev_manifest = r#"
+[dev-dependencies]
+tempfile = "3"
+
+[target."cfg(unix)".dev-dependencies]
+tokio = "1"
+"#;
+    let dev_deps = parse_dep_names(dev_manifest, "dev-dependencies");
+    assert!(dev_deps.contains("tokio"));
+    assert_eq!(
+        audit_dependency_names(dev_manifest, "dev-dependencies", DEV_DEPS),
+        vec!["tokio".to_string()]
+    );
+}
+
+#[test]
+fn dependency_parser_resolves_renamed_packages() {
+    let manifest = r#"
+[dependencies]
+serde_alias = { package = "serde", version = "1" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+http_client = { package = "reqwest", version = "0.12" }
+"#;
+    let deps = parse_dep_names(manifest, "dependencies");
+    assert!(deps.contains("serde"));
+    assert!(deps.contains("reqwest"));
+    assert!(!deps.contains("serde_alias"));
+    assert!(!deps.contains("http_client"));
+    assert_eq!(
+        audit_dependency_names(manifest, "dependencies", BASELINE_DEPS),
+        vec!["reqwest".to_string()]
+    );
+}
+
+#[test]
+fn no_unsafe_code_in_crate_roots() {
+    let root = repo_root();
+    let roots = [
+        format!("{}/crates/orchestrator-core/src/lib.rs", root),
+        format!("{}/crates/orchestrator-core/src/main.rs", root),
+        format!(
+            "{}/crates/orchestrator-core/tests/dependency_audit.rs",
+            root
+        ),
+        format!(
+            "{}/crates/orchestrator-core/tests/conformance_harness.rs",
+            root
+        ),
+        format!("{}/crates/orchestrator-core/tests/fault_injection.rs", root),
+        format!("{}/crates/orchestrator-core/tests/cli_binary.rs", root),
+        format!("{}/benches/startup_bench.rs", root),
+    ];
+
+    for path in roots {
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("failed to read {path}: {error}"));
+        assert!(
+            source.contains("#![forbid(unsafe_code)]"),
+            "{path} must forbid unsafe_code"
+        );
+    }
+
+    let fixture = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/compile-fail/forbid_unsafe_code.rs",
+        root
+    ))
+    .expect("compile-fail fixture must exist");
+    assert!(fixture.contains("unsafe {"));
 }
 
 #[test]

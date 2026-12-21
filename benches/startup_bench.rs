@@ -6,10 +6,12 @@
 //!
 //! Run with: cargo bench --bench startup_bench
 
-use orchestrator_core::config::{ConfigLoader, OrchestratorConfig};
+#![forbid(unsafe_code)]
+
+use orchestrator_core::ProcessSupervisor;
+use orchestrator_core::config::ConfigLoader;
 use orchestrator_core::scheduler::{RetryPolicy, Scheduler, TaskId};
 use orchestrator_core::workspace::{WorkspaceId, WorkspaceManager};
-use orchestrator_core::ProcessSupervisor;
 use std::fs;
 use std::time::Instant;
 

@@ -1,5 +1,7 @@
 //! Smoke tests for the experimental `rejentt` command-line binary.
 
+#![forbid(unsafe_code)]
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 

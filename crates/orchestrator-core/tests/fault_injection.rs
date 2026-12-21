@@ -4,6 +4,8 @@
 //! containment, secret isolation, and timeout detection under fault conditions.
 //! Safe Rust by default; all external inputs produce typed errors.
 
+#![forbid(unsafe_code)]
+
 use orchestrator_core::ProcessSupervisor;
 use orchestrator_core::cli::{CliApp, CliArgs, Command, ExitCodeKind};
 use orchestrator_core::codex_runner::{CodexError, ThreadId, TurnId};

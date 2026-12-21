@@ -21,7 +21,11 @@ pub struct BenchmarkResult {
     pub throughput_ops_per_sec: f64,
     /// Number of operations measured.
     pub operations: u64,
-    /// Error count during benchmark.
+    /// Number of measured operations that returned an error.
+    pub operation_errors: u64,
+    /// Number of measured iterations that exceeded the iteration timeout.
+    pub timeout_errors: u64,
+    /// Total errors during benchmark (`operation_errors + timeout_errors`).
     pub errors: u64,
     /// Custom measurements (name -> value).
     pub measurements: Vec<(String, f64)>,
@@ -37,6 +41,8 @@ impl BenchmarkResult {
             estimated_cost: 0.0,
             throughput_ops_per_sec: 0.0,
             operations,
+            operation_errors: 0,
+            timeout_errors: 0,
             errors: 0,
             measurements: Vec::new(),
         }
@@ -95,42 +101,66 @@ impl BenchmarkHarness {
         Self::default()
     }
 
-    /// Runs a benchmark function F repeatedly and returns the result.
+    /// Runs a fallible benchmark function F repeatedly and returns the result.
     ///
-    /// The function F receives the iteration index and should return the
-    /// result of the operation being benchmarked.
-    pub fn run<F, R>(&self, name: String, mut f: F) -> BenchmarkResult
+    /// The function F receives the iteration index and returns a `Result`
+    /// describing whether the operation succeeded. Both operation errors and
+    /// timeout overruns are counted separately in the returned result.
+    pub fn run<F, T, E>(&self, name: String, mut f: F) -> BenchmarkResult
+    where
+        F: FnMut(u64) -> Result<T, E>,
+    {
+        self.measure(name, |i| f(i).is_ok())
+    }
+
+    /// Runs an infallible benchmark function F repeatedly and returns the
+    /// result.
+    ///
+    /// The function F receives the iteration index and returns the value
+    /// produced by the operation. Timeout overruns are still counted.
+    pub fn run_infallible<F, R>(&self, name: String, mut f: F) -> BenchmarkResult
     where
         F: FnMut(u64) -> R,
+    {
+        self.measure(name, |i| {
+            let _ = f(i);
+            true
+        })
+    }
+
+    fn measure<F>(&self, name: String, mut f: F) -> BenchmarkResult
+    where
+        F: FnMut(u64) -> bool,
     {
         let mut result = BenchmarkResult::new(name, self.measured_iterations);
 
         // Warmup iterations (discarded).
         for i in 0..self.warmup_iterations {
-            let start = Instant::now();
             let _ = f(i);
-            let _ = start.elapsed();
         }
 
         // Measured iterations.
         let mut total_latency = Duration::ZERO;
-        let mut errors = 0u64;
+        let mut operation_errors = 0u64;
+        let mut timeout_errors = 0u64;
         for i in 0..self.measured_iterations {
             let start = Instant::now();
-            let res = f(i);
+            let succeeded = f(i);
             let elapsed = start.elapsed();
             total_latency += elapsed;
 
-            // Check if the result indicates an error (best-effort via Debug).
-            let _ = res;
-
+            if !succeeded {
+                operation_errors += 1;
+            }
             if elapsed > self.iteration_timeout {
-                errors += 1;
+                timeout_errors += 1;
             }
         }
 
         result.latency = total_latency;
-        result.errors = errors;
+        result.operation_errors = operation_errors;
+        result.timeout_errors = timeout_errors;
+        result.errors = operation_errors.saturating_add(timeout_errors);
         result.throughput_ops_per_sec = if total_latency.as_secs_f64() > 0.0 {
             self.measured_iterations as f64 / total_latency.as_secs_f64()
         } else {
@@ -140,8 +170,8 @@ impl BenchmarkHarness {
         result
     }
 
-    /// Runs a benchmark with pre/post hooks for setup/teardown.
-    pub fn run_with_hooks<F, R, Setup, Teardown>(
+    /// Runs a fallible benchmark with pre/post hooks for setup/teardown.
+    pub fn run_with_hooks<F, T, E, Setup, Teardown>(
         &self,
         name: String,
         mut setup: Setup,
@@ -149,7 +179,7 @@ impl BenchmarkHarness {
         mut teardown: Teardown,
     ) -> BenchmarkResult
     where
-        F: FnMut(u64) -> R,
+        F: FnMut(u64) -> Result<T, E>,
         Setup: FnMut(),
         Teardown: FnMut(),
     {
@@ -250,10 +280,37 @@ mod tests {
     #[test]
     fn benchmark_harness_runs() {
         let harness = BenchmarkHarness::new();
-        let result = harness.run("add".to_string(), |i| i + 1);
+        let result = harness.run("add".to_string(), |i| Ok::<u64, ()>(i + 1));
         assert_eq!(result.operations, 100);
+        assert_eq!(result.errors, 0);
         assert!(result.latency > Duration::ZERO);
         assert!(result.throughput_ops_per_sec > 0.0);
+    }
+
+    #[test]
+    fn benchmark_harness_counts_all_operation_errors() {
+        let mut harness = BenchmarkHarness::new();
+        harness.warmup_iterations = 0;
+        harness.measured_iterations = 3;
+        let result = harness.run("failing".to_string(), |_| Err::<(), &str>("boom"));
+        assert_eq!(result.operations, 3);
+        assert_eq!(result.operation_errors, 3);
+        assert_eq!(result.timeout_errors, 0);
+        assert_eq!(result.errors, 3);
+    }
+
+    #[test]
+    fn benchmark_harness_counts_timeout_errors_separately() {
+        let mut harness = BenchmarkHarness::new();
+        harness.warmup_iterations = 0;
+        harness.measured_iterations = 1;
+        harness.iteration_timeout = Duration::ZERO;
+        let result = harness.run_infallible("slow".to_string(), |_| {
+            std::thread::sleep(Duration::from_millis(1));
+        });
+        assert_eq!(result.operation_errors, 0);
+        assert_eq!(result.timeout_errors, 1);
+        assert_eq!(result.errors, 1);
     }
 
     #[test]

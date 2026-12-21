@@ -5,8 +5,8 @@
 //! independent adjudication support. Safe Rust by default; all external
 //! inputs produce typed errors, never panics.
 
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Severity levels for review findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

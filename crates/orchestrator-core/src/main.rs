@@ -7,11 +7,21 @@
 #![deny(missing_docs)]
 
 use orchestrator_core::cli::{CliApp, Command, ExitCodeKind};
+use orchestrator_core::config::ConfigLoader;
 use std::io::{self, BufRead};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().collect();
+    let argv: Vec<String> = match std::env::args_os()
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<String>, _>>()
+    {
+        Ok(argv) => argv,
+        Err(_) => {
+            eprintln!("error: command-line arguments must be valid UTF-8");
+            return ExitCode::from(ExitCodeKind::UsageError as u8);
+        }
+    };
     let args = match CliApp::parse_args(&argv) {
         Ok(args) => args,
         Err(err) => {
@@ -26,6 +36,13 @@ fn main() -> ExitCode {
         return ExitCode::from(ExitCodeKind::Success as u8);
     }
 
+    if let Some(path) = app.args().config_path.as_deref()
+        && let Err(err) = ConfigLoader::new().load_explicit(path)
+    {
+        eprintln!("error: {err}");
+        return ExitCode::from(ExitCodeKind::GeneralError as u8);
+    }
+
     let exit_code = app.run();
     if exit_code != ExitCodeKind::Success {
         eprintln!("Task outcome: failed");
@@ -34,10 +51,6 @@ fn main() -> ExitCode {
 
     match &app.args().command {
         Command::Task { goal, max_actions } => {
-            if *max_actions == 0 {
-                eprintln!("error: --max-actions must be at least 1");
-                return ExitCode::from(ExitCodeKind::UsageError as u8);
-            }
             let stdin = io::stdin();
             let mut reader = stdin.lock();
             let mut completed = false;

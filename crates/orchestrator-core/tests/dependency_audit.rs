@@ -225,10 +225,10 @@ fn no_unsafe_code_in_crate_roots() {
     for path in roots {
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("failed to read {path}: {error}"));
-        assert!(
-            source.contains("#![forbid(unsafe_code)]"),
-            "{path} must forbid unsafe_code"
-        );
+        let has_forbid = source
+            .lines()
+            .any(|line| line.trim() == "#![forbid(unsafe_code)]");
+        assert!(has_forbid, "{path} must forbid unsafe_code");
     }
 
     let fixture = std::fs::read_to_string(format!(

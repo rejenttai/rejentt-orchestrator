@@ -254,7 +254,13 @@ impl ConfigLoader {
     }
 
     /// Applies environment expansion and path normalization, then validates.
-    fn finalize_config(mut config: OrchestratorConfig) -> Result<OrchestratorConfig, ConfigError> {
+    fn finalize_config_with<F>(
+        mut config: OrchestratorConfig,
+        lookup: &F,
+    ) -> Result<OrchestratorConfig, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         config.validate()?;
         let root = config
             .workspace
@@ -264,10 +270,57 @@ impl ConfigLoader {
                 field: "workspace.root".to_string(),
                 reason: "must be valid UTF-8".to_string(),
             })?;
-        let expanded = expand_env_vars(root)?;
+        let expanded = expand_env_vars_with(root, lookup)?;
+        if expanded.is_empty() {
+            return Err(ConfigError::ValidationError {
+                field: "workspace.root".to_string(),
+                reason: "must not be empty after environment expansion".to_string(),
+            });
+        }
         config.workspace.root = normalize_path(&expanded)?;
         config.validate()?;
         Ok(config)
+    }
+
+    fn parse_content<F>(
+        path: &Path,
+        content: &str,
+        lookup: &F,
+    ) -> Result<OrchestratorConfig, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let config: OrchestratorConfig =
+            toml::from_str(content).map_err(|e| ConfigError::ParseError {
+                path: path.to_path_buf(),
+                source: e.to_string(),
+            })?;
+        Self::finalize_config_with(config, lookup)
+    }
+
+    /// Loads configuration from an explicit path, requiring the file to exist.
+    ///
+    /// Unlike [`ConfigLoader::load`], a missing explicit path returns
+    /// [`ConfigError::NotFound`] instead of falling back to defaults.
+    pub fn load_explicit(&self, path: impl Into<PathBuf>) -> Result<LoadedConfig, ConfigError> {
+        let path = path.into();
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                let config =
+                    Self::parse_content(&path, &content, &|name| std::env::var(name).ok())?;
+                Ok(LoadedConfig {
+                    config,
+                    source: Some(path),
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(ConfigError::NotFound { paths: vec![path] })
+            }
+            Err(error) => Err(ConfigError::IoError {
+                path,
+                source: error.to_string(),
+            }),
+        }
     }
 
     /// Loads configuration from the first readable candidate path.
@@ -277,15 +330,17 @@ impl ConfigLoader {
     /// Inaccessible or unreadable candidates produce typed errors instead of
     /// falling back to lower-priority candidates.
     pub fn load(&self) -> Result<LoadedConfig, ConfigError> {
+        self.load_with_lookup(&|name| std::env::var(name).ok())
+    }
+
+    fn load_with_lookup<F>(&self, lookup: &F) -> Result<LoadedConfig, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         for path in &self.candidate_paths {
             match std::fs::read_to_string(path) {
                 Ok(content) => {
-                    let config: OrchestratorConfig =
-                        toml::from_str(&content).map_err(|e| ConfigError::ParseError {
-                            path: path.clone(),
-                            source: e.to_string(),
-                        })?;
-                    let config = Self::finalize_config(config)?;
+                    let config = Self::parse_content(path, &content, lookup)?;
                     return Ok(LoadedConfig {
                         config,
                         source: Some(path.clone()),
@@ -302,7 +357,7 @@ impl ConfigLoader {
         }
 
         // No candidate found: return documented defaults.
-        let config = Self::finalize_config(OrchestratorConfig::documented_default())?;
+        let config = Self::finalize_config_with(OrchestratorConfig::documented_default(), lookup)?;
         Ok(LoadedConfig {
             config,
             source: None,
@@ -334,7 +389,14 @@ impl ConfigLoader {
     /// Reloads configuration. On failure, returns the error and preserves
     /// the last good configuration in `last_good`.
     pub fn reload(&mut self) -> Result<LoadedConfig, ConfigError> {
-        let loaded = self.load()?;
+        self.reload_with_lookup(&|name| std::env::var(name).ok())
+    }
+
+    fn reload_with_lookup<F>(&mut self, lookup: &F) -> Result<LoadedConfig, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let loaded = self.load_with_lookup(lookup)?;
         self.accept_loaded(loaded)
     }
 
@@ -352,6 +414,13 @@ impl ConfigLoader {
 /// Supports ${VAR} and $VAR forms. Undefined variables produce a
 /// ConfigError::UndefinedEnvVar.
 pub fn expand_env_vars(input: &str) -> Result<String, ConfigError> {
+    expand_env_vars_with(input, &|name| std::env::var(name).ok())
+}
+
+fn expand_env_vars_with<F>(input: &str, lookup: &F) -> Result<String, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut result = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
 
@@ -375,9 +444,9 @@ pub fn expand_env_vars(input: &str) -> Result<String, ConfigError> {
             if !closed || var.is_empty() {
                 return Err(ConfigError::UndefinedEnvVar { var });
             }
-            match std::env::var(&var) {
-                Ok(value) => result.push_str(&value),
-                Err(_) => return Err(ConfigError::UndefinedEnvVar { var }),
+            match lookup(&var) {
+                Some(value) => result.push_str(&value),
+                None => return Err(ConfigError::UndefinedEnvVar { var }),
             }
         } else if let Some(c) = chars.peek().copied() {
             if c.is_alphanumeric() || c == '_' {
@@ -390,9 +459,9 @@ pub fn expand_env_vars(input: &str) -> Result<String, ConfigError> {
                         break;
                     }
                 }
-                match std::env::var(&var) {
-                    Ok(value) => result.push_str(&value),
-                    Err(_) => return Err(ConfigError::UndefinedEnvVar { var }),
+                match lookup(&var) {
+                    Some(value) => result.push_str(&value),
+                    None => return Err(ConfigError::UndefinedEnvVar { var }),
                 }
             } else {
                 result.push('$');
@@ -575,6 +644,56 @@ mod tests {
 
         let result = ConfigLoader::new().with_path(&path).load();
         assert!(matches!(result, Err(ConfigError::UndefinedEnvVar { .. })));
+    }
+
+    #[test]
+    fn loader_rejects_empty_expanded_root() {
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[workspace]\nroot = \"${ROOT}\"\n").unwrap();
+
+        let loader = ConfigLoader::new().with_path(&path);
+        let lookup = |name: &str| (name == "ROOT").then(String::new);
+        let result = loader.load_with_lookup(&lookup);
+        assert!(matches!(
+            result,
+            Err(ConfigError::ValidationError { field, .. }) if field == "workspace.root"
+        ));
+    }
+
+    #[test]
+    fn reload_rejects_empty_expanded_root_and_preserves_last_good() {
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, valid_toml()).unwrap();
+
+        let mut loader = ConfigLoader::new().with_path(&path);
+        let lookup = |name: &str| (name == "ROOT").then(String::new);
+        let first = loader
+            .reload_with_lookup(&lookup)
+            .expect("initial config should load");
+        assert_eq!(first.config.scheduler.max_concurrent_tasks, 2);
+
+        fs::write(&path, "[workspace]\nroot = \"${ROOT}\"\n").unwrap();
+        let result = loader.reload_with_lookup(&lookup);
+        assert!(matches!(
+            result,
+            Err(ConfigError::ValidationError { field, .. }) if field == "workspace.root"
+        ));
+        let last_good = loader.last_good_or_default();
+        assert_eq!(last_good.config.scheduler.max_concurrent_tasks, 2);
+        assert_eq!(
+            last_good.config.workspace.root,
+            PathBuf::from("/tmp/orc-test-workspace")
+        );
+    }
+
+    #[test]
+    fn explicit_load_requires_existing_file() {
+        let dir = tempdir().expect("create temp dir");
+        let missing = dir.path().join("missing.toml");
+        let result = ConfigLoader::new().load_explicit(&missing);
+        assert!(matches!(result, Err(ConfigError::NotFound { .. })));
     }
 
     #[test]

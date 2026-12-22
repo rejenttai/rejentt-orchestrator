@@ -265,6 +265,23 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Releases a slot for a failed task without re-queuing it.
+    ///
+    /// Used by runtimes that own retry timing externally. The task becomes
+    /// terminal in the scheduler so reconciliation remains clean.
+    pub fn fail_terminal_now(
+        &mut self,
+        slot_id: u64,
+        task_id: TaskId,
+    ) -> Result<(), SchedulerError> {
+        self.release_slot(slot_id, task_id)?;
+        self.states.insert(task_id, TaskState::Terminal);
+        if !self.terminal.contains(&task_id) {
+            self.terminal.push(task_id);
+        }
+        Ok(())
+    }
+
     /// Cancels a running or queued task.
     pub fn cancel(&mut self, task_id: TaskId) -> Result<(), SchedulerError> {
         if self.states.get(&task_id) == Some(&TaskState::Terminal) {

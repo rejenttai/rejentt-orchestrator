@@ -37,6 +37,13 @@ pub enum Command {
         /// Maximum number of actions.
         max_actions: u64,
     },
+    /// Run the tracker-driven orchestration loop.
+    Run {
+        /// Run one poll cycle and drain dispatched work before exiting.
+        once: bool,
+        /// Stop after this many poll cycles, cancelling and draining active work.
+        max_cycles: Option<u64>,
+    },
     /// List available models.
     Models,
     /// Show version information.
@@ -184,6 +191,8 @@ impl CliApp {
         let mut command_name: Option<&str> = None;
         let mut goal: Option<String> = None;
         let mut max_actions: Option<u64> = None;
+        let mut run_once = false;
+        let mut max_cycles: Option<u64> = None;
         let mut i = 1;
 
         while i < argv.len() {
@@ -215,8 +224,49 @@ impl CliApp {
                 "task" => {
                     Self::set_command(&mut command_name, "task")?;
                 }
+                "run" => {
+                    Self::set_command(&mut command_name, "run")?;
+                }
                 "models" => {
                     Self::set_command(&mut command_name, "models")?;
+                }
+                "--once" => {
+                    if command_name != Some("run") {
+                        return Err(CliError::InvalidArguments {
+                            message: "--once is only valid for the run command".to_string(),
+                        });
+                    }
+                    if run_once {
+                        return Err(CliError::InvalidArguments {
+                            message: "--once may only be provided once".to_string(),
+                        });
+                    }
+                    run_once = true;
+                }
+                "--max-cycles" => {
+                    if command_name != Some("run") {
+                        return Err(CliError::InvalidArguments {
+                            message: "--max-cycles is only valid for the run command".to_string(),
+                        });
+                    }
+                    if max_cycles.is_some() {
+                        return Err(CliError::InvalidArguments {
+                            message: "--max-cycles may only be provided once".to_string(),
+                        });
+                    }
+                    let value = Self::option_value(argv, i, token)?;
+                    let parsed = value
+                        .parse::<u64>()
+                        .map_err(|_| CliError::InvalidArguments {
+                            message: "--max-cycles must be a number".to_string(),
+                        })?;
+                    if parsed == 0 {
+                        return Err(CliError::InvalidArguments {
+                            message: "--max-cycles must be at least 1".to_string(),
+                        });
+                    }
+                    max_cycles = Some(parsed);
+                    i += 1;
                 }
                 "version" | "--version" | "-V" => {
                     Self::set_command(&mut command_name, "version")?;
@@ -280,6 +330,10 @@ impl CliApp {
                     max_actions: max_actions.unwrap_or(10),
                 }
             }
+            Some("run") => Command::Run {
+                once: run_once,
+                max_cycles,
+            },
             Some("models") => Command::Models,
             Some("version") => Command::Version,
             _ => {
@@ -348,7 +402,7 @@ impl CliApp {
                 self.accounting.execute_action();
                 ExitCodeKind::Success
             }
-            Command::Models => {
+            Command::Run { .. } | Command::Models => {
                 self.accounting.execute_action();
                 ExitCodeKind::Success
             }
@@ -660,6 +714,53 @@ mod tests {
         ])
         .unwrap();
         assert!(args.config_path.is_none());
+    }
+
+    #[test]
+    fn parse_run_command_with_bounds() {
+        let args = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "run".to_string(),
+            "--once".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            args.command,
+            Command::Run {
+                once: true,
+                max_cycles: None
+            }
+        );
+        let args = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "run".to_string(),
+            "--max-cycles".to_string(),
+            "4".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            args.command,
+            Command::Run {
+                once: false,
+                max_cycles: Some(4)
+            }
+        );
+    }
+
+    #[test]
+    fn parse_run_rejects_invalid_flags() {
+        for argv in [
+            vec!["rejentt", "run", "--max-cycles", "0"],
+            vec!["rejentt", "task", "--goal", "x", "--once"],
+            vec!["rejentt", "run", "--once", "--once"],
+            vec!["rejentt", "run", "--max-cycles", "2", "--max-cycles", "3"],
+        ] {
+            let args: Vec<String> = argv.into_iter().map(str::to_string).collect();
+            assert!(matches!(
+                CliApp::parse_args(&args),
+                Err(CliError::InvalidArguments { .. })
+            ));
+        }
     }
 
     #[test]

@@ -1,13 +1,15 @@
 //! Rejentt Orchestrator command-line binary.
 //!
-//! Wraps the library CLI parser and provides a runnable experimental entry
-//! point for version checks and bounded task smoke runs.
+//! Provides version output, the compatibility bounded task smoke command,
+//! and the tracker-driven `run` command wired to the real orchestration
+//! runtime. Safe Rust only.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use orchestrator_core::cli::{CliApp, Command, ExitCodeKind};
-use orchestrator_core::config::ConfigLoader;
+use orchestrator_core::config::{ConfigLoader, LoadedConfig};
+use orchestrator_core::orchestrator::{OrchestratorRuntime, RuntimeOptions};
 use std::io::{self, BufRead};
 use std::process::ExitCode;
 
@@ -34,6 +36,17 @@ fn main() -> ExitCode {
     if matches!(app.args().command, Command::Version) {
         println!("rejentt {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::from(ExitCodeKind::Success as u8);
+    }
+
+    if let Command::Run { once, max_cycles } = app.args().command.clone() {
+        let loaded = match load_run_config(app.args().config_path.as_deref()) {
+            Ok(loaded) => loaded,
+            Err(message) => {
+                eprintln!("error: {message}");
+                return ExitCode::from(ExitCodeKind::StartupError as u8);
+            }
+        };
+        return run_orchestrator(loaded, once, max_cycles);
     }
 
     if let Some(path) = app.args().config_path.as_deref()
@@ -90,5 +103,50 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Version => ExitCode::SUCCESS,
+        Command::Run { .. } => ExitCode::from(ExitCodeKind::GeneralError as u8),
+    }
+}
+
+fn load_run_config(explicit: Option<&str>) -> Result<LoadedConfig, String> {
+    let loader = ConfigLoader::new();
+    let result = match explicit {
+        Some(path) => loader.load_explicit(path),
+        None => ConfigLoader::new().with_path("rejentt.toml").load(),
+    };
+    result.map_err(|error| error.to_string())
+}
+
+fn run_orchestrator(loaded: LoadedConfig, once: bool, max_cycles: Option<u64>) -> ExitCode {
+    if let Some(source) = &loaded.source {
+        eprintln!("[rejentt] loaded configuration from {}", source.display());
+    }
+    let mut runtime = match OrchestratorRuntime::from_config(loaded.config) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(ExitCodeKind::StartupError as u8);
+        }
+    };
+    let options = RuntimeOptions {
+        once,
+        max_cycles,
+        shutdown: None,
+        drain_timeout_seconds: 30,
+    };
+    match runtime.run(options) {
+        Ok(report) => {
+            println!("Run summary: {}", report.summary());
+            if report.terminal_failures > 0 {
+                println!("Run outcome: failed");
+                ExitCode::from(ExitCodeKind::GeneralError as u8)
+            } else {
+                println!("Run outcome: succeeded");
+                ExitCode::from(ExitCodeKind::Success as u8)
+            }
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::from(ExitCodeKind::GeneralError as u8)
+        }
     }
 }

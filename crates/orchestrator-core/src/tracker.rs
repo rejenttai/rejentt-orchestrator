@@ -7,6 +7,11 @@
 //! Safe Rust by default; all external inputs produce typed errors, never panics.
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Typed identifier for tracker issues/tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -359,5 +364,565 @@ mod tests {
         let result = tracker.report_failure(TrackerId::new(1), "test failure");
         assert!(result.is_ok());
         assert!(tracker.failures().is_empty());
+    }
+}
+
+/// Normalized tracker work item used for dispatch and prompt rendering.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TrackerIssue {
+    /// Stable opaque dispatch identity within the configured tracker scope.
+    pub id: String,
+    /// Human-readable unique identifier used for workspace keys and logs.
+    pub identifier: String,
+    /// Issue title.
+    pub title: String,
+    /// Optional issue description.
+    pub description: Option<String>,
+    /// Optional priority (lower numbers are higher priority).
+    pub priority: Option<i64>,
+    /// Provider-native state name.
+    pub state: String,
+    /// Normalized (lowercase) labels.
+    pub labels: Vec<String>,
+    /// Whether the adapter considers this issue dispatchable.
+    pub dispatchable: bool,
+    /// Identifiers or IDs of blocking issues (best effort).
+    pub blocked_by: Vec<String>,
+    /// Optional human-readable URL.
+    pub url: Option<String>,
+    /// Optional creation timestamp in Unix milliseconds.
+    pub created_at_ms: Option<i64>,
+}
+
+impl TrackerIssue {
+    /// Creates a normalized issue with default dispatchable=true and no blockers.
+    pub fn new(
+        id: impl Into<String>,
+        identifier: impl Into<String>,
+        title: impl Into<String>,
+        state: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            identifier: identifier.into(),
+            title: title.into(),
+            description: None,
+            priority: None,
+            state: state.into(),
+            labels: Vec::new(),
+            dispatchable: true,
+            blocked_by: Vec::new(),
+            url: None,
+            created_at_ms: None,
+        }
+    }
+
+    /// Returns the normalized (trimmed, lowercase) state name.
+    pub fn normalized_state(&self) -> String {
+        self.state.trim().to_ascii_lowercase()
+    }
+}
+
+/// Read/write tracked issues port used by the orchestrator runtime.
+///
+/// Implementations must be safe for concurrent reads and state updates. All
+/// external input failures map to [`TrackerError`].
+pub trait IssueStore: Send + Sync {
+    /// Returns all tracked issues visible to the configured scope.
+    fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError>;
+
+    /// Fetches a single issue by opaque ID.
+    fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError>;
+
+    /// Updates the provider-native state for an issue.
+    fn set_issue_state(&mut self, id: &str, state: &str) -> Result<(), TrackerError>;
+}
+
+/// Local JSON-backed issue store for deterministic development and tests.
+///
+/// The file contains a JSON array of issue objects. Updates replace the file
+/// atomically via a privately created sibling temp file and rename. The path
+/// is used as given; deployments must place it in a directory writable only by
+/// the orchestrator account.
+pub struct LocalJsonIssueStore {
+    path: PathBuf,
+    update_lock: Mutex<()>,
+}
+
+impl LocalJsonIssueStore {
+    /// Creates a local store rooted at `path`.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            update_lock: Mutex::new(()),
+        }
+    }
+
+    /// Returns the configured store path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+        let content = std::fs::read_to_string(&self.path).map_err(|e| TrackerError::IoError {
+            operation: "read local issue store".to_string(),
+            source: e.to_string(),
+        })?;
+        let values: Vec<serde_json::Value> =
+            serde_json::from_str(&content).map_err(|e| TrackerError::IoError {
+                operation: "parse local issue store".to_string(),
+                source: e.to_string(),
+            })?;
+        let mut issues = Vec::with_capacity(values.len());
+        for value in values {
+            issues.push(parse_json_issue(&value)?);
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut identifiers = std::collections::HashSet::new();
+        for issue in &issues {
+            if issue.id.trim().is_empty() || issue.identifier.trim().is_empty() {
+                return Err(TrackerError::IoError {
+                    operation: "validate local issue store".to_string(),
+                    source: "issue id and identifier must be non-empty".to_string(),
+                });
+            }
+            if !ids.insert(issue.id.clone()) {
+                return Err(TrackerError::IoError {
+                    operation: "validate local issue store".to_string(),
+                    source: format!("duplicate issue id: {}", issue.id),
+                });
+            }
+            if !identifiers.insert(issue.identifier.clone()) {
+                return Err(TrackerError::IoError {
+                    operation: "validate local issue store".to_string(),
+                    source: format!("duplicate issue identifier: {}", issue.identifier),
+                });
+            }
+        }
+        Ok(issues)
+    }
+
+    fn write_issues(&self, issues: &[TrackerIssue]) -> Result<(), TrackerError> {
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let value = serde_json::to_value(issues).map_err(|e| TrackerError::IoError {
+            operation: "serialize local issue store".to_string(),
+            source: e.to_string(),
+        })?;
+        let body = serde_json::to_string_pretty(&value).map_err(|e| TrackerError::IoError {
+            operation: "serialize local issue store".to_string(),
+            source: e.to_string(),
+        })?;
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| TrackerError::IoError {
+                operation: "write local issue store".to_string(),
+                source: "store path must have a UTF-8 file name".to_string(),
+            })?;
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| TrackerError::IoError {
+                operation: "create local issue store temp file".to_string(),
+                source: e.to_string(),
+            })?;
+        let write_result = file
+            .write_all(body.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(TrackerError::IoError {
+                operation: "write local issue store".to_string(),
+                source: e.to_string(),
+            });
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(TrackerError::IoError {
+                operation: "replace local issue store".to_string(),
+                source: e.to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn parse_json_issue(value: &serde_json::Value) -> Result<TrackerIssue, TrackerError> {
+    let object = value.as_object().ok_or_else(|| TrackerError::IoError {
+        operation: "parse local issue store".to_string(),
+        source: "each issue must be a JSON object".to_string(),
+    })?;
+    let required = |key: &str| -> Result<String, TrackerError> {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| TrackerError::IoError {
+                operation: "parse local issue store".to_string(),
+                source: format!("missing string field '{key}'"),
+            })
+    };
+    let description = match object.get("description") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(TrackerError::IoError {
+                operation: "parse local issue store".to_string(),
+                source: "description must be a string or null".to_string(),
+            });
+        }
+    };
+    let priority = match object.get("priority") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_i64().ok_or_else(|| TrackerError::IoError {
+            operation: "parse local issue store".to_string(),
+            source: "priority must be an integer or null".to_string(),
+        })?),
+    };
+    let labels = match object.get("labels") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(|text| text.trim().to_ascii_lowercase())
+                    .ok_or_else(|| TrackerError::IoError {
+                        operation: "parse local issue store".to_string(),
+                        source: "labels must be strings".to_string(),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(TrackerError::IoError {
+                operation: "parse local issue store".to_string(),
+                source: "labels must be an array".to_string(),
+            });
+        }
+    };
+    let dispatchable = object
+        .get("dispatchable")
+        .map(|value| {
+            value.as_bool().ok_or_else(|| TrackerError::IoError {
+                operation: "parse local issue store".to_string(),
+                source: "dispatchable must be a boolean".to_string(),
+            })
+        })
+        .transpose()?
+        .unwrap_or(true);
+    let blocked_by = match object.get("blocked_by") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| TrackerError::IoError {
+                        operation: "parse local issue store".to_string(),
+                        source: "blocked_by must contain strings".to_string(),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(TrackerError::IoError {
+                operation: "parse local issue store".to_string(),
+                source: "blocked_by must be an array".to_string(),
+            });
+        }
+    };
+    let url = object
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let created_at_ms = object
+        .get("created_at_ms")
+        .and_then(serde_json::Value::as_i64);
+    Ok(TrackerIssue {
+        id: required("id")?,
+        identifier: required("identifier")?,
+        title: required("title")?,
+        description,
+        priority,
+        state: required("state")?,
+        labels,
+        dispatchable,
+        blocked_by,
+        url,
+        created_at_ms,
+    })
+}
+
+impl IssueStore for LocalJsonIssueStore {
+    fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+        self.read_issues()
+    }
+
+    fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+        Ok(self.read_issues()?.into_iter().find(|issue| issue.id == id))
+    }
+
+    fn set_issue_state(&mut self, id: &str, state: &str) -> Result<(), TrackerError> {
+        if id.trim().is_empty() || state.trim().is_empty() {
+            return Err(TrackerError::InvalidId {
+                raw: format!("id={id:?} state={state:?}"),
+            });
+        }
+        let _guard = self.update_lock.lock().map_err(|_| TrackerError::IoError {
+            operation: "lock local issue store".to_string(),
+            source: "update lock poisoned".to_string(),
+        })?;
+        let mut issues = self.read_issues()?;
+        let issue = issues
+            .iter_mut()
+            .find(|issue| issue.id == id)
+            .ok_or_else(|| TrackerError::InvalidId {
+                raw: id.to_string(),
+            })?;
+        issue.state = state.to_string();
+        self.write_issues(&issues)
+    }
+}
+
+/// GitHub Issues adapter backed by the authenticated `gh` CLI.
+///
+/// Commands are invoked without a shell, with explicit repository and issue
+/// arguments. Authentication and repository access are enforced by the `gh`
+/// CLI using host-side credentials; no credentials are passed in arguments or
+/// returned in issue data.
+pub struct GitHubCliIssueStore {
+    repo: String,
+    gh_executable: String,
+}
+
+impl GitHubCliIssueStore {
+    /// Creates an adapter for `repo` (`owner/name`) using `gh` from `PATH`.
+    pub fn new(repo: impl Into<String>) -> Self {
+        Self {
+            repo: repo.into(),
+            gh_executable: "gh".to_string(),
+        }
+    }
+
+    /// Overrides the `gh` executable path (used for tests and pinning).
+    pub fn with_gh_executable(mut self, executable: impl Into<String>) -> Self {
+        self.gh_executable = executable.into();
+        self
+    }
+
+    fn run_gh(&self, args: &[&str]) -> Result<String, TrackerError> {
+        let output = Command::new(&self.gh_executable)
+            .args(args)
+            .output()
+            .map_err(|e| TrackerError::IoError {
+                operation: "run gh".to_string(),
+                source: e.to_string(),
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("rate limit") || lower.contains("secondary rate") {
+                let retry_after = parse_retry_after_hint(&stderr).unwrap_or(60);
+                return Err(TrackerError::RateLimited {
+                    retry_after_seconds: retry_after,
+                });
+            }
+            return Err(TrackerError::IoError {
+                operation: "run gh".to_string(),
+                source: format!(
+                    "gh exited with {}: {}",
+                    output.status,
+                    stderr.chars().take(400).collect::<String>()
+                ),
+            });
+        }
+        String::from_utf8(output.stdout).map_err(|e| TrackerError::IoError {
+            operation: "decode gh output".to_string(),
+            source: e.to_string(),
+        })
+    }
+
+    fn parse_github_issue(value: &serde_json::Value) -> Result<TrackerIssue, TrackerError> {
+        let number = value
+            .get("number")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| TrackerError::IoError {
+                operation: "parse gh issue".to_string(),
+                source: "missing issue number".to_string(),
+            })?;
+        let title = value
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| TrackerError::IoError {
+                operation: "parse gh issue".to_string(),
+                source: "missing issue title".to_string(),
+            })?
+            .to_string();
+        let body = value
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        let state = value
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| TrackerError::IoError {
+                operation: "parse gh issue".to_string(),
+                source: "missing issue state".to_string(),
+            })?
+            .to_ascii_lowercase();
+        let labels = value
+            .get("labels")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|label| label.get("name").and_then(serde_json::Value::as_str))
+                    .map(|name| name.trim().to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let url = value
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let created_at_ms = value
+            .get("createdAt")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_rfc3339_ms);
+        Ok(TrackerIssue {
+            id: number.to_string(),
+            identifier: format!("#{number}"),
+            title,
+            description: body,
+            priority: None,
+            state,
+            labels,
+            dispatchable: true,
+            blocked_by: Vec::new(),
+            url,
+            created_at_ms,
+        })
+    }
+}
+
+fn parse_retry_after_hint(stderr: &str) -> Option<u64> {
+    for word in stderr.split_whitespace() {
+        if let Ok(value) = word
+            .trim_matches(|c: char| !c.is_ascii_digit())
+            .parse::<u64>()
+            && value > 0
+            && value <= 3600
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn parse_rfc3339_ms(input: &str) -> Option<i64> {
+    // Minimal parser for `YYYY-MM-DDTHH:MM:SSZ` timestamps used for sorting.
+    let bytes = input.as_bytes();
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
+        return None;
+    }
+    let date = parse_digits(&input[0..4])?;
+    let month = parse_digits(&input[5..7])?;
+    let day = parse_digits(&input[8..10])?;
+    let hour = parse_digits(&input[11..13])?;
+    let minute = parse_digits(&input[14..16])?;
+    let second = parse_digits(&input[17..19])?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(date as i64, month as i64, day as i64);
+    let seconds = days * 86_400 + (hour as i64) * 3600 + (minute as i64) * 60 + second as i64;
+    Some(seconds * 1000)
+}
+
+fn parse_digits(input: &str) -> Option<u32> {
+    if input.is_empty() || !input.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    input.parse().ok()
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+impl IssueStore for GitHubCliIssueStore {
+    fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+        let json = self.run_gh(&[
+            "issue",
+            "list",
+            "--repo",
+            &self.repo,
+            "--state",
+            "all",
+            "--limit",
+            "100",
+            "--json",
+            "number,title,body,state,labels,createdAt,url",
+        ])?;
+        let values: Vec<serde_json::Value> =
+            serde_json::from_str(&json).map_err(|e| TrackerError::IoError {
+                operation: "parse gh issue list".to_string(),
+                source: e.to_string(),
+            })?;
+        values.iter().map(Self::parse_github_issue).collect()
+    }
+
+    fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+        let number: u64 = id.parse().map_err(|_| TrackerError::InvalidId {
+            raw: id.to_string(),
+        })?;
+        let number_arg = number.to_string();
+        let json = self.run_gh(&[
+            "issue",
+            "view",
+            &number_arg,
+            "--repo",
+            &self.repo,
+            "--json",
+            "number,title,body,state,labels,createdAt,url",
+        ])?;
+        let value: serde_json::Value =
+            serde_json::from_str(&json).map_err(|e| TrackerError::IoError {
+                operation: "parse gh issue view".to_string(),
+                source: e.to_string(),
+            })?;
+        Ok(Some(Self::parse_github_issue(&value)?))
+    }
+
+    fn set_issue_state(&mut self, id: &str, state: &str) -> Result<(), TrackerError> {
+        let number: u64 = id.parse().map_err(|_| TrackerError::InvalidId {
+            raw: id.to_string(),
+        })?;
+        let number_arg = number.to_string();
+        let normalized = state.trim().to_ascii_lowercase();
+        let subcommand = match normalized.as_str() {
+            "closed" | "close" | "done" => "close",
+            "open" | "opened" | "reopen" => "reopen",
+            _ => {
+                return Err(TrackerError::IoError {
+                    operation: "set github issue state".to_string(),
+                    source: format!("unsupported GitHub state mapping: {state}"),
+                });
+            }
+        };
+        self.run_gh(&[subcommand, "issue", &number_arg, "--repo", &self.repo])?;
+        Ok(())
     }
 }

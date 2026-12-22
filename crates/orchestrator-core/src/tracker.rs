@@ -933,7 +933,7 @@ impl IssueStore for GitHubCliIssueStore {
                 });
             }
         };
-        self.run_gh(&[subcommand, "issue", &number_arg, "--repo", &self.repo])?;
+        self.run_gh(&["issue", subcommand, &number_arg, "--repo", &self.repo])?;
         Ok(())
     }
 }
@@ -1084,7 +1084,9 @@ elif [ "$1" = "issue" ] && [ "$2" = "view" ]; then
     exit 1
   fi
   cat "{}"
-elif [ "$1" = "close" ] || [ "$1" = "reopen" ]; then
+elif [ "$1" = "issue" ] && [ "$2" = "close" ]; then
+  printf 'ok\n'
+elif [ "$1" = "issue" ] && [ "$2" = "reopen" ]; then
   printf 'ok\n'
 else
   printf 'unexpected command: %s\n' "$*" >&2
@@ -1131,11 +1133,11 @@ fi
             "{logged}"
         );
         assert!(
-            logged.contains("close issue 42 --repo owner/name"),
+            logged.contains("issue close 42 --repo owner/name"),
             "{logged}"
         );
         assert!(
-            logged.contains("reopen issue 42 --repo owner/name"),
+            logged.contains("issue reopen 42 --repo owner/name"),
             "{logged}"
         );
 

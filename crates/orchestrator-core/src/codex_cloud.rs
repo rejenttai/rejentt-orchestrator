@@ -158,7 +158,7 @@ impl CloudAdapter {
     ///
     /// This should only be called after the verification items in
     /// docs/codex-cloud-verification.md are accepted and evidence is
-    /// recorded privately in Engineering.
+    /// recorded privately in project engineering records.
     pub fn mark_verified(&mut self) {
         self.verified = true;
     }

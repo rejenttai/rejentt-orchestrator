@@ -2536,7 +2536,7 @@ sleep 0.2
 
     #[test]
     fn start_resolves_relative_executable_and_relative_path_from_host_cwd() {
-        const FIXTURE_ENV: &str = "ORC_CODEX_EXECUTABLE_FIXTURE_WORKSPACE";
+        const FIXTURE_ENV: &str = "REJENTT_CODEX_EXECUTABLE_FIXTURE_WORKSPACE";
         if let Some(workspace) = std::env::var_os(FIXTURE_ENV) {
             let workspace = PathBuf::from(workspace);
             let supervisor = ProcessSupervisor::new().expect("create supervisor");
@@ -2596,7 +2596,7 @@ sleep 0.2
 
     #[test]
     fn start_bare_command_continues_past_unusable_path_candidates() {
-        const FIXTURE_ENV: &str = "ORC_CODEX_PATH_FIXTURE_WORKSPACE";
+        const FIXTURE_ENV: &str = "REJENTT_CODEX_PATH_FIXTURE_WORKSPACE";
         if let Some(workspace) = std::env::var_os(FIXTURE_ENV) {
             let workspace = PathBuf::from(workspace);
             let supervisor = ProcessSupervisor::new().expect("create supervisor");

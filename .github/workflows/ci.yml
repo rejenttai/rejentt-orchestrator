@@ -27,6 +27,9 @@ jobs:
           cargo --version
           test "$(rustc --version | cut -d' ' -f2)" = "1.89.0"
 
+      - name: Check whitespace and conflict markers
+        run: git diff --check
+
       - name: cargo fmt check
         run: cargo fmt --all -- --check
 
@@ -38,3 +41,9 @@ jobs:
 
       - name: cargo test
         run: cargo test --workspace --locked
+
+      - name: cargo startup benchmark
+        run: cargo bench --bench startup_bench
+
+      - name: release smoke
+        run: bash scripts/release-smoke.sh

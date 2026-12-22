@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release smoke test for Rejentt Orchestrator (F9).
+# Release smoke test for Rejentt Orchestrator.
 #
 # Runs a clean Ubuntu installation and smoke test:
 #   1. cargo build --release --locked

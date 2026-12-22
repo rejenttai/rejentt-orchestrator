@@ -638,7 +638,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
-            "[workspace]\nroot = \"${__ORC_UNDEFINED_CONFIG_VAR__}/ws\"\n",
+            "[workspace]\nroot = \"${__REJENTT_UNDEFINED_CONFIG_VAR__}/ws\"\n",
         )
         .unwrap();
 
@@ -805,7 +805,7 @@ metrics_enabled = false"#
     #[test]
     fn expand_env_vars_undefined() {
         assert!(matches!(
-            expand_env_vars("$__ORC_UNDEFINED_TEST_VAR_XYZ__"),
+            expand_env_vars("$__REJENTT_UNDEFINED_TEST_VAR_XYZ__"),
             Err(ConfigError::UndefinedEnvVar { .. })
         ));
     }

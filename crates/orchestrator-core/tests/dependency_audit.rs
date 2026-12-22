@@ -280,3 +280,57 @@ fn license_is_apache2() {
     assert!(license.contains("Apache License"));
     assert!(license.contains("Version 2.0"));
 }
+
+fn collect_public_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if name == ".git" || name == "target" {
+                continue;
+            }
+            collect_public_files(&path, files);
+        } else if path.is_file() {
+            files.push(path);
+        }
+    }
+}
+
+#[test]
+fn no_private_engineering_identifiers_in_public_tree() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_public_files(std::path::Path::new(&root), &mut files);
+
+    let private_slug = ["rejentt-orchestrator", "engineering"].join("-");
+    let private_work_prefix = ["ORC", "F"].join("-");
+    let private_issue_path = ["rejentt-orchestrator", "issues"].join("/");
+    let mut violations = Vec::new();
+
+    for path in files {
+        let path_text = path.to_string_lossy().to_string();
+        if path_text.contains(&private_slug) {
+            violations.push(format!("{path_text}: private repository slug in path"));
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for marker in [&private_slug, &private_work_prefix, &private_issue_path] {
+            if content.contains(marker.as_str()) {
+                violations.push(format!("{path_text}: contains private marker"));
+                break;
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "public tree contains private engineering identifiers: {violations:?}"
+    );
+}

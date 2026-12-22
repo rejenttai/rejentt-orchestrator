@@ -10,7 +10,7 @@ Verify the official, supported Codex Cloud start/resume/result interface,
 access terms, thread IDs, model selection, exact revision, and evidence capture
 requirements before considering any adapter integration.
 
-## Governing rules (from ORC-F6B)
+## Governing rules
 
 - Verify first; implement only after the supported interface is confirmed.
 - Access/terms, thread IDs, model selection, exact revision, and evidence
@@ -53,14 +53,14 @@ If any V item cannot be verified, record the blocker and stop adapter work.
 
 ## Relationship to other work
 
-- Depends on ORC-F6A (multi-role and runtime adapter architecture).
-- The Cloud adapter will use the `RuntimeInterface` trait from F6A.
+- Depends on the multi-role and runtime adapter architecture.
+- The Cloud adapter will use the `RuntimeInterface` trait from that architecture.
 - Extensions disabled by default: no Cloud integration is active unless
   explicitly enabled by Owner authorization.
 
 ## Evidence storage
 
 All verification evidence (links, revision identifiers, test results, artifact
-hashes) is recorded privately in the Engineering repository
-(rejenttai/rejentt-orchestrator-engineering). No evidence is stored in the
-public product repository.
+hashes) is recorded privately in project engineering records outside the public
+product repository. No restricted evidence is stored in the public product
+repository.

@@ -48,21 +48,37 @@ fn main() -> Result<(), Box<dyn Error>> {
         .to_str()
         .ok_or("temporary workspace path is not valid UTF-8")?;
     let config_path = temp_dir.path().join("config.toml");
+    let mut scheduler_table = toml::map::Map::new();
+    scheduler_table.insert("max_concurrent_tasks".to_string(), toml::Value::Integer(4));
+    scheduler_table.insert(
+        "default_timeout_seconds".to_string(),
+        toml::Value::Integer(300),
+    );
+    let mut workspace_table = toml::map::Map::new();
+    workspace_table.insert(
+        "root".to_string(),
+        toml::Value::String(ws_root_str.to_string()),
+    );
+    workspace_table.insert("isolate_per_issue".to_string(), toml::Value::Boolean(true));
+    let mut tracker_table = toml::map::Map::new();
+    tracker_table.insert("enabled".to_string(), toml::Value::Boolean(false));
+    let mut observability_table = toml::map::Map::new();
+    observability_table.insert(
+        "log_level".to_string(),
+        toml::Value::String("info".to_string()),
+    );
+    observability_table.insert("metrics_enabled".to_string(), toml::Value::Boolean(false));
+    let mut document = toml::map::Map::new();
+    document.insert("scheduler".to_string(), toml::Value::Table(scheduler_table));
+    document.insert("workspace".to_string(), toml::Value::Table(workspace_table));
+    document.insert("tracker".to_string(), toml::Value::Table(tracker_table));
+    document.insert(
+        "observability".to_string(),
+        toml::Value::Table(observability_table),
+    );
     fs::write(
         &config_path,
-        format!(
-            r#"[scheduler]
-max_concurrent_tasks = 4
-default_timeout_seconds = 300
-[workspace]
-root = "{ws_root_str}"
-isolate_per_issue = true
-[tracker]
-enabled = false
-[observability]
-log_level = "info"
-metrics_enabled = false"#
-        ),
+        toml::to_string(&toml::Value::Table(document))?,
     )?;
 
     let start = Instant::now();

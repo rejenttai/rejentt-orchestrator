@@ -314,8 +314,15 @@ fn no_private_engineering_identifiers_in_public_tree() {
 
     for path in files {
         let path_text = path.to_string_lossy().to_string();
-        if path_text.contains(&private_slug) {
-            violations.push(format!("{path_text}: private repository slug in path"));
+        let relative_text = path
+            .strip_prefix(std::path::Path::new(&root))
+            .unwrap_or(&path)
+            .to_string_lossy();
+        if relative_text.contains(&private_slug)
+            || relative_text.contains(&private_work_prefix)
+            || relative_text.contains(&private_issue_path)
+        {
+            violations.push(format!("{path_text}: private marker in path"));
             continue;
         }
         let Ok(content) = std::fs::read_to_string(&path) else {

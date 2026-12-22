@@ -1452,7 +1452,7 @@ done
             &serde_json::json!([
                 {
                     "id": "101",
-                    "identifier": "ORC-1",
+                    "identifier": "APP-1",
                     "title": "First issue",
                     "description": "Do the thing",
                     "state": "todo",
@@ -1461,7 +1461,7 @@ done
                 },
                 {
                     "id": "102",
-                    "identifier": "ORC-2",
+                    "identifier": "APP-2",
                     "title": "Not ready",
                     "state": "todo",
                     "labels": [],
@@ -1519,7 +1519,7 @@ done
             &serde_json::json!([
                 {
                     "id": "150",
-                    "identifier": "ORC-50",
+                    "identifier": "APP-50",
                     "title": "No completion state",
                     "state": "todo"
                 }
@@ -1556,7 +1556,7 @@ done
             &serde_json::json!([
                 {
                     "id": "201",
-                    "identifier": "ORC-3",
+                    "identifier": "APP-3",
                     "title": "Retry issue",
                     "state": "todo"
                 }
@@ -1614,7 +1614,7 @@ done
             &serde_json::json!([
                 {
                     "id": "301",
-                    "identifier": "ORC-4",
+                    "identifier": "APP-4",
                     "title": "Slow issue",
                     "state": "todo"
                 }
@@ -1668,7 +1668,7 @@ done
             &serde_json::json!([
                 {
                     "id": "401",
-                    "identifier": "ORC-5",
+                    "identifier": "APP-5",
                     "title": "Slow issue",
                     "state": "todo"
                 }
@@ -1733,7 +1733,7 @@ done
             &serde_json::json!([
                 {
                     "id": "501",
-                    "identifier": "ORC-6",
+                    "identifier": "APP-6",
                     "title": "Stalling issue",
                     "state": "todo"
                 }
@@ -1790,8 +1790,8 @@ done
         write_issues(
             &tracker_path,
             &serde_json::json!([
-                {"id": "601", "identifier": "ORC-7", "title": "One", "state": "todo"},
-                {"id": "602", "identifier": "ORC-8", "title": "Two", "state": "todo"}
+                {"id": "601", "identifier": "APP-7", "title": "One", "state": "todo"},
+                {"id": "602", "identifier": "APP-8", "title": "Two", "state": "todo"}
             ]),
         );
         let script = write_script(
@@ -1867,19 +1867,19 @@ done
 
     #[test]
     fn prompt_rendering_replaces_issue_fields() {
-        let mut issue = TrackerIssue::new("9", "ORC-9", "Title", "todo");
+        let mut issue = TrackerIssue::new("9", "APP-9", "Title", "todo");
         issue.description = Some("Body".to_string());
         let rendered = render_prompt(
             "{{issue.identifier}} {{issue.title}} {{issue.state}} {{attempt}}: {{issue.description}}",
             &issue,
             2,
         );
-        assert_eq!(rendered, "ORC-9 Title todo 2: Body");
+        assert_eq!(rendered, "APP-9 Title todo 2: Body");
     }
 
     #[test]
     fn prompt_rendering_does_not_expand_placeholders_from_issue_fields() {
-        let issue = TrackerIssue::new("9", "ORC-9", "{{issue.description}}", "todo");
+        let issue = TrackerIssue::new("9", "APP-9", "{{issue.description}}", "todo");
         let rendered = render_prompt(
             "title={{issue.title}} desc={{issue.description}} attempt={{attempt}}",
             &issue,

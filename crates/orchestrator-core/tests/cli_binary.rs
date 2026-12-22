@@ -70,7 +70,7 @@ fn binary_task_with_invalid_config_fails() {
     let config = dir.path().join("bad.toml");
     std::fs::write(&config, "not valid toml [[[").expect("write invalid config");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rejentt"))
+    let output = Command::new(env!("CARGO_BIN_EXE_rejentt"))
         .args([
             "task",
             "--config",
@@ -80,16 +80,9 @@ fn binary_task_with_invalid_config_fails() {
             "--max-actions",
             "1",
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn rejentt task");
-    {
-        let stdin = child.stdin.as_mut().expect("stdin is piped");
-        stdin.write_all(b"complete\n").expect("write action");
-    }
-    let output = child.wait_with_output().expect("wait for rejentt task");
+        .stdin(Stdio::null())
+        .output()
+        .expect("run rejentt task");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("configuration") || stderr.contains("parse"));

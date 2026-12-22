@@ -299,6 +299,12 @@ fn collect_public_files(
         let file_type = entry
             .file_type()
             .map_err(|error| format!("failed to stat {}: {error}", path.display()))?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "symlinks are not permitted in the public tree: {}",
+                path.display()
+            ));
+        }
         if file_type.is_dir() {
             collect_public_files(&path, files)?;
         } else if file_type.is_file() {
@@ -324,7 +330,8 @@ fn find_private_marker(text: &str) -> Option<String> {
             .chars()
             .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
             .collect();
-        let repo = repo.strip_suffix(".git").unwrap_or(&repo);
+        let repo = repo.trim_end_matches(['.', ',', ';', ':', ')', ']']);
+        let repo = repo.strip_suffix(".git").unwrap_or(repo);
         if !repo.is_empty() && !matches!(repo, "rejentt-orchestrator" | "rejentt") {
             return Some(format!("non-public repository reference: {repo}"));
         }
@@ -424,6 +431,24 @@ fn public_tree_scanner_detects_planted_markers() {
 
     std::fs::write(
         root.path().join("bad.md"),
+        "See https://github.com/rejenttai/private-example for details.\n",
+    )
+    .expect("write planted file");
+    let violations = scan_public_tree(root.path()).expect("planted scan");
+    assert!(
+        violations
+            .iter()
+            .any(|entry| entry.contains("non-public repository reference")),
+        "{violations:?}"
+    );
+    assert!(
+        find_private_marker("See rejenttai/rejentt-orchestrator.").is_none()
+            && find_private_marker("Clone rejenttai/rejentt-orchestrator.git.").is_none(),
+        "public repository references followed by punctuation must be accepted"
+    );
+
+    std::fs::write(
+        root.path().join("bad.md"),
         "See https://github.com/rejenttai/rejentt-orchestrator-example and XYZ-F42.\n",
     )
     .expect("write planted file");
@@ -443,4 +468,18 @@ fn public_tree_scanner_detects_planted_markers() {
         violations.iter().any(|entry| entry.contains("work-item")),
         "{violations:?}"
     );
+
+    #[cfg(unix)]
+    {
+        std::fs::write(root.path().join("bad.md"), "clean\n").expect("reset file");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("secret.md"), "XYZ-F42\n").expect("write target");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.md"),
+            root.path().join("link.md"),
+        )
+        .expect("create symlink");
+        let error = scan_public_tree(root.path()).expect_err("symlink must be rejected");
+        assert!(error.contains("symlink"), "{error}");
+    }
 }

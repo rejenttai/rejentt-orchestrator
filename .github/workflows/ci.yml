@@ -35,10 +35,14 @@ jobs:
             git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.sha }}"
           else
             before="${{ github.event.before }}"
-            if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ]; then
+            if [ -n "$before" ] \
+              && [ "$before" != "0000000000000000000000000000000000000000" ] \
+              && git cat-file -e "$before^{commit}" 2>/dev/null; then
               git diff --check "$before..${{ github.sha }}"
             else
-              git show --check --pretty=format: "${{ github.sha }}"
+              # Initial push or unreachable force-push base: validate the full tree.
+              empty_tree="$(git hash-object -t tree /dev/null)"
+              git diff --check "$empty_tree" "${{ github.sha }}"
             fi
           fi
 

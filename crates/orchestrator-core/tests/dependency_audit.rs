@@ -281,63 +281,166 @@ fn license_is_apache2() {
     assert!(license.contains("Version 2.0"));
 }
 
-fn collect_public_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
+fn collect_public_files(
+    dir: &std::path::Path,
+    files: &mut Vec<std::path::PathBuf>,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|error| format!("failed to read {}: {error}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("failed to read entry in {}: {error}", dir.display()))?;
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if path.is_dir() {
-            if name == ".git" || name == "target" {
-                continue;
-            }
-            collect_public_files(&path, files);
-        } else if path.is_file() {
+        if name == ".git" || name == "target" {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("failed to stat {}: {error}", path.display()))?;
+        if file_type.is_dir() {
+            collect_public_files(&path, files)?;
+        } else if file_type.is_file() {
             files.push(path);
         }
     }
+    Ok(())
 }
 
-#[test]
-fn no_private_engineering_identifiers_in_public_tree() {
-    let root = repo_root();
-    let mut files = Vec::new();
-    collect_public_files(std::path::Path::new(&root), &mut files);
+/// Finds a private-repository-style token, a non-public RejenttAI repository
+/// reference, or an internal work-item-shaped identifier (for example an
+/// uppercase prefix followed by `-F` and digits).
+fn find_private_marker(text: &str) -> Option<String> {
+    if text.contains("rejentt-orchestrator-") {
+        return Some("private-repository-style token".to_string());
+    }
 
-    let private_slug = ["rejentt-orchestrator", "engineering"].join("-");
-    let private_work_prefix = ["ORC", "F"].join("-");
-    let private_issue_path = ["rejentt-orchestrator", "issues"].join("/");
-    let mut violations = Vec::new();
+    let repo_prefix = "rejenttai/";
+    let mut rest = text;
+    while let Some(index) = rest.find(repo_prefix) {
+        let after = &rest[index + repo_prefix.len()..];
+        let repo: String = after
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+            .collect();
+        let repo = repo.strip_suffix(".git").unwrap_or(&repo);
+        if !repo.is_empty() && !matches!(repo, "rejentt-orchestrator" | "rejentt") {
+            return Some(format!("non-public repository reference: {repo}"));
+        }
+        rest = after;
+    }
 
-    for path in files {
-        let path_text = path.to_string_lossy().to_string();
-        let relative_text = path
-            .strip_prefix(std::path::Path::new(&root))
-            .unwrap_or(&path)
-            .to_string_lossy();
-        if relative_text.contains(&private_slug)
-            || relative_text.contains(&private_work_prefix)
-            || relative_text.contains(&private_issue_path)
+    let bytes = text.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] == b'-'
+            && bytes.get(index + 1) == Some(&b'F')
+            && bytes.get(index + 2).is_some_and(u8::is_ascii_digit)
         {
-            violations.push(format!("{path_text}: private marker in path"));
+            let mut start = index;
+            while start > 0 && bytes[start - 1].is_ascii_uppercase() {
+                start -= 1;
+            }
+            let boundary = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            if boundary && index - start >= 2 {
+                let mut end = index + 3;
+                while end < bytes.len() && bytes[end].is_ascii_uppercase() {
+                    end += 1;
+                }
+                return Some(format!("internal work-item marker: {}", &text[start..end]));
+            }
+        }
+    }
+    None
+}
+
+fn scan_public_tree(root: &std::path::Path) -> Result<Vec<String>, String> {
+    let mut files = Vec::new();
+    collect_public_files(root, &mut files)?;
+    if files.is_empty() {
+        return Err(format!("no files found under {}", root.display()));
+    }
+    let mut violations = Vec::new();
+    for path in files {
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // This test file contains the detector patterns themselves.
+        if relative == "crates/orchestrator-core/tests/dependency_audit.rs" {
+            continue;
+        }
+        if let Some(marker) = find_private_marker(&relative) {
+            violations.push(format!("{relative}: private marker in path: {marker}"));
             continue;
         }
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
-        for marker in [&private_slug, &private_work_prefix, &private_issue_path] {
-            if content.contains(marker.as_str()) {
-                violations.push(format!("{path_text}: contains private marker"));
-                break;
-            }
+        if let Some(marker) = find_private_marker(&content) {
+            violations.push(format!("{relative}: contains {marker}"));
         }
     }
+    Ok(violations)
+}
 
+#[test]
+fn no_private_engineering_identifiers_in_public_tree() {
+    let root = std::fs::canonicalize(repo_root()).expect("repository root must exist");
+    let mut files = Vec::new();
+    collect_public_files(&root, &mut files).expect("public tree must be traversable");
+    for expected in [
+        "Cargo.toml",
+        "README.md",
+        "crates/orchestrator-core/src/lib.rs",
+        ".github/workflows/ci.yml",
+    ] {
+        assert!(
+            files.iter().any(|path| path.ends_with(expected)),
+            "expected public file was not scanned: {expected}"
+        );
+    }
+    let violations = scan_public_tree(&root).expect("public tree scan must complete");
     assert!(
         violations.is_empty(),
         "public tree contains private engineering identifiers: {violations:?}"
+    );
+}
+
+#[test]
+fn public_tree_scanner_detects_planted_markers() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        root.path().join("README.md"),
+        "See https://github.com/rejenttai/rejentt-orchestrator and ABC-123.\n",
+    )
+    .expect("write clean file");
+    assert!(
+        scan_public_tree(root.path())
+            .expect("clean scan")
+            .is_empty()
+    );
+
+    std::fs::write(
+        root.path().join("bad.md"),
+        "See https://github.com/rejenttai/rejentt-orchestrator-example and XYZ-F42.\n",
+    )
+    .expect("write planted file");
+    let violations = scan_public_tree(root.path()).expect("planted scan");
+    assert!(
+        violations.iter().any(|entry| entry.contains("private")),
+        "{violations:?}"
+    );
+
+    std::fs::write(
+        root.path().join("bad.md"),
+        "Work item XYZ-F42 must stay private.\n",
+    )
+    .expect("write planted work item");
+    let violations = scan_public_tree(root.path()).expect("work-item scan");
+    assert!(
+        violations.iter().any(|entry| entry.contains("work-item")),
+        "{violations:?}"
     );
 }

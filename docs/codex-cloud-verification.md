@@ -39,7 +39,7 @@ requirements before considering any adapter integration.
 - The interface is officially supported (not experimental/undocumented).
 - Access terms permit orchestrator integration.
 - No unofficial endpoint or session credential reuse is required.
-- Evidence hashes and revision recorded privately in Engineering.
+- Evidence hashes and revision recorded in project records outside the public product repository.
 
 ## Deliverables (only after verification passes)
 
@@ -61,6 +61,6 @@ If any V item cannot be verified, record the blocker and stop adapter work.
 ## Evidence storage
 
 All verification evidence (links, revision identifiers, test results, artifact
-hashes) is recorded privately in project engineering records outside the public
-product repository. No restricted evidence is stored in the public product
+hashes) is recorded in project engineering records outside the public product
+repository. No restricted evidence is stored in the public product
 repository.

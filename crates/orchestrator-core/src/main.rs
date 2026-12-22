@@ -39,7 +39,8 @@ fn main() -> ExitCode {
     }
 
     if let Command::Run { once, max_cycles } = app.args().command.clone() {
-        let loaded = match load_run_config(app.args().config_path.as_deref()) {
+        let loaded = match load_run_config(app.args().config_path.as_deref(), app.args().no_config)
+        {
             Ok(loaded) => loaded,
             Err(message) => {
                 eprintln!("error: {message}");
@@ -107,11 +108,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn load_run_config(explicit: Option<&str>) -> Result<LoadedConfig, String> {
+fn load_run_config(explicit: Option<&str>, no_config: bool) -> Result<LoadedConfig, String> {
     let loader = ConfigLoader::new();
-    let result = match explicit {
-        Some(path) => loader.load_explicit(path),
-        None => ConfigLoader::new().with_path("rejentt.toml").load(),
+    let result = if no_config {
+        ConfigLoader::new().load()
+    } else {
+        match explicit {
+            Some(path) => loader.load_explicit(path),
+            None => ConfigLoader::new().with_path("rejentt.toml").load(),
+        }
     };
     result.map_err(|error| error.to_string())
 }
@@ -136,7 +141,10 @@ fn run_orchestrator(loaded: LoadedConfig, once: bool, max_cycles: Option<u64>) -
     match runtime.run(options) {
         Ok(report) => {
             println!("Run summary: {}", report.summary());
-            if report.terminal_failures > 0 {
+            if report.terminal_failures > 0
+                || report.pending_after_drain > 0
+                || report.state_update_failures > 0
+            {
                 println!("Run outcome: failed");
                 ExitCode::from(ExitCodeKind::GeneralError as u8)
             } else {

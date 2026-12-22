@@ -1405,4 +1405,81 @@ exit 0
         let result = WorkspaceManager::new(&missing, &supervisor);
         assert!(matches!(result, Err(WorkspaceError::InvalidRoot { .. })));
     }
+    #[test]
+    fn named_workspace_lifecycle_validation_and_hooks() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
+        assert!(matches!(
+            manager.create_named("../escape"),
+            Err(WorkspaceError::InvalidKey { .. })
+        ));
+        assert!(matches!(
+            manager.create_named("."),
+            Err(WorkspaceError::InvalidKey { .. })
+        ));
+        assert!(matches!(
+            manager.workspace_dir_named("a/b"),
+            Err(WorkspaceError::InvalidKey { .. })
+        ));
+
+        let dir = manager.create_named("issue-1_ok").expect("create named");
+        assert_eq!(
+            dir,
+            manager
+                .workspace_dir_named("issue-1_ok")
+                .expect("named path")
+        );
+        assert!(matches!(
+            manager.create_named("issue-1_ok"),
+            Err(WorkspaceError::AlreadyExistsKey { .. })
+        ));
+        manager
+            .run_hook_named(
+                "issue-1_ok",
+                "/bin/sh",
+                &["-c", "printf hook > marker"],
+                Duration::from_secs(2),
+            )
+            .expect("named hook");
+        assert_eq!(
+            fs::read_to_string(dir.join("marker")).expect("marker"),
+            "hook"
+        );
+
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            manager.run_hook_named_cancellable(
+                "issue-1_ok",
+                "/bin/sh",
+                &["-c", "touch should-not-exist"],
+                Duration::from_secs(1),
+                &cancelled,
+            ),
+            Err(WorkspaceError::HookCancelled { .. })
+        ));
+        assert!(!dir.join("should-not-exist").exists());
+
+        manager.remove_named("issue-1_ok").expect("remove named");
+        assert!(!dir.exists());
+        assert!(matches!(
+            manager.remove_named("issue-1_ok"),
+            Err(WorkspaceError::NotFoundKey { .. })
+        ));
+
+        let outside = tempfile::tempdir().expect("outside fixture");
+        std::os::unix::fs::symlink(outside.path(), root.path().join("linked")).expect("symlink");
+        assert!(matches!(
+            manager.create_named("linked"),
+            Err(WorkspaceError::SymlinkDetected { .. })
+        ));
+        assert!(matches!(
+            manager.remove_named("linked"),
+            Err(WorkspaceError::SymlinkDetected { .. })
+        ));
+        assert!(
+            outside.path().exists(),
+            "symlink target must not be removed"
+        );
+    }
 }

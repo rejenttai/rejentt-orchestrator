@@ -6,7 +6,7 @@
 //! inputs produce typed errors and no production path panics.
 
 use crate::app_server::{AppServerClient, AppServerError, AppServerOptions, TurnOutcome};
-use crate::config::{ConfigError, OrchestratorConfig};
+use crate::config::{ConfigError, MAX_TIMEOUT_SECONDS, OrchestratorConfig};
 use crate::process::{ProcessSupervisor, ProcessSupervisorError};
 use crate::scheduler::{Scheduler, SchedulerError, TaskId};
 use crate::tracker::{
@@ -15,6 +15,7 @@ use crate::tracker::{
 use crate::workspace::{
     WorkspaceError, WorkspaceManager, has_symlink_in_path, validate_workspace_key,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +23,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Delay before a continuation retry after a successful turn when no
+/// completed state is configured.
+const CONTINUATION_RETRY_MS: u64 = 1_000;
 
 /// Typed error domain for runtime startup and operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +87,8 @@ impl std::error::Error for RuntimeError {}
 /// Options controlling one runtime invocation.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeOptions {
-    /// Stop after the first poll cycle once dispatched tasks and scheduled
-    /// retries drain.
+    /// Stop after the first poll cycle and drain dispatched work (including
+    /// scheduled retries) before exiting. No additional poll cycles run.
     pub once: bool,
     /// Stop after at most this many poll cycles, cancelling active work and
     /// draining worker cleanup before returning.
@@ -91,7 +96,8 @@ pub struct RuntimeOptions {
     /// Optional external shutdown flag. When set, active work is cancelled
     /// and worker cleanup is drained before returning.
     pub shutdown: Option<Arc<AtomicBool>>,
-    /// Timeout used while waiting for cancelled workers to drain.
+    /// Timeout used while waiting for cancelled workers to drain. Clamped to
+    /// the configured runtime timeout bounds.
     pub drain_timeout_seconds: u64,
 }
 
@@ -102,7 +108,7 @@ pub struct RuntimeReport {
     pub cycles: u64,
     /// Worker attempts dispatched.
     pub dispatched: u64,
-    /// Issues observed in the most recent poll.
+    /// Issues observed in the most recent successful poll.
     pub issues_seen: usize,
     /// Worker turns that completed successfully.
     pub completed: u64,
@@ -114,13 +120,23 @@ pub struct RuntimeReport {
     pub terminal_failures: u64,
     /// Active tasks cancelled during reconciliation or shutdown.
     pub cancelled: u64,
+    /// Poll cycles that failed while reading or parsing the tracker.
+    pub poll_errors: u64,
+    /// Tracker read/update errors outside the poll cycle.
+    pub tracker_errors: u64,
+    /// Running tasks that exceeded the configured stall timeout.
+    pub stalls_detected: u64,
+    /// Active tasks still running when the drain timeout expired.
+    pub pending_after_drain: u64,
+    /// Tracker state-update failures after successful turns.
+    pub state_update_failures: u64,
 }
 
 impl RuntimeReport {
     /// Returns a concise single-line summary for CLI output.
     pub fn summary(&self) -> String {
         format!(
-            "cycles={} dispatched={} completed={} failed_attempts={} retries_scheduled={} terminal_failures={} cancelled={} issues_seen={}",
+            "cycles={} dispatched={} completed={} failed_attempts={} retries_scheduled={} terminal_failures={} cancelled={} issues_seen={} poll_errors={} tracker_errors={} stalls_detected={} pending_after_drain={} state_update_failures={}",
             self.cycles,
             self.dispatched,
             self.completed,
@@ -128,7 +144,12 @@ impl RuntimeReport {
             self.retries_scheduled,
             self.terminal_failures,
             self.cancelled,
-            self.issues_seen
+            self.issues_seen,
+            self.poll_errors,
+            self.tracker_errors,
+            self.stalls_detected,
+            self.pending_after_drain,
+            self.state_update_failures,
         )
     }
 }
@@ -138,12 +159,23 @@ struct RetryEntry {
     due_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelReason {
+    None,
+    Reconciliation,
+    Shutdown,
+    Stall,
+}
+
 struct RunningTask {
     slot_id: u64,
     task_id: TaskId,
     cancel: Arc<AtomicBool>,
-    cancel_requested: bool,
+    cancel_reason: CancelReason,
     identifier: String,
+    workspace_key: String,
+    started_at: Instant,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
 enum WorkerOutcome {
@@ -169,6 +201,34 @@ struct WorkerContext {
     cancel: Arc<AtomicBool>,
 }
 
+struct RunState {
+    scheduler: Scheduler,
+    running: HashMap<String, RunningTask>,
+    retries: HashMap<String, RetryEntry>,
+    failures: HashMap<String, u32>,
+    exhausted: HashSet<String>,
+    retry_refresh_failures: HashMap<String, u32>,
+    cleanup_attempted: HashSet<String>,
+    next_task_id: u64,
+    report: RuntimeReport,
+}
+
+impl RunState {
+    fn new(config: &OrchestratorConfig) -> Self {
+        Self {
+            scheduler: Scheduler::new(config.scheduler.max_concurrent_tasks as u64),
+            running: HashMap::new(),
+            retries: HashMap::new(),
+            failures: HashMap::new(),
+            exhausted: HashSet::new(),
+            retry_refresh_failures: HashMap::new(),
+            cleanup_attempted: HashSet::new(),
+            next_task_id: 1,
+            report: RuntimeReport::default(),
+        }
+    }
+}
+
 /// Real end-to-end orchestrator runtime.
 pub struct OrchestratorRuntime {
     config: OrchestratorConfig,
@@ -192,6 +252,25 @@ impl OrchestratorRuntime {
         if !config.tracker.enabled {
             return Err(RuntimeError::TrackerDisabled);
         }
+        if !config.workspace.isolate_per_issue {
+            return Err(RuntimeError::Config(ConfigError::ValidationError {
+                field: "workspace.isolate_per_issue".to_string(),
+                reason: "runtime requires per-issue workspace isolation".to_string(),
+            }));
+        }
+        for (hook, command) in [
+            ("after_create", config.workspace.after_create.as_deref()),
+            ("before_remove", config.workspace.before_remove.as_deref()),
+        ] {
+            if let Some(command) = command
+                && let Err(reason) = parse_hook_command(command)
+            {
+                return Err(RuntimeError::InvalidHook {
+                    hook: hook.to_string(),
+                    reason,
+                });
+            }
+        }
         let supervisor = ProcessSupervisor::new().map_err(RuntimeError::Process)?;
         let workspace = WorkspaceManager::new(&config.workspace.root, &supervisor)
             .map_err(RuntimeError::Workspace)?;
@@ -207,7 +286,11 @@ impl OrchestratorRuntime {
                     .ok_or_else(|| RuntimeError::InvalidTrackerConfig {
                         reason: "local tracker requires a path".to_string(),
                     })?;
-                Box::new(LocalJsonIssueStore::new(PathBuf::from(path)))
+                let store = LocalJsonIssueStore::new(PathBuf::from(path));
+                // Preflight local store readability/format so bounded runs do
+                // not loop on an obviously invalid path.
+                store.list_issues().map_err(RuntimeError::Tracker)?;
+                Box::new(store)
             }
             "github-cli" => {
                 let repo = config
@@ -237,100 +320,116 @@ impl OrchestratorRuntime {
 
     /// Runs the orchestrator polling loop until the requested stop condition.
     pub fn run(&mut self, options: RuntimeOptions) -> Result<RuntimeReport, RuntimeError> {
-        let mut report = RuntimeReport::default();
-        let mut scheduler = Scheduler::new(self.config.scheduler.max_concurrent_tasks as u64);
-        let mut running: HashMap<String, RunningTask> = HashMap::new();
-        let mut retries: HashMap<String, RetryEntry> = HashMap::new();
-        let mut failures: HashMap<String, u32> = HashMap::new();
-        let mut exhausted: HashSet<String> = HashSet::new();
-        let mut next_task_id: u64 = 1;
+        let mut state = RunState::new(&self.config);
         let (tx, rx) = mpsc::channel::<WorkerEvent>();
+        let poll_interval = Duration::from_millis(self.config.scheduler.poll_interval_ms.max(1));
+        let drain_timeout =
+            Duration::from_secs(options.drain_timeout_seconds.clamp(1, MAX_TIMEOUT_SECONDS));
         let mut poll_due = Instant::now();
         let mut cycle_count = 0u64;
+        let mut consecutive_poll_errors = 0u32;
         let mut stop_requested = false;
         let mut draining = false;
-        let drain_deadline =
-            Some(Instant::now() + Duration::from_secs(options.drain_timeout_seconds.max(1)));
+        let mut drain_started: Option<Instant> = None;
+        let mut fatal_error: Option<RuntimeError> = None;
+        let allow_continuation = !options.once;
 
         loop {
             while let Ok(event) = rx.try_recv() {
-                self.handle_worker_event(
-                    event,
-                    &mut scheduler,
-                    &mut running,
-                    &mut retries,
-                    &mut failures,
-                    &mut exhausted,
-                    &mut report,
-                )?;
+                if let Err(error) = self.handle_worker_event(event, &mut state, allow_continuation)
+                    && fatal_error.is_none()
+                {
+                    fatal_error = Some(error);
+                }
             }
 
             if options
                 .shutdown
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::SeqCst))
-                && !stop_requested
             {
                 stop_requested = true;
             }
 
-            if stop_requested && !draining {
+            if (stop_requested || fatal_error.is_some()) && !draining {
                 draining = true;
-                for task in running.values_mut() {
-                    task.cancel_requested = true;
-                    task.cancel.store(true, Ordering::SeqCst);
-                }
-                retries.clear();
+                drain_started = Some(Instant::now());
+                begin_drain(&mut state);
             }
 
             if draining {
-                if running.is_empty() {
+                if state.running.is_empty() {
                     break;
                 }
-                if drain_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    report.cancelled += running.len() as u64;
-                    running.clear();
+                if let Some(started) = drain_started
+                    && started.elapsed() >= drain_timeout
+                {
+                    state.report.pending_after_drain = state.running.len() as u64;
+                    for task in state.running.values() {
+                        let _ = state
+                            .scheduler
+                            .fail_terminal_now(task.slot_id, task.task_id);
+                    }
+                    state.running.clear();
                     break;
                 }
             } else {
                 let now = Instant::now();
-                if now >= poll_due {
-                    self.poll_cycle(
-                        &tx,
-                        &mut scheduler,
-                        &mut running,
-                        &mut retries,
-                        &mut failures,
-                        &mut exhausted,
-                        &mut next_task_id,
-                        &mut report,
-                    )?;
-                    cycle_count += 1;
-                    report.cycles = cycle_count;
-                    poll_due = Instant::now()
-                        + Duration::from_millis(self.config.scheduler.poll_interval_ms.max(1));
-                    if options.max_cycles.is_some_and(|max| cycle_count >= max) {
-                        stop_requested = true;
-                        draining = true;
-                        for task in running.values_mut() {
-                            task.cancel_requested = true;
-                            task.cancel.store(true, Ordering::SeqCst);
+                let can_poll = !(options.once && cycle_count >= 1);
+                if now >= poll_due && can_poll {
+                    let result = self.poll_cycle(&tx, &mut state);
+                    cycle_count = cycle_count.saturating_add(1);
+                    state.report.cycles = cycle_count;
+                    match result {
+                        Ok(()) => {
+                            consecutive_poll_errors = 0;
+                            poll_due = deadline_after(poll_interval);
                         }
-                        retries.clear();
+                        Err(error @ RuntimeError::Tracker(_)) if !options.once => {
+                            state.report.poll_errors = state.report.poll_errors.saturating_add(1);
+                            consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                            let base_ms = self.config.scheduler.poll_interval_ms.max(1);
+                            let cap_ms = self.config.scheduler.max_backoff_ms.max(base_ms);
+                            let delay = retry_delay(base_ms, cap_ms, consecutive_poll_errors);
+                            eprintln!("[rejentt] tracker poll failed: {error}");
+                            poll_due = deadline_after(delay);
+                        }
+                        Err(error) => {
+                            state.report.poll_errors = state.report.poll_errors.saturating_add(1);
+                            eprintln!("[rejentt] poll cycle failed: {error}");
+                            fatal_error = Some(error);
+                            begin_drain(&mut state);
+                            draining = true;
+                            drain_started = Some(Instant::now());
+                            continue;
+                        }
+                    }
+
+                    if options.max_cycles.is_some_and(|max| cycle_count >= max) {
+                        begin_drain(&mut state);
+                        draining = true;
+                        drain_started = Some(Instant::now());
                         continue;
                     }
                 }
 
-                self.dispatch_due_retries(
-                    &tx,
-                    &mut scheduler,
-                    &mut running,
-                    &mut retries,
-                    &mut next_task_id,
-                    &mut report,
-                )?;
+                self.enforce_stall_timeouts(&mut state);
 
-                if options.once && cycle_count >= 1 && running.is_empty() && retries.is_empty() {
+                if let Err(error) = self.dispatch_due_retries(&tx, &mut state)
+                    && fatal_error.is_none()
+                {
+                    fatal_error = Some(error);
+                    begin_drain(&mut state);
+                    draining = true;
+                    drain_started = Some(Instant::now());
+                    continue;
+                }
+
+                if options.once
+                    && cycle_count >= 1
+                    && state.running.is_empty()
+                    && state.retries.is_empty()
+                {
                     break;
                 }
             }
@@ -342,13 +441,16 @@ impl OrchestratorRuntime {
                 if until_poll < wait {
                     wait = until_poll;
                 }
-                if let Some(earliest) = retries.values().map(|entry| entry.due_at).min() {
+                if state.scheduler.free_slots() > 0
+                    && let Some(earliest) = state.retries.values().map(|entry| entry.due_at).min()
+                {
                     let until_retry = earliest.saturating_duration_since(now);
                     if until_retry < wait {
                         wait = until_retry;
                     }
                 }
-            } else if let Some(deadline) = drain_deadline {
+            } else if let Some(started) = drain_started {
+                let deadline = started + drain_timeout;
                 let until_deadline = deadline.saturating_duration_since(now);
                 if until_deadline < wait {
                     wait = until_deadline;
@@ -358,57 +460,54 @@ impl OrchestratorRuntime {
                 continue;
             }
             match rx.recv_timeout(wait) {
-                Ok(event) => self.handle_worker_event(
-                    event,
-                    &mut scheduler,
-                    &mut running,
-                    &mut retries,
-                    &mut failures,
-                    &mut exhausted,
-                    &mut report,
-                )?,
+                Ok(event) => {
+                    if let Err(error) =
+                        self.handle_worker_event(event, &mut state, allow_continuation)
+                        && fatal_error.is_none()
+                    {
+                        fatal_error = Some(error);
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    if running.is_empty() {
+                    if state.running.is_empty() {
                         break;
                     }
                 }
             }
         }
-        Ok(report)
+
+        if let Some(error) = fatal_error {
+            return Err(error);
+        }
+        Ok(state.report)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn poll_cycle(
         &mut self,
         tx: &Sender<WorkerEvent>,
-        scheduler: &mut Scheduler,
-        running: &mut HashMap<String, RunningTask>,
-        retries: &mut HashMap<String, RetryEntry>,
-        failures: &mut HashMap<String, u32>,
-        exhausted: &mut HashSet<String>,
-        next_task_id: &mut u64,
-        report: &mut RuntimeReport,
+        state: &mut RunState,
     ) -> Result<(), RuntimeError> {
         let issues = self.tracker.list_issues().map_err(RuntimeError::Tracker)?;
-        report.issues_seen = issues.len();
+        state.report.issues_seen = issues.len();
         let by_id: HashMap<String, &TrackerIssue> = issues
             .iter()
             .map(|issue| (issue.id.clone(), issue))
             .collect();
 
-        for (issue_id, task) in running.iter_mut() {
+        for (issue_id, task) in state.running.iter_mut() {
             let should_cancel = match by_id.get(issue_id) {
                 Some(issue) => !self.is_active(issue),
                 None => true,
             };
-            if should_cancel && !task.cancel_requested {
-                task.cancel_requested = true;
+            if should_cancel && task.cancel_reason == CancelReason::None {
+                task.cancel_reason = CancelReason::Reconciliation;
                 task.cancel.store(true, Ordering::SeqCst);
             }
         }
 
-        let retry_ids: Vec<String> = retries
+        let retry_ids: Vec<String> = state
+            .retries
             .iter()
             .filter_map(|(issue_id, _)| {
                 let keep = by_id
@@ -418,7 +517,8 @@ impl OrchestratorRuntime {
             })
             .collect();
         for issue_id in retry_ids {
-            retries.remove(&issue_id);
+            state.retries.remove(&issue_id);
+            state.retry_refresh_failures.remove(&issue_id);
         }
 
         let active_ids: HashSet<&str> = issues
@@ -426,14 +526,23 @@ impl OrchestratorRuntime {
             .filter(|issue| self.is_active(issue))
             .map(|issue| issue.id.as_str())
             .collect();
-        failures.retain(|id, _| active_ids.contains(id.as_str()));
-        exhausted.retain(|id| active_ids.contains(id.as_str()));
+        state
+            .failures
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        state
+            .exhausted
+            .retain(|id| active_ids.contains(id.as_str()));
+        state
+            .cleanup_attempted
+            .retain(|id| by_id.get(id).is_some_and(|issue| self.is_terminal(issue)));
 
         for issue in &issues {
             if self.is_terminal(issue)
-                && !running.contains_key(&issue.id)
-                && !retries.contains_key(&issue.id)
+                && !state.running.contains_key(&issue.id)
+                && !state.retries.contains_key(&issue.id)
+                && !state.cleanup_attempted.contains(&issue.id)
             {
+                state.cleanup_attempted.insert(issue.id.clone());
                 self.cleanup_terminal_workspace(issue);
             }
         }
@@ -443,9 +552,9 @@ impl OrchestratorRuntime {
             .filter(|issue| {
                 self.is_active(issue)
                     && self.is_routable(issue)
-                    && !running.contains_key(&issue.id)
-                    && !retries.contains_key(&issue.id)
-                    && !exhausted.contains(&issue.id)
+                    && !state.running.contains_key(&issue.id)
+                    && !state.retries.contains_key(&issue.id)
+                    && !state.exhausted.contains(&issue.id)
             })
             .collect();
         candidates.sort_by(|left, right| {
@@ -465,70 +574,78 @@ impl OrchestratorRuntime {
         });
 
         for issue in candidates {
-            if scheduler.free_slots() == 0 {
+            if state.scheduler.free_slots() == 0 {
                 break;
             }
-            self.dispatch_issue(issue, 0, tx, scheduler, running, next_task_id, report)?;
+            self.dispatch_issue(issue, 0, tx, state)?;
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_due_retries(
         &mut self,
         tx: &Sender<WorkerEvent>,
-        scheduler: &mut Scheduler,
-        running: &mut HashMap<String, RunningTask>,
-        retries: &mut HashMap<String, RetryEntry>,
-        next_task_id: &mut u64,
-        report: &mut RuntimeReport,
+        state: &mut RunState,
     ) -> Result<(), RuntimeError> {
         let now = Instant::now();
-        let mut due: Vec<(String, u32, u32)> = retries
+        let mut due: Vec<(String, u32)> = state
+            .retries
             .iter()
             .filter(|(_, entry)| entry.due_at <= now)
-            .map(|(issue_id, entry)| (issue_id.clone(), entry.attempt, entry.attempt))
+            .map(|(issue_id, entry)| (issue_id.clone(), entry.attempt))
             .collect();
-        due.sort_by_key(|(_, _, attempt)| *attempt);
-        for (issue_id, attempt, _) in due {
-            if running.contains_key(&issue_id) {
+        due.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+        for (issue_id, attempt) in due {
+            if state.running.contains_key(&issue_id) {
                 continue;
             }
-            if scheduler.free_slots() == 0 {
-                if let Some(entry) = retries.get_mut(&issue_id) {
-                    entry.due_at = now + Duration::from_millis(50);
-                }
-                continue;
+            if state.scheduler.free_slots() == 0 {
+                break;
             }
-            retries.remove(&issue_id);
+            state.retries.remove(&issue_id);
             match self.tracker.get_issue(&issue_id) {
                 Ok(Some(issue)) if self.is_active(&issue) && self.is_routable(&issue) => {
-                    self.dispatch_issue(
-                        &issue,
-                        attempt,
-                        tx,
-                        scheduler,
-                        running,
-                        next_task_id,
-                        report,
-                    )?;
+                    state.retry_refresh_failures.remove(&issue_id);
+                    self.dispatch_issue(&issue, attempt, tx, state)?;
                 }
                 Ok(Some(issue)) if self.is_terminal(&issue) => {
-                    self.cleanup_terminal_workspace(&issue);
+                    state.retry_refresh_failures.remove(&issue_id);
+                    if state.cleanup_attempted.insert(issue.id.clone()) {
+                        self.cleanup_terminal_workspace(&issue);
+                    }
                 }
-                Ok(Some(_)) | Ok(None) => {}
+                Ok(Some(_)) | Ok(None) => {
+                    state.retry_refresh_failures.remove(&issue_id);
+                }
                 Err(error) => {
+                    state.report.tracker_errors = state.report.tracker_errors.saturating_add(1);
+                    let refresh_failures = state
+                        .retry_refresh_failures
+                        .entry(issue_id.clone())
+                        .and_modify(|count| *count = count.saturating_add(1))
+                        .or_insert(1);
+                    let limit = self.config.scheduler.max_retries.max(1);
+                    if *refresh_failures >= limit {
+                        state.retry_refresh_failures.remove(&issue_id);
+                        state.exhausted.insert(issue_id.clone());
+                        state.report.terminal_failures =
+                            state.report.terminal_failures.saturating_add(1);
+                        eprintln!(
+                            "[rejentt] retry refresh failed for issue {issue_id}; marking exhausted: {error}"
+                        );
+                        continue;
+                    }
                     let next_attempt = attempt.saturating_add(1);
                     let delay = retry_delay(
                         self.config.scheduler.initial_backoff_ms,
                         self.config.scheduler.max_backoff_ms,
                         next_attempt,
                     );
-                    retries.insert(
+                    state.retries.insert(
                         issue_id,
                         RetryEntry {
                             attempt: next_attempt,
-                            due_at: Instant::now() + delay,
+                            due_at: deadline_after(delay),
                         },
                     );
                     eprintln!("[rejentt] retry refresh failed: {error}");
@@ -538,24 +655,30 @@ impl OrchestratorRuntime {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_issue(
         &mut self,
         issue: &TrackerIssue,
         attempt: u32,
         tx: &Sender<WorkerEvent>,
-        scheduler: &mut Scheduler,
-        running: &mut HashMap<String, RunningTask>,
-        next_task_id: &mut u64,
-        report: &mut RuntimeReport,
+        state: &mut RunState,
     ) -> Result<(), RuntimeError> {
-        let task_id = TaskId::new(*next_task_id);
-        *next_task_id = next_task_id.wrapping_add(1);
-        scheduler
+        let task_id = TaskId::new(state.next_task_id);
+        state.next_task_id = state.next_task_id.wrapping_add(1);
+        state
+            .scheduler
             .enqueue(task_id)
             .map_err(RuntimeError::Scheduler)?;
-        let (slot_id, claimed_id) = scheduler.claim_next().map_err(RuntimeError::Scheduler)?;
-        debug_assert_eq!(task_id, claimed_id);
+        let (slot_id, claimed_id) = state.scheduler.claim_next().map_err(|error| {
+            let _ = state.scheduler.cancel(task_id);
+            RuntimeError::Scheduler(error)
+        })?;
+        if claimed_id != task_id {
+            let _ = state.scheduler.cancel(task_id);
+            let _ = state.scheduler.fail_terminal_now(slot_id, claimed_id);
+            return Err(RuntimeError::Scheduler(SchedulerError::AlreadyClaimed {
+                id: task_id,
+            }));
+        }
         let workspace_key = workspace_key(issue);
         let cancel = Arc::new(AtomicBool::new(false));
         let context = WorkerContext {
@@ -573,7 +696,12 @@ impl OrchestratorRuntime {
         let spawn_result = thread::Builder::new()
             .name(format!("rejentt-worker-{}", task_id.value()))
             .spawn(move || {
-                let outcome = execute_issue(context);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    execute_issue(context)
+                }))
+                .unwrap_or_else(|_| WorkerOutcome::Failed {
+                    error: "worker panicked".to_string(),
+                });
                 let _ = event_tx.send(WorkerEvent {
                     issue_id: thread_issue_id,
                     task_id,
@@ -581,83 +709,150 @@ impl OrchestratorRuntime {
                     outcome,
                 });
             });
-        if let Err(error) = spawn_result {
-            let _ = scheduler.fail_terminal_now(slot_id, task_id);
-            return Err(RuntimeError::ThreadSpawn {
-                source: error.to_string(),
-            });
-        }
-        running.insert(
+        let handle = match spawn_result {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = state.scheduler.fail_terminal_now(slot_id, task_id);
+                state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
+                eprintln!(
+                    "[rejentt] issue {} failed: worker spawn failed: {error}",
+                    issue.identifier
+                );
+                self.record_failure(
+                    &issue_id,
+                    &issue.identifier,
+                    &format!("worker spawn failed: {error}"),
+                    state,
+                );
+                return Ok(());
+            }
+        };
+        state.running.insert(
             issue_id,
             RunningTask {
                 slot_id,
                 task_id,
                 cancel,
-                cancel_requested: false,
+                cancel_reason: CancelReason::None,
                 identifier: issue.identifier.clone(),
+                workspace_key,
+                started_at: Instant::now(),
+                handle: Some(handle),
             },
         );
-        report.dispatched += 1;
+        state.report.dispatched = state.report.dispatched.saturating_add(1);
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn enforce_stall_timeouts(&self, state: &mut RunState) {
+        let limit = Duration::from_secs(self.config.scheduler.stall_timeout_seconds);
+        let mut newly_stalled = 0u64;
+        for task in state.running.values_mut() {
+            if task.cancel_reason == CancelReason::None && task.started_at.elapsed() >= limit {
+                task.cancel_reason = CancelReason::Stall;
+                task.cancel.store(true, Ordering::SeqCst);
+                newly_stalled = newly_stalled.saturating_add(1);
+                eprintln!(
+                    "[rejentt] issue {} stalled after {}s; requesting cancellation",
+                    task.identifier, self.config.scheduler.stall_timeout_seconds
+                );
+            }
+        }
+        state.report.stalls_detected = state.report.stalls_detected.saturating_add(newly_stalled);
+    }
+
     fn handle_worker_event(
         &mut self,
         event: WorkerEvent,
-        scheduler: &mut Scheduler,
-        running: &mut HashMap<String, RunningTask>,
-        retries: &mut HashMap<String, RetryEntry>,
-        failures: &mut HashMap<String, u32>,
-        exhausted: &mut HashSet<String>,
-        report: &mut RuntimeReport,
+        state: &mut RunState,
+        allow_continuation: bool,
     ) -> Result<(), RuntimeError> {
-        let Some(task) = running.remove(&event.issue_id) else {
+        match state.running.get(&event.issue_id) {
+            None => return Ok(()),
+            Some(task) if task.task_id != event.task_id || task.slot_id != event.slot_id => {
+                eprintln!(
+                    "[rejentt] ignoring mismatched worker event for issue {}",
+                    event.issue_id
+                );
+                return Ok(());
+            }
+            Some(_) => {}
+        }
+        let Some(mut task) = state.running.remove(&event.issue_id) else {
             return Ok(());
         };
-        if task.task_id != event.task_id || task.slot_id != event.slot_id {
-            eprintln!(
-                "[rejentt] ignoring mismatched worker event for issue {}",
-                event.issue_id
-            );
-            return Ok(());
+        if let Some(handle) = task.handle.take() {
+            let _ = handle.join();
         }
-        let cancelled_by_flag = task.cancel_requested || task.cancel.load(Ordering::SeqCst);
+        let stalled = task.cancel_reason == CancelReason::Stall;
         match event.outcome {
-            WorkerOutcome::Cancelled => {
-                if let Err(error) = scheduler.cancel(task.task_id)
-                    && !matches!(error, SchedulerError::NotFound { .. })
-                {
-                    return Err(RuntimeError::Scheduler(error));
-                }
-                report.cancelled += 1;
-            }
             WorkerOutcome::Succeeded { thread_id, turn_id } => {
-                if cancelled_by_flag {
-                    if let Err(error) = scheduler.cancel(task.task_id)
-                        && !matches!(error, SchedulerError::NotFound { .. })
-                    {
-                        return Err(RuntimeError::Scheduler(error));
-                    }
-                    report.cancelled += 1;
+                if stalled {
+                    state
+                        .scheduler
+                        .fail_terminal_now(task.slot_id, task.task_id)
+                        .map_err(RuntimeError::Scheduler)?;
+                    state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
+                    eprintln!(
+                        "[rejentt] issue {} completed after being marked stalled; scheduling failure handling",
+                        task.identifier
+                    );
+                    self.record_failure(
+                        &event.issue_id,
+                        &task.identifier,
+                        "stalled task completed after cancellation was requested",
+                        state,
+                    );
                     return Ok(());
                 }
-                scheduler
+                if task.cancel_reason != CancelReason::None {
+                    self.cancel_task(&task, state)?;
+                    return Ok(());
+                }
+                state
+                    .scheduler
                     .complete(task.slot_id, task.task_id)
                     .map_err(RuntimeError::Scheduler)?;
-                failures.remove(&event.issue_id);
-                exhausted.remove(&event.issue_id);
-                report.completed += 1;
-                if let Some(state) = self.config.tracker.completed_state.clone() {
-                    self.tracker
-                        .set_issue_state(&event.issue_id, state.trim())
-                        .map_err(RuntimeError::Tracker)?;
-                } else {
-                    retries.insert(
+                state.failures.remove(&event.issue_id);
+                state.exhausted.remove(&event.issue_id);
+                state.report.completed = state.report.completed.saturating_add(1);
+                if let Some(completed_state) = self.config.tracker.completed_state.clone() {
+                    match self
+                        .tracker
+                        .set_issue_state(&event.issue_id, completed_state.trim())
+                    {
+                        Ok(()) => {
+                            state.cleanup_attempted.insert(event.issue_id.clone());
+                            self.cleanup_workspace(&task.workspace_key, &task.identifier);
+                        }
+                        Err(error) => {
+                            state.report.tracker_errors =
+                                state.report.tracker_errors.saturating_add(1);
+                            state.report.state_update_failures =
+                                state.report.state_update_failures.saturating_add(1);
+                            eprintln!(
+                                "[rejentt] tracker state update failed for {}: {error}",
+                                task.identifier
+                            );
+                            if allow_continuation {
+                                state.retries.insert(
+                                    event.issue_id,
+                                    RetryEntry {
+                                        attempt: 1,
+                                        due_at: deadline_after(Duration::from_millis(
+                                            CONTINUATION_RETRY_MS,
+                                        )),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                } else if allow_continuation {
+                    state.retries.insert(
                         event.issue_id,
                         RetryEntry {
                             attempt: 1,
-                            due_at: Instant::now() + Duration::from_millis(1_000),
+                            due_at: deadline_after(Duration::from_millis(CONTINUATION_RETRY_MS)),
                         },
                     );
                 }
@@ -666,58 +861,109 @@ impl OrchestratorRuntime {
                     task.identifier, thread_id, turn_id
                 );
             }
-            WorkerOutcome::Failed { error } => {
-                if cancelled_by_flag {
-                    if let Err(cancel_error) = scheduler.cancel(task.task_id)
-                        && !matches!(cancel_error, SchedulerError::NotFound { .. })
-                    {
-                        return Err(RuntimeError::Scheduler(cancel_error));
-                    }
-                    report.cancelled += 1;
-                    return Ok(());
-                }
-                scheduler
-                    .fail_terminal_now(task.slot_id, task.task_id)
-                    .map_err(RuntimeError::Scheduler)?;
-                report.failed_attempts += 1;
-                eprintln!("[rejentt] issue {} failed: {error}", task.identifier);
-                let failure_count = failures
-                    .get(&event.issue_id)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                failures.insert(event.issue_id.clone(), failure_count);
-                if failure_count > self.config.scheduler.max_retries {
-                    exhausted.insert(event.issue_id);
-                    report.terminal_failures += 1;
+            WorkerOutcome::Cancelled => {
+                if stalled {
+                    state
+                        .scheduler
+                        .fail_terminal_now(task.slot_id, task.task_id)
+                        .map_err(RuntimeError::Scheduler)?;
+                    state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
                     eprintln!(
-                        "[rejentt] issue {} exhausted retries ({})",
-                        task.identifier, failure_count
+                        "[rejentt] issue {} cancelled after stall timeout",
+                        task.identifier
                     );
+                    self.record_failure(&event.issue_id, &task.identifier, "stalled", state);
                 } else {
-                    let attempt = failure_count;
-                    let delay = retry_delay(
-                        self.config.scheduler.initial_backoff_ms,
-                        self.config.scheduler.max_backoff_ms,
-                        attempt,
+                    self.cancel_task(&task, state)?;
+                }
+            }
+            WorkerOutcome::Failed { error } => {
+                if stalled {
+                    state
+                        .scheduler
+                        .fail_terminal_now(task.slot_id, task.task_id)
+                        .map_err(RuntimeError::Scheduler)?;
+                    state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
+                    eprintln!(
+                        "[rejentt] issue {} stalled and failed: {error}",
+                        task.identifier
                     );
-                    retries.insert(
-                        event.issue_id,
-                        RetryEntry {
-                            attempt,
-                            due_at: Instant::now() + delay,
-                        },
+                    self.record_failure(
+                        &event.issue_id,
+                        &task.identifier,
+                        &format!("stalled: {error}"),
+                        state,
                     );
-                    report.retries_scheduled += 1;
+                } else if task.cancel_reason != CancelReason::None {
+                    self.cancel_task(&task, state)?;
+                } else {
+                    state
+                        .scheduler
+                        .fail_terminal_now(task.slot_id, task.task_id)
+                        .map_err(RuntimeError::Scheduler)?;
+                    state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
+                    eprintln!("[rejentt] issue {} failed: {error}", task.identifier);
+                    self.record_failure(&event.issue_id, &task.identifier, &error, state);
                 }
             }
         }
         Ok(())
     }
 
+    fn cancel_task(&self, task: &RunningTask, state: &mut RunState) -> Result<(), RuntimeError> {
+        if let Err(error) = state.scheduler.cancel(task.task_id)
+            && !matches!(error, SchedulerError::NotFound { .. })
+        {
+            return Err(RuntimeError::Scheduler(error));
+        }
+        state.report.cancelled = state.report.cancelled.saturating_add(1);
+        Ok(())
+    }
+
+    fn record_failure(&self, issue_id: &str, identifier: &str, error: &str, state: &mut RunState) {
+        let failure_count = state
+            .failures
+            .get(issue_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        state.failures.insert(issue_id.to_string(), failure_count);
+        if failure_count > self.config.scheduler.max_retries {
+            state.exhausted.insert(issue_id.to_string());
+            state.report.terminal_failures = state.report.terminal_failures.saturating_add(1);
+            eprintln!(
+                "[rejentt] issue {} exhausted retries after {} failure(s): {error}",
+                identifier, failure_count
+            );
+        } else {
+            let delay = retry_delay(
+                self.config.scheduler.initial_backoff_ms,
+                self.config.scheduler.max_backoff_ms,
+                failure_count,
+            );
+            state.retries.insert(
+                issue_id.to_string(),
+                RetryEntry {
+                    attempt: failure_count,
+                    due_at: deadline_after(delay),
+                },
+            );
+            state.report.retries_scheduled = state.report.retries_scheduled.saturating_add(1);
+            eprintln!(
+                "[rejentt] issue {} failed attempt {}; retrying in {}ms: {error}",
+                identifier,
+                failure_count,
+                delay.as_millis()
+            );
+        }
+    }
+
     fn cleanup_terminal_workspace(&self, issue: &TrackerIssue) {
-        let key = workspace_key(issue);
-        let Ok(dir) = self.workspace.workspace_dir_named(&key) else {
+        self.cleanup_workspace(&workspace_key(issue), &issue.identifier);
+    }
+
+    fn cleanup_workspace(&self, key: &str, identifier: &str) {
+        let Ok(dir) = self.workspace.workspace_dir_named(key) else {
             return;
         };
         if !dir.exists() {
@@ -729,36 +975,27 @@ impl OrchestratorRuntime {
                     let args: Vec<&str> = parts[1..].iter().map(String::as_str).collect();
                     let cancel = AtomicBool::new(false);
                     if let Err(error) = self.workspace.run_hook_named_cancellable(
-                        &key,
+                        key,
                         &parts[0],
                         &args,
                         Duration::from_secs(self.config.workspace.hook_timeout_seconds),
                         &cancel,
                     ) {
-                        eprintln!(
-                            "[rejentt] before_remove hook failed for {}: {error}",
-                            issue.identifier
-                        );
+                        eprintln!("[rejentt] before_remove hook failed for {identifier}: {error}");
                         return;
                     }
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!(
-                        "[rejentt] invalid before_remove hook for {}: {error}",
-                        issue.identifier
-                    );
+                    eprintln!("[rejentt] invalid before_remove hook for {identifier}: {error}");
                     return;
                 }
             }
         }
-        if let Err(error) = self.workspace.remove_named(&key)
+        if let Err(error) = self.workspace.remove_named(key)
             && !matches!(error, WorkspaceError::NotFoundKey { .. })
         {
-            eprintln!(
-                "[rejentt] terminal workspace cleanup failed for {}: {error}",
-                issue.identifier
-            );
+            eprintln!("[rejentt] terminal workspace cleanup failed for {identifier}: {error}");
         }
     }
 
@@ -801,6 +1038,16 @@ impl OrchestratorRuntime {
             .iter()
             .all(|required| labels.contains(&required.trim().to_ascii_lowercase()))
     }
+}
+
+fn begin_drain(state: &mut RunState) {
+    for task in state.running.values_mut() {
+        if task.cancel_reason == CancelReason::None {
+            task.cancel_reason = CancelReason::Shutdown;
+        }
+        task.cancel.store(true, Ordering::SeqCst);
+    }
+    state.retries.clear();
 }
 
 fn execute_issue(context: WorkerContext) -> WorkerOutcome {
@@ -868,9 +1115,18 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
                 if matches!(error, WorkspaceError::HookCancelled { .. })
                     || context.cancel.load(Ordering::SeqCst)
                 {
+                    if let Err(cleanup) = context.workspace.remove_named(key) {
+                        eprintln!(
+                            "[rejentt] failed to clean up cancelled workspace after hook: {cleanup}"
+                        );
+                    }
                     return WorkerOutcome::Cancelled;
                 }
-                let _ = context.workspace.remove_named(key);
+                if let Err(cleanup) = context.workspace.remove_named(key) {
+                    eprintln!(
+                        "[rejentt] failed to clean up workspace after after_create failure: {cleanup}"
+                    );
+                }
                 return WorkerOutcome::Failed {
                     error: format!("after_create hook failed: {error}"),
                 };
@@ -878,6 +1134,9 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
         }
     }
     if context.cancel.load(Ordering::SeqCst) {
+        if created && let Err(error) = context.workspace.remove_named(key) {
+            eprintln!("[rejentt] failed to clean up cancelled workspace: {error}");
+        }
         return WorkerOutcome::Cancelled;
     }
     let prompt = render_prompt(
@@ -953,13 +1212,10 @@ fn retry_delay(initial_ms: u64, max_ms: u64, attempt: u32) -> Duration {
     Duration::from_millis(delay.max(1))
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+fn deadline_after(duration: Duration) -> Instant {
+    Instant::now()
+        .checked_add(duration)
+        .unwrap_or_else(Instant::now)
 }
 
 /// Derives a deterministic, safe workspace key for an issue.
@@ -978,9 +1234,15 @@ pub fn workspace_key(issue: &TrackerIssue) -> String {
     if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
         sanitized = "issue".to_string();
     }
-    let key = format!("{sanitized}-{:016x}", fnv1a64(issue.id.as_bytes()));
+    let digest = Sha256::digest(issue.id.as_bytes());
+    let mut hash = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        use std::fmt::Write as _;
+        let _ = write!(hash, "{byte:02x}");
+    }
+    let key = format!("{sanitized}-{hash}");
     if validate_workspace_key(&key).is_err() {
-        format!("issue-{:016x}", fnv1a64(issue.id.as_bytes()))
+        format!("issue-{hash}")
     } else {
         key
     }
@@ -1049,17 +1311,50 @@ pub fn parse_hook_command(command: &str) -> Result<Vec<String>, String> {
 }
 
 /// Renders the configured prompt template with issue and attempt fields.
+///
+/// Placeholders are replaced in a single pass over the template, so text
+/// coming from issue fields cannot introduce or expand additional
+/// placeholders.
 pub fn render_prompt(template: &str, issue: &TrackerIssue, attempt: u32) -> String {
     let description = issue.description.as_deref().unwrap_or("");
     let url = issue.url.as_deref().unwrap_or("");
-    template
-        .replace("{{issue.identifier}}", &issue.identifier)
-        .replace("{{issue.title}}", &issue.title)
-        .replace("{{issue.description}}", description)
-        .replace("{{issue.state}}", &issue.state)
-        .replace("{{issue.id}}", &issue.id)
-        .replace("{{issue.url}}", url)
-        .replace("{{attempt}}", &attempt.to_string())
+    let attempt_text = attempt.to_string();
+    let replacements: [(&str, &str); 7] = [
+        ("{{issue.identifier}}", &issue.identifier),
+        ("{{issue.title}}", &issue.title),
+        ("{{issue.description}}", description),
+        ("{{issue.state}}", &issue.state),
+        ("{{issue.id}}", &issue.id),
+        ("{{issue.url}}", url),
+        ("{{attempt}}", &attempt_text),
+    ];
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        let next = replacements
+            .iter()
+            .filter_map(|(placeholder, value)| {
+                rest.find(placeholder)
+                    .map(|index| (index, *placeholder, *value))
+            })
+            .min_by(|left, right| {
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| right.1.len().cmp(&left.1.len()))
+            });
+        match next {
+            Some((index, placeholder, value)) => {
+                rendered.push_str(&rest[..index]);
+                rendered.push_str(value);
+                rest = &rest[index + placeholder.len()..];
+            }
+            None => {
+                rendered.push_str(rest);
+                break;
+            }
+        }
+    }
+    rendered
 }
 
 #[cfg(test)]
@@ -1185,6 +1480,7 @@ done
                 ..RuntimeOptions::default()
             })
             .expect("run");
+        assert_eq!(report.cycles, 1, "{}", report.summary());
         assert_eq!(report.completed, 1, "{}", report.summary());
         assert_eq!(report.dispatched, 1, "{}", report.summary());
         assert!(marker.exists(), "agent turn request was not received");
@@ -1194,7 +1490,10 @@ done
                 .expect("json");
         assert_eq!(issues[0]["state"], "done");
         assert_eq!(issues[1]["state"], "todo");
-        // Second run_once reconciles terminal issue workspace cleanup.
+        let ws_root = dir.path().join("workspaces");
+        let remaining = fs::read_dir(&ws_root).expect("read root").count();
+        assert_eq!(remaining, 0, "terminal workspace should be removed");
+        // A second run reconciles the already-terminal issue without work.
         let report = runtime
             .run(RuntimeOptions {
                 once: true,
@@ -1202,9 +1501,49 @@ done
             })
             .expect("second run");
         assert_eq!(report.completed, 0);
-        let ws_root = dir.path().join("workspaces");
-        let remaining = fs::read_dir(&ws_root).expect("read root").count();
-        assert_eq!(remaining, 0, "terminal workspace should be removed");
+        assert_eq!(report.cycles, 1);
+    }
+
+    #[test]
+    fn run_once_without_completed_state_stops_after_one_successful_attempt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let marker = dir.path().join("turn-started");
+        let script = write_script(
+            dir.path(),
+            "codex.sh",
+            &success_script(&marker.display().to_string()),
+        );
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([
+                {
+                    "id": "150",
+                    "identifier": "ORC-50",
+                    "title": "No completion state",
+                    "state": "todo"
+                }
+            ]),
+        );
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.tracker.completed_state = None;
+        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let started = Instant::now();
+        let report = runtime
+            .run(RuntimeOptions {
+                once: true,
+                ..RuntimeOptions::default()
+            })
+            .expect("run");
+        assert_eq!(report.completed, 1, "{}", report.summary());
+        assert_eq!(report.dispatched, 1, "{}", report.summary());
+        assert_eq!(report.cycles, 1, "{}", report.summary());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "once mode must not wait for a continuation retry: {:?}",
+            started.elapsed()
+        );
+        assert!(marker.exists());
     }
 
     #[test]
@@ -1320,6 +1659,205 @@ done
     }
 
     #[test]
+    fn external_shutdown_cancels_active_worker_and_drains() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let started_marker = dir.path().join("turn-started");
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([
+                {
+                    "id": "401",
+                    "identifier": "ORC-5",
+                    "title": "Slow issue",
+                    "state": "todo"
+                }
+            ]),
+        );
+        let script = write_script(
+            dir.path(),
+            "slow.sh",
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr-1"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"turn-1"}}}}}}'
+      printf '%s\n' started > "{}"
+      sleep 30
+      ;;
+  esac
+done
+"#,
+                started_marker.display()
+            ),
+        );
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_thread = Arc::clone(&shutdown);
+        let started = Instant::now();
+        let runner = thread::spawn(move || {
+            runtime.run(RuntimeOptions {
+                shutdown: Some(shutdown_thread),
+                ..RuntimeOptions::default()
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started_marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started_marker.exists(), "worker did not start in time");
+        shutdown.store(true, Ordering::SeqCst);
+        let report = runner.join().expect("runtime thread").expect("run");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "shutdown drain took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.cancelled, 1, "{}", report.summary());
+    }
+
+    #[test]
+    fn stalled_worker_is_cancelled_and_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([
+                {
+                    "id": "501",
+                    "identifier": "ORC-6",
+                    "title": "Stalling issue",
+                    "state": "todo"
+                }
+            ]),
+        );
+        let script = write_script(
+            dir.path(),
+            "stall.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      sleep 30
+      ;;
+  esac
+done
+"#,
+        );
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.max_retries = 0;
+        config.scheduler.stall_timeout_seconds = 1;
+        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let started = Instant::now();
+        let report = runtime
+            .run(RuntimeOptions {
+                once: true,
+                drain_timeout_seconds: 5,
+                ..RuntimeOptions::default()
+            })
+            .expect("run");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stall cancellation took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.stalls_detected, 1, "{}", report.summary());
+        assert_eq!(report.failed_attempts, 1, "{}", report.summary());
+        assert_eq!(report.terminal_failures, 1, "{}", report.summary());
+    }
+
+    #[test]
+    fn max_concurrent_tasks_is_enforced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let lock_dir = dir.path().join("busy");
+        let overlap_marker = dir.path().join("overlap");
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([
+                {"id": "601", "identifier": "ORC-7", "title": "One", "state": "todo"},
+                {"id": "602", "identifier": "ORC-8", "title": "Two", "state": "todo"}
+            ]),
+        );
+        let script = write_script(
+            dir.path(),
+            "exclusive.sh",
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr-1"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"turn-1"}}}}}}'
+      if ! mkdir "{}" 2>/dev/null; then
+        touch "{}"
+      fi
+      sleep 0.02
+      rmdir "{}" 2>/dev/null || true
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr-1","turn":{{"id":"turn-1","status":"completed"}}}}}}'
+      ;;
+  esac
+done
+"#,
+                lock_dir.display(),
+                overlap_marker.display(),
+                lock_dir.display()
+            ),
+        );
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.max_concurrent_tasks = 1;
+        config.scheduler.poll_interval_ms = 10;
+        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let run_shutdown = Arc::clone(&shutdown);
+        let runner = thread::spawn(move || {
+            runtime.run(RuntimeOptions {
+                shutdown: Some(run_shutdown),
+                drain_timeout_seconds: 5,
+                ..RuntimeOptions::default()
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            let issues: Vec<serde_json::Value> =
+                serde_json::from_str(&fs::read_to_string(&tracker_path).expect("issues"))
+                    .expect("json");
+            if issues.iter().all(|issue| issue["state"] == "done") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        shutdown.store(true, Ordering::SeqCst);
+        let report = runner.join().expect("runtime thread").expect("run");
+        assert_eq!(report.completed, 2, "{}", report.summary());
+        assert_eq!(report.pending_after_drain, 0, "{}", report.summary());
+        assert!(
+            !overlap_marker.exists(),
+            "concurrent tasks overlapped despite max_concurrent_tasks=1"
+        );
+    }
+
+    #[test]
     fn hook_command_parser_supports_quotes_and_rejects_malformed() {
         let parts = parse_hook_command("sh -c 'printf hello'").expect("parse");
         assert_eq!(parts, vec!["sh", "-c", "printf hello"]);
@@ -1340,6 +1878,20 @@ done
     }
 
     #[test]
+    fn prompt_rendering_does_not_expand_placeholders_from_issue_fields() {
+        let issue = TrackerIssue::new("9", "ORC-9", "{{issue.description}}", "todo");
+        let rendered = render_prompt(
+            "title={{issue.title}} desc={{issue.description}} attempt={{attempt}}",
+            &issue,
+            u32::MAX,
+        );
+        assert_eq!(
+            rendered,
+            "title={{issue.description}} desc= attempt=4294967295"
+        );
+    }
+
+    #[test]
     fn workspace_keys_are_deterministic_and_safe() {
         let issue = TrackerIssue::new("9", "../weird identifier#1", "Title", "todo");
         let key = workspace_key(&issue);
@@ -1354,5 +1906,307 @@ done
                 "todo"
             ))
         );
+    }
+    #[test]
+    fn from_config_rejects_disabled_invalid_and_non_isolated_configuration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([{
+                "id": "1",
+                "identifier": "APP-1",
+                "title": "One",
+                "state": "todo"
+            }]),
+        );
+
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.tracker.enabled = false;
+        assert!(matches!(
+            OrchestratorRuntime::from_config(config).expect_err("disabled"),
+            RuntimeError::TrackerDisabled
+        ));
+
+        let missing_tracker = dir.path().join("missing.json");
+        let config = base_config(dir.path(), &missing_tracker, &script);
+        assert!(matches!(
+            OrchestratorRuntime::from_config(config).expect_err("missing tracker"),
+            RuntimeError::Tracker(_)
+        ));
+
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.workspace.isolate_per_issue = false;
+        assert!(matches!(
+            OrchestratorRuntime::from_config(config).expect_err("isolation required"),
+            RuntimeError::Config(ConfigError::ValidationError { .. })
+        ));
+
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.workspace.after_create = Some("/bin/sh 'unterminated".to_string());
+        assert!(matches!(
+            OrchestratorRuntime::from_config(config).expect_err("malformed hook"),
+            RuntimeError::InvalidHook { .. }
+        ));
+
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.tracker.provider = "unknown".to_string();
+        assert!(matches!(
+            OrchestratorRuntime::from_config(config).expect_err("bad provider"),
+            RuntimeError::Config(ConfigError::ValidationError { .. })
+        ));
+    }
+
+    #[test]
+    fn after_create_hook_failure_cleans_workspace_and_exhausts_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let marker = dir.path().join("turn-started");
+        let script = write_script(
+            dir.path(),
+            "success.sh",
+            &success_script(&marker.display().to_string()),
+        );
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([{
+                "id": "701",
+                "identifier": "APP-70",
+                "title": "Hook fails",
+                "state": "todo"
+            }]),
+        );
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.max_retries = 1;
+        config.scheduler.initial_backoff_ms = 5;
+        config.scheduler.max_backoff_ms = 10;
+        config.workspace.after_create = Some("/bin/sh -c 'exit 7'".to_string());
+        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let report = runtime
+            .run(RuntimeOptions {
+                once: true,
+                ..RuntimeOptions::default()
+            })
+            .expect("run");
+        assert_eq!(report.completed, 0, "{}", report.summary());
+        assert_eq!(report.failed_attempts, 2, "{}", report.summary());
+        assert_eq!(report.retries_scheduled, 1, "{}", report.summary());
+        assert_eq!(report.terminal_failures, 1, "{}", report.summary());
+        assert!(!marker.exists(), "agent must not start after hook failure");
+        let ws_root = dir.path().join("workspaces");
+        assert_eq!(
+            fs::read_dir(&ws_root).expect("read root").count(),
+            0,
+            "failed hook workspace must be removed"
+        );
+    }
+
+    #[test]
+    fn reconciliation_cancels_terminal_issue_and_cleans_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let started_marker = dir.path().join("turn-started");
+        let issue = serde_json::json!([{
+            "id": "801",
+            "identifier": "APP-80",
+            "title": "Reconcile",
+            "state": "todo"
+        }]);
+        write_issues(&tracker_path, &issue);
+        let script = write_script(
+            dir.path(),
+            "slow.sh",
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr-1"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"turn-1"}}}}}}'
+      printf '%s\n' started > "{}"
+      sleep 30
+      ;;
+  esac
+done
+"#,
+                started_marker.display()
+            ),
+        );
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let run_shutdown = Arc::clone(&shutdown);
+        let runner = thread::spawn(move || {
+            runtime.run(RuntimeOptions {
+                shutdown: Some(run_shutdown),
+                drain_timeout_seconds: 5,
+                ..RuntimeOptions::default()
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started_marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started_marker.exists(), "worker did not start");
+
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([{
+                "id": "801",
+                "identifier": "APP-80",
+                "title": "Reconcile",
+                "state": "done"
+            }]),
+        );
+        let ws_root = dir.path().join("workspaces");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if fs::read_dir(&ws_root)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        shutdown.store(true, Ordering::SeqCst);
+        let report = runner.join().expect("runtime thread").expect("run");
+        assert_eq!(report.completed, 0, "{}", report.summary());
+        assert_eq!(report.cancelled, 1, "{}", report.summary());
+        assert_eq!(report.pending_after_drain, 0, "{}", report.summary());
+        assert_eq!(
+            fs::read_dir(&ws_root).expect("read root").count(),
+            0,
+            "terminal issue workspace must be cleaned"
+        );
+    }
+
+    #[test]
+    fn retry_refresh_errors_are_bounded_in_once_mode() {
+        struct RefreshErrorStore {
+            issues: Vec<TrackerIssue>,
+        }
+        impl IssueStore for RefreshErrorStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(self.issues.clone())
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Err(TrackerError::IoError {
+                    operation: "test refresh".to_string(),
+                    source: "simulated refresh failure".to_string(),
+                })
+            }
+            fn set_issue_state(&mut self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_root = dir.path().join("workspaces");
+        fs::create_dir_all(&ws_root).expect("workspace root");
+        let script = write_script(
+            dir.path(),
+            "failing.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"failed"}}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let mut config = base_config(dir.path(), &dir.path().join("unused.json"), &script);
+        config.scheduler.max_retries = 1;
+        config.scheduler.initial_backoff_ms = 5;
+        config.scheduler.max_backoff_ms = 10;
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let workspace = WorkspaceManager::new(&ws_root, &supervisor).expect("workspace");
+        let issue = TrackerIssue::new("901", "APP-90", "Refresh fails", "todo");
+        let mut runtime = OrchestratorRuntime {
+            config,
+            supervisor,
+            workspace,
+            tracker: Box::new(RefreshErrorStore {
+                issues: vec![issue],
+            }),
+        };
+        let report = runtime
+            .run(RuntimeOptions {
+                once: true,
+                drain_timeout_seconds: 5,
+                ..RuntimeOptions::default()
+            })
+            .expect("run");
+        assert_eq!(report.failed_attempts, 1, "{}", report.summary());
+        assert_eq!(report.tracker_errors, 1, "{}", report.summary());
+        assert_eq!(report.terminal_failures, 1, "{}", report.summary());
+        assert_eq!(report.pending_after_drain, 0, "{}", report.summary());
+    }
+    #[test]
+    fn completed_state_update_failure_is_reported() {
+        struct UpdateFailsStore {
+            issues: Vec<TrackerIssue>,
+        }
+        impl IssueStore for UpdateFailsStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(self.issues.clone())
+            }
+            fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Ok(self.issues.iter().find(|issue| issue.id == id).cloned())
+            }
+            fn set_issue_state(&mut self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Err(TrackerError::IoError {
+                    operation: "test update".to_string(),
+                    source: "simulated update failure".to_string(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_root = dir.path().join("workspaces");
+        fs::create_dir_all(&ws_root).expect("workspace root");
+        let marker = dir.path().join("turn-started");
+        let script = write_script(
+            dir.path(),
+            "success.sh",
+            &success_script(&marker.display().to_string()),
+        );
+        let config = base_config(dir.path(), &dir.path().join("unused.json"), &script);
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let workspace = WorkspaceManager::new(&ws_root, &supervisor).expect("workspace");
+        let issue = TrackerIssue::new("951", "APP-95", "Update fails", "todo");
+        let mut runtime = OrchestratorRuntime {
+            config,
+            supervisor,
+            workspace,
+            tracker: Box::new(UpdateFailsStore {
+                issues: vec![issue],
+            }),
+        };
+        let report = runtime
+            .run(RuntimeOptions {
+                once: true,
+                drain_timeout_seconds: 5,
+                ..RuntimeOptions::default()
+            })
+            .expect("run");
+        assert_eq!(report.completed, 1, "{}", report.summary());
+        assert_eq!(report.tracker_errors, 1, "{}", report.summary());
+        assert_eq!(report.state_update_failures, 1, "{}", report.summary());
+        assert_eq!(report.pending_after_drain, 0, "{}", report.summary());
+        assert!(marker.exists());
     }
 }

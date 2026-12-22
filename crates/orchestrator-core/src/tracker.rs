@@ -889,7 +889,7 @@ impl IssueStore for GitHubCliIssueStore {
             raw: id.to_string(),
         })?;
         let number_arg = number.to_string();
-        let json = self.run_gh(&[
+        let json = match self.run_gh(&[
             "issue",
             "view",
             &number_arg,
@@ -897,7 +897,18 @@ impl IssueStore for GitHubCliIssueStore {
             &self.repo,
             "--json",
             "number,title,body,state,labels,createdAt,url",
-        ])?;
+        ]) {
+            Ok(json) => json,
+            Err(TrackerError::IoError { source, .. })
+                if source
+                    .to_ascii_lowercase()
+                    .contains("could not resolve to an issue")
+                    || source.to_ascii_lowercase().contains("not found") =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let value: serde_json::Value =
             serde_json::from_str(&json).map_err(|e| TrackerError::IoError {
                 operation: "parse gh issue view".to_string(),
@@ -924,5 +935,225 @@ impl IssueStore for GitHubCliIssueStore {
         };
         self.run_gh(&[subcommand, "issue", &number_arg, "--repo", &self.repo])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write script");
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("chmod");
+        path
+    }
+
+    #[test]
+    fn local_json_store_reads_updates_and_validates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("issues.json");
+        fs::write(
+            &path,
+            r#"[
+  {
+    "id": "1",
+    "identifier": "APP-1",
+    "title": "First",
+    "description": "Details",
+    "priority": 2,
+    "state": "todo",
+    "labels": ["Ready", " runtime "],
+    "dispatchable": false,
+    "blocked_by": ["2"],
+    "url": "https://example.invalid/1",
+    "created_at_ms": 1700000000000
+  }
+]"#,
+        )
+        .expect("write issues");
+        let mut store = LocalJsonIssueStore::new(&path);
+        assert_eq!(store.path(), path.as_path());
+        let issues = store.list_issues().expect("list");
+        assert_eq!(issues.len(), 1);
+        let issue = &issues[0];
+        assert_eq!(issue.id, "1");
+        assert_eq!(issue.identifier, "APP-1");
+        assert_eq!(issue.priority, Some(2));
+        assert_eq!(
+            issue.labels,
+            vec!["ready".to_string(), "runtime".to_string()]
+        );
+        assert!(!issue.dispatchable);
+        assert_eq!(issue.blocked_by, vec!["2".to_string()]);
+        assert_eq!(issue.created_at_ms, Some(1_700_000_000_000));
+        assert_eq!(issue.normalized_state(), "todo");
+
+        store
+            .set_issue_state("1", "in progress")
+            .expect("update state");
+        let updated = store.get_issue("1").expect("get").expect("present");
+        assert_eq!(updated.state, "in progress");
+        assert_eq!(updated.title, "First");
+        assert_eq!(updated.labels.len(), 2);
+        assert!(matches!(
+            store.set_issue_state("missing", "done"),
+            Err(TrackerError::InvalidId { .. })
+        ));
+        assert!(matches!(
+            store.set_issue_state(" ", "done"),
+            Err(TrackerError::InvalidId { .. })
+        ));
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "no temp files should remain: {entries:?}");
+
+        fs::write(
+            &path,
+            r#"[{"id":"1","identifier":"APP-1","title":"A","state":"todo"},
+                {"id":"1","identifier":"APP-2","title":"B","state":"todo"}]"#,
+        )
+        .expect("write duplicate ids");
+        assert!(matches!(
+            store.list_issues(),
+            Err(TrackerError::IoError { .. })
+        ));
+
+        fs::write(
+            &path,
+            r#"[{"id":"1","identifier":"APP-1","title":"A","state":"todo"},
+                {"id":"2","identifier":"APP-1","title":"B","state":"todo"}]"#,
+        )
+        .expect("write duplicate identifiers");
+        assert!(matches!(
+            store.list_issues(),
+            Err(TrackerError::IoError { .. })
+        ));
+
+        fs::write(&path, "not-json").expect("write malformed");
+        assert!(matches!(
+            store.list_issues(),
+            Err(TrackerError::IoError { .. })
+        ));
+
+        fs::write(
+            &path,
+            r#"[{"id":"","identifier":"APP-1","title":"A","state":"todo"}]"#,
+        )
+        .expect("write blank id");
+        assert!(matches!(
+            store.list_issues(),
+            Err(TrackerError::IoError { .. })
+        ));
+    }
+
+    #[test]
+    fn github_cli_store_parses_lists_updates_and_maps_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("gh.log");
+        let list_json = dir.path().join("list.json");
+        let view_json = dir.path().join("view.json");
+        fs::write(
+            &list_json,
+            r#"[{"number":42,"title":"Issue title","body":"Body","state":"OPEN","labels":[{"name":"Ready"}],"createdAt":"1970-01-01T00:00:00Z","url":"https://example.invalid/42"}]"#,
+        )
+        .expect("list json");
+        fs::write(
+            &view_json,
+            r#"{"number":42,"title":"Issue title","body":"","state":"CLOSED","labels":[],"createdAt":"1970-01-01T00:00:00Z","url":"https://example.invalid/42"}"#,
+        )
+        .expect("view json");
+        let script = write_script(
+            dir.path(),
+            "gh-fake.sh",
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  cat "{}"
+elif [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  if [ "$3" = "99" ]; then
+    printf '%s\n' 'GraphQL: Could not resolve to an Issue with the number of 99.' >&2
+    exit 1
+  fi
+  cat "{}"
+elif [ "$1" = "close" ] || [ "$1" = "reopen" ]; then
+  printf 'ok\n'
+else
+  printf 'unexpected command: %s\n' "$*" >&2
+  exit 2
+fi
+"#,
+                log.display(),
+                list_json.display(),
+                view_json.display()
+            ),
+        );
+        let mut store =
+            GitHubCliIssueStore::new("owner/name").with_gh_executable(script.display().to_string());
+        let issues = store.list_issues().expect("list");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].id, "42");
+        assert_eq!(issues[0].identifier, "#42");
+        assert_eq!(issues[0].state, "open");
+        assert_eq!(issues[0].labels, vec!["ready".to_string()]);
+        assert_eq!(issues[0].description.as_deref(), Some("Body"));
+        assert_eq!(issues[0].created_at_ms, Some(0));
+        assert!(issues[0].dispatchable);
+
+        let viewed = store.get_issue("42").expect("view").expect("present");
+        assert_eq!(viewed.state, "closed");
+        assert_eq!(viewed.description, None);
+        assert!(store.get_issue("99").expect("not found").is_none());
+        assert!(matches!(
+            store.get_issue("not-a-number"),
+            Err(TrackerError::InvalidId { .. })
+        ));
+
+        store.set_issue_state("42", "Closed").expect("close");
+        store.set_issue_state("42", "open").expect("reopen");
+        assert!(matches!(
+            store.set_issue_state("42", "in progress"),
+            Err(TrackerError::IoError { .. })
+        ));
+        let logged = fs::read_to_string(&log).expect("log");
+        assert!(
+            logged.contains(
+                "issue list --repo owner/name --state all --limit 100 --json number,title,body,state,labels,createdAt,url"
+            ),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("close issue 42 --repo owner/name"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("reopen issue 42 --repo owner/name"),
+            "{logged}"
+        );
+
+        let rate_limited = write_script(
+            dir.path(),
+            "gh-rate.sh",
+            r#"#!/bin/sh
+printf '%s\n' 'API rate limit exceeded; retry after 45 seconds' >&2
+exit 1
+"#,
+        );
+        let limited = GitHubCliIssueStore::new("owner/name")
+            .with_gh_executable(rate_limited.display().to_string());
+        assert!(matches!(
+            limited.list_issues(),
+            Err(TrackerError::RateLimited {
+                retry_after_seconds: 45
+            })
+        ));
     }
 }

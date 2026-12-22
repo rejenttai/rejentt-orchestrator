@@ -89,18 +89,14 @@ cat > "$RUNTIME_DIR/mock-codex.sh" <<'SH'
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
-      printf '%s
-' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
       ;;
     *'"method":"thread/start"'*)
-      printf '%s
-' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-smoke"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-smoke"}}}'
       ;;
     *'"method":"turn/start"'*)
-      printf '%s
-' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-smoke"}}}'
-      printf '%s
-' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-smoke","turn":{"id":"turn-smoke","status":"completed"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-smoke"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-smoke","turn":{"id":"turn-smoke","status":"completed"}}}'
       ;;
   esac
 done

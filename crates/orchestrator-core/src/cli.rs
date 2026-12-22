@@ -59,6 +59,8 @@ pub struct CliArgs {
     pub verbose: bool,
     /// Optional path to configuration file.
     pub config_path: Option<String>,
+    /// Skip loading implicit configuration files and use documented defaults.
+    pub no_config: bool,
 }
 
 /// Typed error domain for CLI operations.
@@ -320,6 +322,12 @@ impl CliApp {
             i += 1;
         }
 
+        if run_once && max_cycles.is_some() {
+            return Err(CliError::InvalidArguments {
+                message: "--once cannot be combined with --max-cycles".to_string(),
+            });
+        }
+
         let command = match command_name {
             Some("task") => {
                 let goal = goal.ok_or_else(|| CliError::InvalidArguments {
@@ -347,6 +355,7 @@ impl CliApp {
             command,
             verbose,
             config_path,
+            no_config,
         })
     }
 
@@ -423,6 +432,7 @@ impl Default for CliApp {
             command: Command::Version,
             verbose: false,
             config_path: None,
+            no_config: false,
         })
     }
 }
@@ -590,6 +600,7 @@ mod tests {
             },
             verbose: false,
             config_path: None,
+            no_config: false,
         });
         let code = app.run();
         assert_eq!(code, ExitCodeKind::UsageError);
@@ -606,6 +617,7 @@ mod tests {
             },
             verbose: false,
             config_path: None,
+            no_config: false,
         });
         app.request_shutdown();
         let code = app.run();
@@ -622,6 +634,7 @@ mod tests {
             },
             verbose: false,
             config_path: None,
+            no_config: false,
         });
         let code = app.run();
         assert_eq!(code, ExitCodeKind::Success);
@@ -637,6 +650,7 @@ mod tests {
             },
             verbose: false,
             config_path: None,
+            no_config: false,
         });
         let code = app.run();
         assert_eq!(code, ExitCodeKind::UsageError);
@@ -652,6 +666,7 @@ mod tests {
             },
             verbose: false,
             config_path: None,
+            no_config: false,
         });
         app.request_shutdown();
         let code = app.run();
@@ -773,5 +788,52 @@ mod tests {
             "version".to_string(),
         ]);
         assert!(matches!(result, Err(CliError::InvalidArguments { .. })));
+    }
+    #[test]
+    fn parse_run_options_and_reject_conflicting_limits() {
+        let args = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "run".to_string(),
+            "--once".to_string(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Run {
+                once: true,
+                max_cycles: None
+            }
+        ));
+        let args = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "run".to_string(),
+            "--max-cycles".to_string(),
+            "3".to_string(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Run {
+                once: false,
+                max_cycles: Some(3)
+            }
+        ));
+        let result = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "run".to_string(),
+            "--once".to_string(),
+            "--max-cycles".to_string(),
+            "3".to_string(),
+        ]);
+        assert!(matches!(result, Err(CliError::InvalidArguments { .. })));
+        let args = CliApp::parse_args(&[
+            "rejentt".to_string(),
+            "run".to_string(),
+            "--no-config".to_string(),
+            "--once".to_string(),
+        ])
+        .unwrap();
+        assert!(args.no_config);
+        assert!(args.config_path.is_none());
     }
 }

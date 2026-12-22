@@ -27,6 +27,10 @@ use std::time::{Duration, Instant};
 /// Maximum accepted stdout line length in bytes.
 pub const MAX_APP_SERVER_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Grace period allowed for the app-server leader to exit after its stdin is
+/// closed during an orderly shutdown, before its process group is signaled.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// Typed error domain for real Codex App Server sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppServerError {
@@ -287,18 +291,21 @@ impl AppServerClient {
             .map_err(|error| AppServerError::StartError {
                 source: format!("failed to launch {}: {error}", executable.display()),
             })?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AppServerError::StartError {
-                source: "child stdin pipe unavailable".to_string(),
-            })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AppServerError::StartError {
-                source: "child stdout pipe unavailable".to_string(),
-            })?;
+        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => (stdin, stdout),
+            _ => {
+                let termination = process::terminate_child_process_for_workspace(
+                    child,
+                    &reaper,
+                    Some(&canonical),
+                );
+                let mut message = "child stdio pipes unavailable".to_string();
+                if let Some(cleanup) = termination.cleanup_error {
+                    message.push_str(&format!("; cleanup failed: {cleanup}"));
+                }
+                return Err(AppServerError::StartError { source: message });
+            }
+        };
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let reader_cancelled = Arc::clone(&cancelled);
@@ -343,7 +350,11 @@ impl AppServerClient {
             cleanup_failure: None,
             declined_requests: 0,
         };
-        let deadline = Instant::now() + options.startup_timeout;
+        let deadline = Instant::now()
+            .checked_add(options.startup_timeout)
+            .ok_or_else(|| AppServerError::StartError {
+                source: "startup timeout is out of range".to_string(),
+            })?;
         if let Err(error) = client.initialize(options.startup_timeout, deadline) {
             let error = client.terminate_with_error(error);
             return Err(error);
@@ -382,7 +393,12 @@ impl AppServerClient {
             self.cancelled = true;
             return Err(AppServerError::Cancelled);
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(AppServerError::Timeout {
+                context: "turn deadline out of range".to_string(),
+                timeout_seconds: timeout.as_secs(),
+            })?;
         let thread_id = match self.thread_id.clone() {
             Some(id) => id,
             None => self.start_thread(deadline, timeout)?,
@@ -468,13 +484,14 @@ impl AppServerClient {
         }
     }
 
-    /// Terminates the child process group and joins the reader thread.
+    /// Closes stdin, allows a short grace period for orderly process exit,
+    /// then terminates any remaining process group and joins the reader.
     pub fn shutdown(mut self) -> Result<(), AppServerError> {
         self.close_stdin();
-        let result = self.terminate_child();
+        let result = self.terminate_child_with_grace(SHUTDOWN_GRACE);
         self.join_reader();
         match result {
-            Ok(_) => Ok(()),
+            Ok(()) => self.cleanup_result(),
             Err(source) => {
                 self.cleanup_failure = Some(source.clone());
                 Err(AppServerError::CleanupFailed { source })
@@ -644,11 +661,14 @@ impl AppServerClient {
             let poll = remaining.min(Duration::from_millis(25));
             match self.rx.recv_timeout(poll) {
                 Ok(ReaderMessage::Line(line)) => {
-                    return serde_json::from_str(&line).map_err(|error| {
-                        AppServerError::ProtocolError {
-                            source: format!("{context}: invalid JSON from server: {error}"),
+                    return match serde_json::from_str(&line) {
+                        Ok(value) => Ok(value),
+                        Err(error) => {
+                            Err(self.terminate_with_error(AppServerError::ProtocolError {
+                                source: format!("{context}: invalid JSON from server: {error}"),
+                            }))
                         }
-                    });
+                    };
                 }
                 Ok(ReaderMessage::TooLong) => {
                     return Err(self.terminate_with_error(AppServerError::LineTooLong {
@@ -753,6 +773,28 @@ impl AppServerClient {
 
     fn close_stdin(&mut self) {
         self.stdin.take();
+    }
+
+    fn terminate_child_with_grace(&mut self, grace: Duration) -> Result<(), String> {
+        let Some(pid) = self.child.as_ref().map(Child::id) else {
+            return Ok(());
+        };
+        let Some(deadline) = Instant::now().checked_add(grace) else {
+            return self.terminate_child();
+        };
+        loop {
+            match process::unreaped_child_exited(pid) {
+                Ok(true) => break,
+                Ok(false) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        self.terminate_child()
     }
 
     fn terminate_child(&mut self) -> Result<(), String> {
@@ -874,73 +916,77 @@ fn reader_loop(
 ) {
     let mut reader = BufReader::new(stdout);
     let mut buffer = Vec::new();
+    let mut over_limit = false;
     loop {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
-        buffer.clear();
-        let mut over_limit = false;
-        loop {
-            match reader.read_until(b'\n', &mut buffer) {
-                Ok(0) => {
-                    let _ = tx.send(ReaderMessage::Eof);
-                    return;
-                }
-                Ok(_) => {
-                    if buffer.len() > MAX_APP_SERVER_LINE_BYTES {
+        let (consume_len, ended_line, eof) = match reader.fill_buf() {
+            Ok([]) => (0, false, true),
+            Ok(available) => {
+                let newline = available.iter().position(|byte| *byte == b'\n');
+                let consume_len = newline.map_or(available.len(), |index| index + 1);
+                if !over_limit {
+                    if buffer.len().saturating_add(consume_len) > MAX_APP_SERVER_LINE_BYTES {
                         over_limit = true;
+                        buffer.clear();
+                    } else {
+                        buffer.extend_from_slice(&available[..consume_len]);
                     }
-                    if buffer.ends_with(b"\n") {
-                        break;
+                }
+                (consume_len, newline.is_some(), false)
+            }
+            Err(error) => {
+                let _ = tx.send(ReaderMessage::IoError(error.to_string()));
+                return;
+            }
+        };
+        if eof {
+            if over_limit {
+                let _ = tx.send(ReaderMessage::TooLong);
+            } else if !buffer.is_empty() {
+                match String::from_utf8(std::mem::take(&mut buffer)) {
+                    Ok(line) => {
+                        let _ = tx.send(ReaderMessage::Line(line));
                     }
-                    if over_limit {
-                        // Drain until newline without growing the buffer.
-                        let mut sink = Vec::new();
-                        loop {
-                            match reader.read_until(b'\n', &mut sink) {
-                                Ok(0) => {
-                                    let _ = tx.send(ReaderMessage::TooLong);
-                                    return;
-                                }
-                                Ok(_) => {
-                                    if sink.ends_with(b"\n") {
-                                        let _ = tx.send(ReaderMessage::TooLong);
-                                        return;
-                                    }
-                                    sink.clear();
-                                }
-                                Err(error) => {
-                                    let _ = tx.send(ReaderMessage::IoError(error.to_string()));
-                                    return;
-                                }
-                            }
+                    Err(_) => {
+                        let _ = tx.send(ReaderMessage::IoError(
+                            "server emitted non-UTF-8 output".to_string(),
+                        ));
+                    }
+                }
+            }
+            let _ = tx.send(ReaderMessage::Eof);
+            return;
+        }
+        if consume_len > 0 {
+            reader.consume(consume_len);
+        }
+        if ended_line {
+            if over_limit {
+                let _ = tx.send(ReaderMessage::TooLong);
+                over_limit = false;
+                buffer.clear();
+            } else {
+                while buffer
+                    .last()
+                    .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+                {
+                    buffer.pop();
+                }
+                match String::from_utf8(std::mem::take(&mut buffer)) {
+                    Ok(line) => {
+                        if tx.send(ReaderMessage::Line(line)).is_err() {
+                            return;
                         }
                     }
+                    Err(_) => {
+                        let _ = tx.send(ReaderMessage::IoError(
+                            "server emitted non-UTF-8 output".to_string(),
+                        ));
+                        return;
+                    }
                 }
-                Err(error) => {
-                    let _ = tx.send(ReaderMessage::IoError(error.to_string()));
-                    return;
-                }
-            }
-        }
-        if over_limit {
-            let _ = tx.send(ReaderMessage::TooLong);
-            continue;
-        }
-        while buffer.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-            buffer.pop();
-        }
-        match String::from_utf8(buffer.clone()) {
-            Ok(line) => {
-                if tx.send(ReaderMessage::Line(line)).is_err() {
-                    return;
-                }
-            }
-            Err(_) => {
-                let _ = tx.send(ReaderMessage::IoError(
-                    "server emitted non-UTF-8 output".to_string(),
-                ));
-                return;
             }
         }
     }
@@ -1017,6 +1063,45 @@ done
         assert_eq!(outcome.declined_requests, 0);
         assert_eq!(client.thread_id(), Some("thr-1"));
         client.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn shutdown_waits_for_orderly_exit_after_stdin_closes() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "slow-exit.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
+      ;;
+  esac
+done
+sleep 1
+exit 0
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        client
+            .run_turn("work", Duration::from_secs(5))
+            .expect("turn completes");
+        let started = Instant::now();
+        client.shutdown().expect("orderly shutdown");
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "shutdown returned before the child exited"
+        );
     }
 
     #[test]
@@ -1135,5 +1220,36 @@ done
         opts.workspace = dir.path().join("missing-workspace");
         let error = AppServerClient::start(&opts, &supervisor).expect_err("missing workspace");
         assert!(matches!(error, AppServerError::InvalidWorkspace { .. }));
+    }
+    #[test]
+    fn oversized_server_line_is_rejected_without_unbounded_buffering() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "long-line.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      head -c 5000000 /dev/zero | tr '\0' 'a'
+      printf '\n'
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        let error = client
+            .run_turn("oversized", Duration::from_secs(5))
+            .expect_err("oversized line must fail");
+        assert!(
+            matches!(error, AppServerError::LineTooLong { .. }),
+            "{error:?}"
+        );
     }
 }

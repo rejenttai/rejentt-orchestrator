@@ -68,7 +68,14 @@ cargo build --release --locked
 ./target/release/rejentt task --no-config --goal "Smoke test" --max-actions 1
 # At the action prompt, enter: complete Smoke test passed
 # Expected: Task outcome: succeeded
+./scripts/release-smoke.sh
 ```
+
+The release smoke script additionally builds the release binary, runs the
+bounded task smoke, and exercises `rejentt run --once` against a local JSON
+tracker and mock app-server child to verify tracker state update and runtime
+wiring without network access. Mock smoke coverage is not a substitute for
+live Codex/tracker integration or conformance evidence.
 
 ## Security/CI/review gates
 

@@ -1,0 +1,1255 @@
+//! Real Codex App Server JSON-RPC client for Rejentt Orchestrator.
+//!
+//! Speaks the documented Codex app-server JSON-RPC 2.0 protocol over stdio:
+//! `initialize`/`initialized`, `thread/start`, and `turn/start`, then waits
+//! for the matching `turn/completed` notification. Approval and user-input
+//! requests are declined (never auto-approved) and reported as typed errors if
+//! the server fails the turn. Child processes run in their own process group
+//! with a sanitized environment, bounded startup/turn timeouts, and process
+//! group cleanup on timeout, error, cancellation, and drop.
+//! Safe Rust only.
+
+use crate::process::{
+    self, ProcessReaper, ProcessSupervisor, ProcessTermination, apply_sanitized_env,
+    start_process_group,
+};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Maximum accepted stdout line length in bytes.
+pub const MAX_APP_SERVER_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Grace period allowed for the app-server leader to exit after its stdin is
+/// closed during an orderly shutdown, before its process group is signaled.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Typed error domain for real Codex App Server sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppServerError {
+    /// The executable could not be resolved or launched.
+    StartError {
+        /// Human-readable cause.
+        source: String,
+    },
+    /// The workspace is not a directory or is not valid UTF-8.
+    InvalidWorkspace {
+        /// The rejected path.
+        path: String,
+    },
+    /// Deferred cleanup for this workspace is still pending.
+    WorkspaceCleanupPending {
+        /// The quarantined workspace.
+        workspace: String,
+    },
+    /// The server closed the transport before the session finished.
+    TransportClosed {
+        /// Context where closure was observed.
+        context: String,
+    },
+    /// A stdout line exceeded the configured line bound.
+    LineTooLong {
+        /// Maximum accepted bytes.
+        limit: usize,
+    },
+    /// The server emitted malformed JSON or an unexpected protocol shape.
+    ProtocolError {
+        /// Human-readable cause.
+        source: String,
+    },
+    /// A request or turn exceeded its deadline.
+    Timeout {
+        /// Context that timed out.
+        context: String,
+        /// The applied deadline in seconds.
+        timeout_seconds: u64,
+    },
+    /// The server returned a JSON-RPC error response.
+    RemoteError {
+        /// RPC method or operation.
+        method: String,
+        /// Error code if present.
+        code: Option<i64>,
+        /// Error message.
+        message: String,
+    },
+    /// The turn completed with a non-success status.
+    TurnFailed {
+        /// Turn identifier.
+        turn_id: String,
+        /// Status reported by the server.
+        status: String,
+        /// Optional error message.
+        message: Option<String>,
+    },
+    /// Cancellation was requested and the session was stopped.
+    Cancelled,
+    /// Session cleanup (process group termination) failed.
+    CleanupFailed {
+        /// Human-readable cause.
+        source: String,
+    },
+}
+
+impl std::fmt::Display for AppServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppServerError::StartError { source } => write!(f, "agent start failed: {source}"),
+            AppServerError::InvalidWorkspace { path } => {
+                write!(f, "invalid workspace: {path}")
+            }
+            AppServerError::WorkspaceCleanupPending { workspace } => {
+                write!(f, "workspace cleanup pending: {workspace}")
+            }
+            AppServerError::TransportClosed { context } => {
+                write!(f, "agent transport closed during {context}")
+            }
+            AppServerError::LineTooLong { limit } => {
+                write!(f, "agent output line exceeds {limit} bytes")
+            }
+            AppServerError::ProtocolError { source } => {
+                write!(f, "agent protocol error: {source}")
+            }
+            AppServerError::Timeout {
+                context,
+                timeout_seconds,
+            } => write!(f, "agent {context} timed out after {timeout_seconds}s"),
+            AppServerError::RemoteError {
+                method,
+                code,
+                message,
+            } => write!(
+                f,
+                "agent RPC {method} failed{}: {message}",
+                code.map(|c| format!(" (code {c})")).unwrap_or_default()
+            ),
+            AppServerError::TurnFailed {
+                turn_id,
+                status,
+                message,
+            } => write!(
+                f,
+                "turn {turn_id} ended with status {status}{}",
+                message
+                    .as_deref()
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default()
+            ),
+            AppServerError::Cancelled => write!(f, "agent session cancelled"),
+            AppServerError::CleanupFailed { source } => {
+                write!(f, "agent cleanup failed: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AppServerError {}
+
+/// Options for starting a real app-server session.
+#[derive(Debug, Clone)]
+pub struct AppServerOptions {
+    /// Executable name or path (host cwd/PATH resolved before chdir).
+    pub executable: String,
+    /// Separate command arguments.
+    pub args: Vec<String>,
+    /// Canonical workspace directory (child cwd and sandbox root).
+    pub workspace: PathBuf,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Thread sandbox mode: `read-only`, `workspace-write`, `danger-full-access`.
+    pub sandbox: String,
+    /// Thread approval policy: `untrusted`, `on-request`, `never`.
+    pub approval_policy: String,
+    /// Startup/initialize deadline.
+    pub startup_timeout: Duration,
+    /// Per-turn deadline.
+    pub turn_timeout: Duration,
+}
+
+/// Result of one completed agent turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOutcome {
+    /// Server-generated thread identifier.
+    pub thread_id: String,
+    /// Server-generated turn identifier.
+    pub turn_id: String,
+    /// Final turn status (`completed` on success).
+    pub status: String,
+    /// Number of approval/permission requests declined during the turn.
+    pub declined_requests: u64,
+}
+
+enum ReaderMessage {
+    Line(String),
+    TooLong,
+    Eof,
+    IoError(String),
+}
+
+/// Supervised Codex App Server JSON-RPC session.
+pub struct AppServerClient {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    rx: Receiver<ReaderMessage>,
+    reader: Option<thread::JoinHandle<()>>,
+    reaper: ProcessReaper,
+    workspace: PathBuf,
+    next_id: u64,
+    queued_notifications: VecDeque<Value>,
+    thread_id: Option<String>,
+    sandbox: String,
+    approval_policy: String,
+    model: Option<String>,
+    cancelled: bool,
+    cancel_flag: Arc<AtomicBool>,
+    cleanup_failure: Option<String>,
+    declined_requests: u64,
+}
+
+impl AppServerClient {
+    /// Starts an app-server process and performs initialize/initialized.
+    ///
+    /// The started session owns `supervisor`'s reaper lease; callers must keep
+    /// the supervisor alive for the lifetime of the client.
+    pub fn start(
+        options: &AppServerOptions,
+        supervisor: &ProcessSupervisor,
+    ) -> Result<Self, AppServerError> {
+        Self::start_with_cancel(options, supervisor, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Starts an app-server session associated with an external cancellation
+    /// flag. Setting the flag causes the active wait to stop the child process
+    /// group and return [`AppServerError::Cancelled`].
+    pub fn start_with_cancel(
+        options: &AppServerOptions,
+        supervisor: &ProcessSupervisor,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<Self, AppServerError> {
+        let canonical =
+            options
+                .workspace
+                .canonicalize()
+                .map_err(|_| AppServerError::InvalidWorkspace {
+                    path: options.workspace.display().to_string(),
+                })?;
+        if !canonical.is_dir() {
+            return Err(AppServerError::InvalidWorkspace {
+                path: options.workspace.display().to_string(),
+            });
+        }
+        let workspace_text = canonical
+            .to_str()
+            .ok_or_else(|| AppServerError::InvalidWorkspace {
+                path: canonical.display().to_string(),
+            })?
+            .to_string();
+        let reaper = supervisor.reaper();
+        let _lease = reaper.workspace_lease(&canonical);
+        if supervisor.is_workspace_cleanup_pending(&canonical) {
+            return Err(AppServerError::WorkspaceCleanupPending {
+                workspace: workspace_text,
+            });
+        }
+        if options.executable.trim().is_empty() {
+            return Err(AppServerError::StartError {
+                source: "agent executable is empty".to_string(),
+            });
+        }
+        if let Err(error) = process::ensure_process_observation() {
+            return Err(AppServerError::StartError {
+                source: format!("process observation unavailable: {error}"),
+            });
+        }
+        let resolved = resolve_executable(&options.executable)?;
+        let host_cwd = std::env::current_dir().map_err(|error| AppServerError::StartError {
+            source: format!("host cwd unavailable: {error}"),
+        })?;
+        let executable = if resolved.is_absolute() {
+            resolved
+        } else {
+            host_cwd.join(resolved)
+        };
+        let mut command = Command::new(&executable);
+        command
+            .args(&options.args)
+            .current_dir(&canonical)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        start_process_group(&mut command);
+        apply_sanitized_env(&mut command);
+        let mut child = command
+            .spawn()
+            .map_err(|error| AppServerError::StartError {
+                source: format!("failed to launch {}: {error}", executable.display()),
+            })?;
+        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => (stdin, stdout),
+            _ => {
+                let termination = process::terminate_child_process_for_workspace(
+                    child,
+                    &reaper,
+                    Some(&canonical),
+                );
+                let mut message = "child stdio pipes unavailable".to_string();
+                if let Some(cleanup) = termination.cleanup_error {
+                    message.push_str(&format!("; cleanup failed: {cleanup}"));
+                }
+                return Err(AppServerError::StartError { source: message });
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let reader_cancelled = Arc::clone(&cancelled);
+        let reader = thread::Builder::new()
+            .name("rejentt-app-server-reader".to_string())
+            .spawn(move || reader_loop(stdout, tx, reader_cancelled));
+        let reader = match reader {
+            Ok(handle) => handle,
+            Err(error) => {
+                let termination = process::terminate_child_process_for_workspace(
+                    child,
+                    &reaper,
+                    Some(&canonical),
+                );
+                return match termination.cleanup_error {
+                    None => Err(AppServerError::StartError {
+                        source: format!("failed to spawn stdout reader: {error}"),
+                    }),
+                    Some(cleanup) => Err(AppServerError::CleanupFailed {
+                        source: format!(
+                            "failed to spawn stdout reader: {error}; cleanup failed: {cleanup}"
+                        ),
+                    }),
+                };
+            }
+        };
+        let mut client = Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            rx,
+            reader: Some(reader),
+            reaper,
+            workspace: canonical,
+            next_id: 1,
+            queued_notifications: VecDeque::new(),
+            thread_id: None,
+            sandbox: options.sandbox.clone(),
+            approval_policy: options.approval_policy.clone(),
+            model: options.model.clone(),
+            cancelled: false,
+            cancel_flag,
+            cleanup_failure: None,
+            declined_requests: 0,
+        };
+        let deadline = Instant::now()
+            .checked_add(options.startup_timeout)
+            .ok_or_else(|| AppServerError::StartError {
+                source: "startup timeout is out of range".to_string(),
+            })?;
+        if let Err(error) = client.initialize(options.startup_timeout, deadline) {
+            let error = client.terminate_with_error(error);
+            return Err(error);
+        }
+        Ok(client)
+    }
+
+    /// Returns whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled || self.cancel_flag.load(Ordering::Relaxed)
+    }
+
+    /// Requests cancellation and terminates the child process group.
+    pub fn cancel(&mut self) -> Result<(), AppServerError> {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        if self.cancelled {
+            return self.cleanup_result();
+        }
+        self.cancelled = true;
+        let _ = self.terminate_child();
+        self.cleanup_result()
+    }
+
+    /// Returns the current thread identifier, if a thread has been started.
+    pub fn thread_id(&self) -> Option<&str> {
+        self.thread_id.as_deref()
+    }
+
+    /// Runs one turn on a (lazily started) thread and waits for completion.
+    pub fn run_turn(
+        &mut self,
+        input: &str,
+        timeout: Duration,
+    ) -> Result<TurnOutcome, AppServerError> {
+        if self.is_cancelled() {
+            self.cancelled = true;
+            return Err(AppServerError::Cancelled);
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(AppServerError::Timeout {
+                context: "turn deadline out of range".to_string(),
+                timeout_seconds: timeout.as_secs(),
+            })?;
+        let thread_id = match self.thread_id.clone() {
+            Some(id) => id,
+            None => self.start_thread(deadline, timeout)?,
+        };
+        let mut params = json!({
+            "threadId": thread_id,
+            "input": [{"type": "text", "text": input}],
+            "cwd": self.workspace.to_string_lossy(),
+            "approvalPolicy": self.approval_policy,
+            "sandboxPolicy": sandbox_policy_value(&self.sandbox, &self.workspace),
+        });
+        if let Some(model) = &self.model
+            && let Some(object) = params.as_object_mut()
+        {
+            object.insert("model".to_string(), json!(model));
+        }
+        let response = self.request("turn/start", params, deadline, timeout)?;
+        let turn_id = response
+            .get("turn")
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppServerError::ProtocolError {
+                source: "turn/start response missing turn.id".to_string(),
+            })?
+            .to_string();
+        let declined_before = self.declined_requests;
+        loop {
+            let notification = match self.next_notification(deadline, timeout)? {
+                Some(value) => value,
+                None => continue,
+            };
+            let method = notification
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if method == "turn/completed" {
+                let params = notification.get("params").cloned().unwrap_or(Value::Null);
+                let completed_thread = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let turn = params.get("turn").cloned().unwrap_or(Value::Null);
+                let completed_turn = turn.get("id").and_then(Value::as_str).unwrap_or("");
+                if completed_thread != thread_id || completed_turn != turn_id {
+                    continue;
+                }
+                let status = turn
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                if status == "completed" {
+                    return Ok(TurnOutcome {
+                        thread_id,
+                        turn_id,
+                        status,
+                        declined_requests: self.declined_requests - declined_before,
+                    });
+                }
+                let message = turn
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let error = AppServerError::TurnFailed {
+                    turn_id,
+                    status,
+                    message,
+                };
+                return Err(self.terminate_with_error(error));
+            }
+            if method == "error" {
+                let message = notification
+                    .pointer("/params/error/message")
+                    .or_else(|| notification.pointer("/params/message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("agent reported an error")
+                    .to_string();
+                let error = AppServerError::RemoteError {
+                    method: "notification".to_string(),
+                    code: None,
+                    message,
+                };
+                return Err(self.terminate_with_error(error));
+            }
+        }
+    }
+
+    /// Closes stdin, allows a short grace period for orderly process exit,
+    /// then terminates any remaining process group and joins the reader.
+    pub fn shutdown(mut self) -> Result<(), AppServerError> {
+        self.close_stdin();
+        let result = self.terminate_child_with_grace(SHUTDOWN_GRACE);
+        self.join_reader();
+        match result {
+            Ok(()) => self.cleanup_result(),
+            Err(source) => {
+                self.cleanup_failure = Some(source.clone());
+                Err(AppServerError::CleanupFailed { source })
+            }
+        }
+    }
+
+    fn initialize(&mut self, timeout: Duration, deadline: Instant) -> Result<(), AppServerError> {
+        let params = json!({
+            "clientInfo": {
+                "name": "rejentt-orchestrator",
+                "title": "Rejentt Orchestrator",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "capabilities": {
+                "experimentalApi": false,
+            },
+        });
+        let response = self.request("initialize", params, deadline, timeout)?;
+        if !response.is_object() {
+            return Err(AppServerError::ProtocolError {
+                source: "initialize response must be an object".to_string(),
+            });
+        }
+        self.send_json(&json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+    }
+
+    fn start_thread(
+        &mut self,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<String, AppServerError> {
+        let mut params = json!({
+            "cwd": self.workspace.to_string_lossy(),
+            "approvalPolicy": self.approval_policy,
+            "sandbox": self.sandbox,
+        });
+        if let Some(model) = &self.model
+            && let Some(object) = params.as_object_mut()
+        {
+            object.insert("model".to_string(), json!(model));
+        }
+        let response = self.request("thread/start", params, deadline, timeout)?;
+        let id = response
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| AppServerError::ProtocolError {
+                source: "thread/start response missing thread.id".to_string(),
+            })?
+            .to_string();
+        self.thread_id = Some(id.clone());
+        Ok(id)
+    }
+
+    fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<Value, AppServerError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))?;
+        loop {
+            let message = self.next_message(deadline, timeout, method)?;
+            let object = match message.as_object() {
+                Some(object) => object,
+                None => {
+                    return Err(AppServerError::ProtocolError {
+                        source: format!("{method}: server message must be an object"),
+                    });
+                }
+            };
+            if let Some(response_id) = object.get("id").and_then(Value::as_u64)
+                && !object.contains_key("method")
+            {
+                if response_id != id {
+                    return Err(AppServerError::ProtocolError {
+                        source: format!(
+                            "{method}: unexpected response id {response_id}, expected {id}"
+                        ),
+                    });
+                }
+                if let Some(error) = object.get("error") {
+                    return Err(AppServerError::RemoteError {
+                        method: method.to_string(),
+                        code: error.get("code").and_then(Value::as_i64),
+                        message: error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown RPC error")
+                            .to_string(),
+                    });
+                }
+                return Ok(object.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if object.contains_key("method") && object.contains_key("id") {
+                self.handle_server_request(&message)?;
+                continue;
+            }
+            if object.contains_key("method") {
+                self.queued_notifications.push_back(message);
+                continue;
+            }
+            return Err(AppServerError::ProtocolError {
+                source: format!("{method}: unrecognized server message shape"),
+            });
+        }
+    }
+
+    fn next_notification(
+        &mut self,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<Option<Value>, AppServerError> {
+        if let Some(notification) = self.queued_notifications.pop_front() {
+            return Ok(Some(notification));
+        }
+        let message = self.next_message(deadline, timeout, "turn")?;
+        let object = match message.as_object() {
+            Some(object) => object,
+            None => {
+                return Err(self.terminate_with_error(AppServerError::ProtocolError {
+                    source: "server notification must be an object".to_string(),
+                }));
+            }
+        };
+        if object.contains_key("method") && object.contains_key("id") {
+            if let Err(error) = self.handle_server_request(&message) {
+                return Err(self.terminate_with_error(error));
+            }
+            return Ok(None);
+        }
+        if object.contains_key("method") {
+            return Ok(Some(message));
+        }
+        // Ignore unrelated responses (for example late responses to declined
+        // server requests) during the turn loop.
+        Ok(None)
+    }
+
+    fn next_message(
+        &mut self,
+        deadline: Instant,
+        timeout: Duration,
+        context: &str,
+    ) -> Result<Value, AppServerError> {
+        loop {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                self.cancelled = true;
+                return Err(self.terminate_with_error(AppServerError::Cancelled));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.terminate_with_error(AppServerError::Timeout {
+                    context: context.to_string(),
+                    timeout_seconds: timeout.as_secs(),
+                }));
+            }
+            let poll = remaining.min(Duration::from_millis(25));
+            match self.rx.recv_timeout(poll) {
+                Ok(ReaderMessage::Line(line)) => {
+                    return match serde_json::from_str(&line) {
+                        Ok(value) => Ok(value),
+                        Err(error) => {
+                            Err(self.terminate_with_error(AppServerError::ProtocolError {
+                                source: format!("{context}: invalid JSON from server: {error}"),
+                            }))
+                        }
+                    };
+                }
+                Ok(ReaderMessage::TooLong) => {
+                    return Err(self.terminate_with_error(AppServerError::LineTooLong {
+                        limit: MAX_APP_SERVER_LINE_BYTES,
+                    }));
+                }
+                Ok(ReaderMessage::Eof) => {
+                    return Err(self.terminate_with_error(AppServerError::TransportClosed {
+                        context: context.to_string(),
+                    }));
+                }
+                Ok(ReaderMessage::IoError(source)) => {
+                    return Err(self.terminate_with_error(AppServerError::TransportClosed {
+                        context: format!("{context}: {source}"),
+                    }));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(self.terminate_with_error(AppServerError::TransportClosed {
+                        context: context.to_string(),
+                    }));
+                }
+            }
+        }
+    }
+
+    fn handle_server_request(&mut self, message: &Value) -> Result<(), AppServerError> {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                self.declined_requests = self.declined_requests.saturating_add(1);
+                self.send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"decision": "decline"},
+                }))
+            }
+            "execCommandApproval" | "applyPatchApproval" => {
+                self.declined_requests = self.declined_requests.saturating_add(1);
+                self.send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"decision": "denied"},
+                }))
+            }
+            "item/tool/requestUserInput" => self.send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"answers": {}},
+            })),
+            "mcpServer/elicitation/request" => self.send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"action": "decline", "content": null},
+            })),
+            _ => {
+                self.declined_requests = self.declined_requests.saturating_add(1);
+                self.send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": "request not supported by orchestrator policy",
+                    },
+                }))
+            }
+        }
+    }
+
+    fn send_json(&mut self, value: &Value) -> Result<(), AppServerError> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(AppServerError::TransportClosed {
+                context: "send".to_string(),
+            });
+        };
+        let mut line =
+            serde_json::to_string(value).map_err(|error| AppServerError::ProtocolError {
+                source: format!("serialize request: {error}"),
+            })?;
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.flush())
+            .map_err(|error| AppServerError::TransportClosed {
+                context: format!("write: {error}"),
+            })
+    }
+
+    fn terminate_with_error(&mut self, error: AppServerError) -> AppServerError {
+        self.close_stdin();
+        if let Err(source) = self.terminate_child() {
+            let combined = self.cleanup_failure.take().map_or_else(
+                || format!("{error}; cleanup failed: {source}"),
+                |existing| format!("{existing}; {error}; cleanup failed: {source}"),
+            );
+            self.cleanup_failure = Some(combined.clone());
+            return AppServerError::CleanupFailed { source: combined };
+        }
+        error
+    }
+
+    fn close_stdin(&mut self) {
+        self.stdin.take();
+    }
+
+    fn terminate_child_with_grace(&mut self, grace: Duration) -> Result<(), String> {
+        let Some(pid) = self.child.as_ref().map(Child::id) else {
+            return Ok(());
+        };
+        let Some(deadline) = Instant::now().checked_add(grace) else {
+            return self.terminate_child();
+        };
+        loop {
+            match process::unreaped_child_exited(pid) {
+                Ok(true) => break,
+                Ok(false) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        self.terminate_child()
+    }
+
+    fn terminate_child(&mut self) -> Result<(), String> {
+        let Some(child) = self.child.take() else {
+            return Ok(());
+        };
+        self.close_stdin();
+        let reaper = self.reaper.clone();
+        let workspace = self.workspace.clone();
+        let ProcessTermination {
+            status: _,
+            cleanup_error,
+        } = process::terminate_child_process_for_workspace(child, &reaper, Some(&workspace));
+        match cleanup_error {
+            None => Ok(()),
+            Some(source) => {
+                self.cleanup_failure = Some(source.clone());
+                Err(source)
+            }
+        }
+    }
+
+    fn join_reader(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+
+    fn cleanup_result(&self) -> Result<(), AppServerError> {
+        match self.cleanup_failure.as_deref() {
+            Some(source) => Err(AppServerError::CleanupFailed {
+                source: source.to_string(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Debug for AppServerClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppServerClient")
+            .field("workspace", &self.workspace)
+            .field("thread_id", &self.thread_id)
+            .field("cancelled", &self.cancelled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for AppServerClient {
+    fn drop(&mut self) {
+        self.close_stdin();
+        if let Err(source) = self.terminate_child() {
+            let _ = writeln!(
+                io::stderr(),
+                "app-server cleanup failed during drop: {source}"
+            );
+        }
+        self.join_reader();
+    }
+}
+
+fn resolve_executable(executable: &str) -> Result<PathBuf, AppServerError> {
+    let path = Path::new(executable);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let host_cwd = std::env::current_dir().map_err(|error| AppServerError::StartError {
+        source: format!("host cwd unavailable: {error}"),
+    })?;
+    if executable.contains('/') {
+        let candidate = host_cwd.join(path);
+        return match std::fs::metadata(&candidate) {
+            Ok(_) => Ok(candidate),
+            Err(error) => Err(AppServerError::StartError {
+                source: format!("agent executable {}: {error}", candidate.display()),
+            }),
+        };
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for entry in std::env::split_paths(&path_var) {
+        let base = if entry.as_os_str().is_empty() {
+            host_cwd.clone()
+        } else if entry.is_absolute() {
+            entry
+        } else {
+            host_cwd.join(entry)
+        };
+        let candidate = base.join(executable);
+        if std::fs::metadata(&candidate)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(AppServerError::StartError {
+        source: format!("agent executable not found: {executable}"),
+    })
+}
+
+fn sandbox_policy_value(sandbox: &str, workspace: &Path) -> Value {
+    match sandbox {
+        "read-only" => json!({"type": "readOnly", "networkAccess": false}),
+        "danger-full-access" => json!({"type": "dangerFullAccess"}),
+        _ => json!({
+            "type": "workspaceWrite",
+            "writableRoots": [workspace.to_string_lossy()],
+            "networkAccess": false,
+            "excludeSlashTmp": true,
+            "excludeTmpdirEnvVar": true,
+        }),
+    }
+}
+
+fn reader_loop(
+    stdout: std::process::ChildStdout,
+    tx: mpsc::Sender<ReaderMessage>,
+    cancelled: Arc<AtomicBool>,
+) {
+    let mut reader = BufReader::new(stdout);
+    let mut buffer = Vec::new();
+    let mut over_limit = false;
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let (consume_len, ended_line, eof) = match reader.fill_buf() {
+            Ok([]) => (0, false, true),
+            Ok(available) => {
+                let newline = available.iter().position(|byte| *byte == b'\n');
+                let consume_len = newline.map_or(available.len(), |index| index + 1);
+                if !over_limit {
+                    if buffer.len().saturating_add(consume_len) > MAX_APP_SERVER_LINE_BYTES {
+                        over_limit = true;
+                        buffer.clear();
+                    } else {
+                        buffer.extend_from_slice(&available[..consume_len]);
+                    }
+                }
+                (consume_len, newline.is_some(), false)
+            }
+            Err(error) => {
+                let _ = tx.send(ReaderMessage::IoError(error.to_string()));
+                return;
+            }
+        };
+        if eof {
+            if over_limit {
+                let _ = tx.send(ReaderMessage::TooLong);
+            } else if !buffer.is_empty() {
+                match String::from_utf8(std::mem::take(&mut buffer)) {
+                    Ok(line) => {
+                        let _ = tx.send(ReaderMessage::Line(line));
+                    }
+                    Err(_) => {
+                        let _ = tx.send(ReaderMessage::IoError(
+                            "server emitted non-UTF-8 output".to_string(),
+                        ));
+                    }
+                }
+            }
+            let _ = tx.send(ReaderMessage::Eof);
+            return;
+        }
+        if consume_len > 0 {
+            reader.consume(consume_len);
+        }
+        if ended_line {
+            if over_limit {
+                let _ = tx.send(ReaderMessage::TooLong);
+                over_limit = false;
+                buffer.clear();
+            } else {
+                while buffer
+                    .last()
+                    .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+                {
+                    buffer.pop();
+                }
+                match String::from_utf8(std::mem::take(&mut buffer)) {
+                    Ok(line) => {
+                        if tx.send(ReaderMessage::Line(line)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx.send(ReaderMessage::IoError(
+                            "server emitted non-UTF-8 output".to_string(),
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn temp_workspace() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace");
+        (dir, workspace)
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write script");
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("chmod");
+        path
+    }
+
+    fn options(script: &Path, workspace: &Path) -> AppServerOptions {
+        AppServerOptions {
+            executable: script.display().to_string(),
+            args: Vec::new(),
+            workspace: workspace.to_path_buf(),
+            model: None,
+            sandbox: "workspace-write".to_string(),
+            approval_policy: "never".to_string(),
+            startup_timeout: Duration::from_secs(5),
+            turn_timeout: Duration::from_secs(5),
+        }
+    }
+
+    const SUCCESS_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"userAgent":"mock","codexHome":"/tmp","platformFamily":"unix","platformOs":"linux"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1","items":[],"status":{"type":"idle"}},"approvalPolicy":"never","approvalsReviewer":"user","cwd":"/tmp","model":"m","modelProvider":"p","sandbox":{"type":"readOnly"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-1"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"done"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","items":[],"status":"completed"}}}'
+      ;;
+  esac
+done
+"#;
+
+    #[test]
+    fn real_protocol_success_round_trip() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(dir.path(), "mock-codex.sh", SUCCESS_SCRIPT);
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        assert_eq!(client.thread_id(), None);
+        let outcome = client
+            .run_turn("do the work", Duration::from_secs(5))
+            .expect("turn completes");
+        assert_eq!(outcome.thread_id, "thr-1");
+        assert_eq!(outcome.turn_id, "turn-1");
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.declined_requests, 0);
+        assert_eq!(client.thread_id(), Some("thr-1"));
+        client.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn shutdown_waits_for_orderly_exit_after_stdin_closes() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "slow-exit.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
+      ;;
+  esac
+done
+sleep 1
+exit 0
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        client
+            .run_turn("work", Duration::from_secs(5))
+            .expect("turn completes");
+        let started = Instant::now();
+        client.shutdown().expect("orderly shutdown");
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "shutdown returned before the child exited"
+        );
+    }
+
+    #[test]
+    fn server_request_is_declined_not_approved() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "approval-codex.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"userAgent":"mock","codexHome":"/tmp","platformFamily":"unix","platformOs":"linux"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1","items":[],"status":{"type":"idle"}},"approvalPolicy":"never","approvalsReviewer":"user","cwd":"/tmp","model":"m","modelProvider":"p","sandbox":{"type":"readOnly"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"item/commandExecution/requestApproval","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"i1"}}'
+      IFS= read -r approval
+      case "$approval" in
+        *'"decision":"decline"'*)
+          printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","items":[],"status":"completed"}}}'
+          ;;
+        *)
+          printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","items":[],"status":"failed","error":{"message":"bad approval"}}}}'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        let outcome = client
+            .run_turn("needs approval", Duration::from_secs(5))
+            .expect("turn completes after decline");
+        assert_eq!(outcome.declined_requests, 1);
+        client.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn failed_turn_and_timeout_are_typed() {
+        let (dir, workspace) = temp_workspace();
+        let failed = write_script(
+            dir.path(),
+            "failed-codex.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"failed","error":{"message":"model failed"}}}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&failed, &workspace), &supervisor)
+            .expect("start session");
+        let error = client
+            .run_turn("fails", Duration::from_secs(5))
+            .expect_err("turn must fail");
+        assert!(matches!(error, AppServerError::TurnFailed { .. }));
+        assert!(error.to_string().contains("model failed"));
+
+        let slow = write_script(
+            dir.path(),
+            "slow-codex.sh",
+            r#"#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      sleep 30
+      ;;
+  esac
+done
+"#,
+        );
+        let mut slow_options = options(&slow, &workspace);
+        slow_options.turn_timeout = Duration::from_millis(150);
+        let mut client = AppServerClient::start(&slow_options, &supervisor).expect("start slow");
+        let error = client
+            .run_turn("hangs", Duration::from_millis(150))
+            .expect_err("turn must time out");
+        assert!(matches!(error, AppServerError::Timeout { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn invalid_workspace_and_missing_executable_are_typed() {
+        let (dir, workspace) = temp_workspace();
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let missing = dir.path().join("does-not-exist");
+        let mut opts = options(&missing, &workspace);
+        let error = AppServerClient::start(&opts, &supervisor).expect_err("missing executable");
+        assert!(matches!(error, AppServerError::StartError { .. }));
+        opts.executable = "/bin/sh".to_string();
+        opts.workspace = dir.path().join("missing-workspace");
+        let error = AppServerClient::start(&opts, &supervisor).expect_err("missing workspace");
+        assert!(matches!(error, AppServerError::InvalidWorkspace { .. }));
+    }
+    #[test]
+    fn oversized_server_line_is_rejected_without_unbounded_buffering() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "long-line.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      head -c 5000000 /dev/zero | tr '\0' 'a'
+      printf '\n'
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        let error = client
+            .run_turn("oversized", Duration::from_secs(5))
+            .expect_err("oversized line must fail");
+        assert!(
+            matches!(error, AppServerError::LineTooLong { .. }),
+            "{error:?}"
+        );
+    }
+}

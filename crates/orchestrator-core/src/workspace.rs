@@ -105,6 +105,21 @@ pub enum WorkspaceError {
         /// The workspace path whose previous cleanup is still pending.
         path: PathBuf,
     },
+    /// A named workspace key is not safe as a single path component.
+    InvalidKey {
+        /// The rejected key.
+        key: String,
+    },
+    /// A named workspace already exists.
+    AlreadyExistsKey {
+        /// The colliding key.
+        key: String,
+    },
+    /// A named workspace does not exist.
+    NotFoundKey {
+        /// The missing key.
+        key: String,
+    },
 }
 
 impl std::fmt::Display for WorkspaceError {
@@ -155,6 +170,15 @@ impl std::fmt::Display for WorkspaceError {
                     path.display()
                 )
             }
+            WorkspaceError::InvalidKey { key } => {
+                write!(f, "invalid workspace key: {key:?}")
+            }
+            WorkspaceError::AlreadyExistsKey { key } => {
+                write!(f, "workspace already exists for key: {key}")
+            }
+            WorkspaceError::NotFoundKey { key } => {
+                write!(f, "workspace not found for key: {key}")
+            }
         }
     }
 }
@@ -169,6 +193,27 @@ impl std::error::Error for WorkspaceError {}
 /// contained within `root`.
 fn workspace_dir(root: &Path, id: WorkspaceId) -> PathBuf {
     root.join(id.value().to_string())
+}
+
+/// Validates a named workspace key so it maps to exactly one path component.
+///
+/// Keys must be 1..=128 bytes of ASCII letters, digits, `.`, `_` or `-`, and
+/// must not be `.` or `..`. This rejects path separators and traversal.
+pub fn validate_workspace_key(key: &str) -> Result<(), WorkspaceError> {
+    if key.is_empty() || key.len() > 128 || key == "." || key == ".." {
+        return Err(WorkspaceError::InvalidKey {
+            key: key.to_string(),
+        });
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(WorkspaceError::InvalidKey {
+            key: key.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Returns true if any existing path component from `base` to `path` is a
@@ -385,6 +430,114 @@ impl WorkspaceManager {
         Ok(dir)
     }
 
+    /// Returns the deterministic workspace directory for a validated named
+    /// key.
+    pub fn workspace_dir_named(&self, key: &str) -> Result<PathBuf, WorkspaceError> {
+        validate_workspace_key(key)?;
+        Ok(self.root.join(key))
+    }
+
+    /// Creates a named workspace directory under the canonical root.
+    ///
+    /// Fails with `InvalidKey` for unsafe keys, `AlreadyExistsKey` if the
+    /// directory already exists, and `WorkspaceCleanupPending` while the same
+    /// path is quarantined. Containment and symlink checks match
+    /// [`WorkspaceManager::create`].
+    pub fn create_named(&self, key: &str) -> Result<PathBuf, WorkspaceError> {
+        validate_workspace_key(key)?;
+        self.validate_root()?;
+        let dir = self.root.join(key);
+        let _workspace_lease = self.reaper.workspace_lease(&dir);
+        if self.reaper.is_workspace_cleanup_pending(&dir) {
+            return Err(WorkspaceError::WorkspaceCleanupPending { path: dir });
+        }
+        if has_symlink_in_path(&self.root, &dir) {
+            return Err(WorkspaceError::SymlinkDetected { path: dir });
+        }
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Ok(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                Err(WorkspaceError::AlreadyExistsKey {
+                    key: key.to_string(),
+                })
+            }
+            Err(e) => Err(WorkspaceError::IoError {
+                path: dir,
+                source: e.to_string(),
+            }),
+        }
+    }
+
+    /// Removes a named workspace and all its contents.
+    ///
+    /// Fails with `InvalidKey` for unsafe keys, `NotFoundKey` if absent, and
+    /// `WorkspaceCleanupPending` while the path is quarantined.
+    pub fn remove_named(&self, key: &str) -> Result<PathBuf, WorkspaceError> {
+        validate_workspace_key(key)?;
+        self.validate_root()?;
+        let dir = self.root.join(key);
+        let _workspace_lease = self.reaper.workspace_lease(&dir);
+        if self.reaper.is_workspace_cleanup_pending(&dir) {
+            return Err(WorkspaceError::WorkspaceCleanupPending { path: dir });
+        }
+        if !dir.exists() {
+            return Err(WorkspaceError::NotFoundKey {
+                key: key.to_string(),
+            });
+        }
+        if has_symlink_in_path(&self.root, &dir) {
+            return Err(WorkspaceError::SymlinkDetected { path: dir });
+        }
+        std::fs::remove_dir_all(&dir).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                WorkspaceError::NotFoundKey {
+                    key: key.to_string(),
+                }
+            } else {
+                WorkspaceError::IoError {
+                    path: dir.clone(),
+                    source: e.to_string(),
+                }
+            }
+        })?;
+        Ok(dir)
+    }
+
+    /// Runs a hook inside a named workspace with the same supervision and
+    /// cancellation semantics as [`WorkspaceManager::run_hook_cancellable`].
+    pub fn run_hook_named_cancellable(
+        &self,
+        key: &str,
+        command: &str,
+        args: &[&str],
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), WorkspaceError> {
+        validate_workspace_key(key)?;
+        let dir = self.root.join(key);
+        self.run_hook_in_dir(
+            &dir,
+            command,
+            args,
+            timeout,
+            cancel,
+            WorkspaceError::NotFoundKey {
+                key: key.to_string(),
+            },
+        )
+    }
+
+    /// Runs a hook inside a named workspace (non-cancellable wrapper).
+    pub fn run_hook_named(
+        &self,
+        key: &str,
+        command: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<(), WorkspaceError> {
+        self.run_hook_named_cancellable(key, command, args, timeout, &AtomicBool::new(false))
+    }
+
     /// Runs `command` with `args` inside the workspace for `id`, bounded by
     /// `timeout`. The working directory is the workspace directory. All
     /// stdio is discarded; no shell is invoked, so untrusted input cannot
@@ -439,13 +592,34 @@ impl WorkspaceManager {
     ) -> Result<(), WorkspaceError> {
         self.validate_root()?;
         let dir = self.workspace_dir(id);
+        self.run_hook_in_dir(
+            &dir,
+            command,
+            args,
+            timeout,
+            cancel,
+            WorkspaceError::NotFound { id },
+        )
+    }
+
+    fn run_hook_in_dir(
+        &self,
+        dir: &Path,
+        command: &str,
+        args: &[&str],
+        timeout: Duration,
+        cancel: &AtomicBool,
+        not_found: WorkspaceError,
+    ) -> Result<(), WorkspaceError> {
+        self.validate_root()?;
+        let dir = dir.to_path_buf();
         let _workspace_lease = self.reaper.workspace_lease(&dir);
         if self.reaper.is_workspace_cleanup_pending(&dir) {
             return Err(WorkspaceError::WorkspaceCleanupPending { path: dir });
         }
 
         if !dir.exists() {
-            return Err(WorkspaceError::NotFound { id });
+            return Err(not_found);
         }
 
         if has_symlink_in_path(&self.root, &dir) {
@@ -1230,5 +1404,82 @@ exit 0
         let missing = temp_root().join("does_not_exist");
         let result = WorkspaceManager::new(&missing, &supervisor);
         assert!(matches!(result, Err(WorkspaceError::InvalidRoot { .. })));
+    }
+    #[test]
+    fn named_workspace_lifecycle_validation_and_hooks() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("temp root fixture");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).unwrap();
+        assert!(matches!(
+            manager.create_named("../escape"),
+            Err(WorkspaceError::InvalidKey { .. })
+        ));
+        assert!(matches!(
+            manager.create_named("."),
+            Err(WorkspaceError::InvalidKey { .. })
+        ));
+        assert!(matches!(
+            manager.workspace_dir_named("a/b"),
+            Err(WorkspaceError::InvalidKey { .. })
+        ));
+
+        let dir = manager.create_named("issue-1_ok").expect("create named");
+        assert_eq!(
+            dir,
+            manager
+                .workspace_dir_named("issue-1_ok")
+                .expect("named path")
+        );
+        assert!(matches!(
+            manager.create_named("issue-1_ok"),
+            Err(WorkspaceError::AlreadyExistsKey { .. })
+        ));
+        manager
+            .run_hook_named(
+                "issue-1_ok",
+                "/bin/sh",
+                &["-c", "printf hook > marker"],
+                Duration::from_secs(2),
+            )
+            .expect("named hook");
+        assert_eq!(
+            fs::read_to_string(dir.join("marker")).expect("marker"),
+            "hook"
+        );
+
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            manager.run_hook_named_cancellable(
+                "issue-1_ok",
+                "/bin/sh",
+                &["-c", "touch should-not-exist"],
+                Duration::from_secs(1),
+                &cancelled,
+            ),
+            Err(WorkspaceError::HookCancelled { .. })
+        ));
+        assert!(!dir.join("should-not-exist").exists());
+
+        manager.remove_named("issue-1_ok").expect("remove named");
+        assert!(!dir.exists());
+        assert!(matches!(
+            manager.remove_named("issue-1_ok"),
+            Err(WorkspaceError::NotFoundKey { .. })
+        ));
+
+        let outside = tempfile::tempdir().expect("outside fixture");
+        std::os::unix::fs::symlink(outside.path(), root.path().join("linked")).expect("symlink");
+        assert!(matches!(
+            manager.create_named("linked"),
+            Err(WorkspaceError::SymlinkDetected { .. })
+        ));
+        assert!(matches!(
+            manager.remove_named("linked"),
+            Err(WorkspaceError::SymlinkDetected { .. })
+        ));
+        assert!(
+            outside.path().exists(),
+            "symlink target must not be removed"
+        );
     }
 }

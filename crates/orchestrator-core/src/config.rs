@@ -85,6 +85,20 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// Default documented coding-agent prompt template.
+pub const DEFAULT_PROMPT_TEMPLATE: &str = "You are working on tracker issue {{issue.identifier}}: {{issue.title}}.\n\n{{issue.description}}\n\nComplete the issue in the current workspace and make any necessary changes.";
+
+/// Upper bound accepted for `scheduler.max_concurrent_tasks`.
+pub const MAX_CONCURRENT_TASKS: usize = 1024;
+/// Upper bound in seconds accepted for scheduler/workspace/agent timeouts.
+pub const MAX_TIMEOUT_SECONDS: u64 = 86_400;
+/// Upper bound in milliseconds accepted for `scheduler.poll_interval_ms`.
+pub const MAX_POLL_INTERVAL_MS: u64 = 3_600_000;
+/// Upper bound in milliseconds accepted for `scheduler.max_backoff_ms`.
+pub const MAX_BACKOFF_MS: u64 = 86_400_000;
+/// Upper bound accepted for `scheduler.max_retries`.
+pub const MAX_RETRIES: u32 = 100;
+
 /// Scheduler configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulerConfig {
@@ -94,6 +108,21 @@ pub struct SchedulerConfig {
     /// Default task timeout in seconds.
     #[serde(default = "default_timeout_seconds")]
     pub default_timeout_seconds: u64,
+    /// Poll interval in milliseconds between tracker scans.
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    /// Maximum retries after a failed attempt.
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    /// Initial retry backoff in milliseconds.
+    #[serde(default = "default_initial_backoff_ms")]
+    pub initial_backoff_ms: u64,
+    /// Maximum retry backoff in milliseconds.
+    #[serde(default = "default_max_backoff_ms")]
+    pub max_backoff_ms: u64,
+    /// Running-task stall threshold in seconds.
+    #[serde(default = "default_stall_timeout_seconds")]
+    pub stall_timeout_seconds: u64,
 }
 
 /// Workspace configuration.
@@ -105,10 +134,19 @@ pub struct WorkspaceConfig {
     /// Whether to isolate each issue in its own workspace directory.
     #[serde(default = "default_isolate_per_issue")]
     pub isolate_per_issue: bool,
+    /// Optional command run inside a newly created workspace.
+    #[serde(default)]
+    pub after_create: Option<String>,
+    /// Optional command run inside a workspace before removal.
+    #[serde(default)]
+    pub before_remove: Option<String>,
+    /// Timeout in seconds for workspace lifecycle hooks.
+    #[serde(default = "default_hook_timeout_seconds")]
+    pub hook_timeout_seconds: u64,
 }
 
 /// Tracker adapter configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackerConfig {
     /// Whether tracker integration is enabled.
     #[serde(default)]
@@ -116,6 +154,59 @@ pub struct TrackerConfig {
     /// Optional base URL for the external tracker.
     #[serde(default)]
     pub base_url: Option<String>,
+    /// Adapter selector (`local` or `github-cli`).
+    #[serde(default = "default_tracker_provider")]
+    pub provider: String,
+    /// Path to the local JSON issue store for the `local` adapter.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Repository (`owner/name`) for the `github-cli` adapter.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// States eligible for dispatch (case-insensitive).
+    #[serde(default = "default_active_states")]
+    pub active_states: Vec<String>,
+    /// States treated as terminal.
+    #[serde(default = "default_terminal_states")]
+    pub terminal_states: Vec<String>,
+    /// Labels every dispatched issue must contain.
+    #[serde(default)]
+    pub required_labels: Vec<String>,
+    /// Optional state written back to the tracker after a successful agent
+    /// turn. When absent, the orchestrator schedules an active-state
+    /// continuation check instead, leaving state transitions to the agent.
+    #[serde(default)]
+    pub completed_state: Option<String>,
+}
+
+/// Coding-agent adapter configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfig {
+    /// Coding-agent executable name or path.
+    #[serde(default = "default_agent_command")]
+    pub command: String,
+    /// Arguments passed to the coding-agent executable.
+    #[serde(default = "default_agent_args")]
+    pub args: Vec<String>,
+    /// Optional model identifier passed to the agent.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Sandbox mode requested from the app-server (`read-only`, `workspace-write`, `danger-full-access`).
+    #[serde(default = "default_agent_sandbox")]
+    pub sandbox: String,
+    /// Approval policy requested from the app-server (`untrusted`, `on-request`, `never`).
+    #[serde(default = "default_agent_approval_policy")]
+    pub approval_policy: String,
+    /// Startup timeout in seconds for the app-server session.
+    #[serde(default = "default_startup_timeout_seconds")]
+    pub startup_timeout_seconds: u64,
+    /// Per-turn timeout in seconds.
+    #[serde(default = "default_turn_timeout_seconds")]
+    pub turn_timeout_seconds: u64,
+    /// Prompt template with `{{issue.identifier}}`, `{{issue.title}}`,
+    /// `{{issue.description}}`, `{{issue.state}}`, and `{{attempt}}` placeholders.
+    #[serde(default = "default_prompt_template")]
+    pub prompt_template: String,
 }
 
 /// Observability configuration.
@@ -141,6 +232,9 @@ pub struct OrchestratorConfig {
     /// Tracker adapter settings.
     #[serde(default)]
     pub tracker: TrackerConfig,
+    /// Coding-agent settings.
+    #[serde(default)]
+    pub agent: AgentConfig,
     /// Observability settings.
     #[serde(default)]
     pub observability: ObservabilityConfig,
@@ -152,6 +246,78 @@ fn default_max_concurrent_tasks() -> usize {
 
 fn default_timeout_seconds() -> u64 {
     300
+}
+
+fn default_poll_interval_ms() -> u64 {
+    30_000
+}
+
+fn default_max_retries() -> u32 {
+    3
+}
+
+fn default_initial_backoff_ms() -> u64 {
+    10_000
+}
+
+fn default_max_backoff_ms() -> u64 {
+    300_000
+}
+
+fn default_stall_timeout_seconds() -> u64 {
+    300
+}
+
+fn default_hook_timeout_seconds() -> u64 {
+    300
+}
+
+fn default_tracker_provider() -> String {
+    "local".to_string()
+}
+
+fn default_active_states() -> Vec<String> {
+    vec!["todo".to_string(), "in progress".to_string()]
+}
+
+fn default_terminal_states() -> Vec<String> {
+    vec![
+        "done".to_string(),
+        "closed".to_string(),
+        "cancelled".to_string(),
+    ]
+}
+
+fn default_agent_command() -> String {
+    "codex".to_string()
+}
+
+fn default_agent_args() -> Vec<String> {
+    vec![
+        "app-server".to_string(),
+        "--listen".to_string(),
+        "stdio://".to_string(),
+    ]
+}
+
+fn default_agent_sandbox() -> String {
+    "workspace-write".to_string()
+}
+
+fn default_agent_approval_policy() -> String {
+    "never".to_string()
+}
+
+fn default_startup_timeout_seconds() -> u64 {
+    30
+}
+
+fn default_turn_timeout_seconds() -> u64 {
+    300
+}
+
+fn default_prompt_template() -> String {
+    DEFAULT_PROMPT_TEMPLATE.to_string()
 }
 
 fn default_workspace_root() -> PathBuf {
@@ -171,6 +337,11 @@ impl Default for SchedulerConfig {
         Self {
             max_concurrent_tasks: default_max_concurrent_tasks(),
             default_timeout_seconds: default_timeout_seconds(),
+            poll_interval_ms: default_poll_interval_ms(),
+            max_retries: default_max_retries(),
+            initial_backoff_ms: default_initial_backoff_ms(),
+            max_backoff_ms: default_max_backoff_ms(),
+            stall_timeout_seconds: default_stall_timeout_seconds(),
         }
     }
 }
@@ -180,6 +351,40 @@ impl Default for WorkspaceConfig {
         Self {
             root: default_workspace_root(),
             isolate_per_issue: default_isolate_per_issue(),
+            after_create: None,
+            before_remove: None,
+            hook_timeout_seconds: default_hook_timeout_seconds(),
+        }
+    }
+}
+
+impl Default for TrackerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: None,
+            provider: default_tracker_provider(),
+            path: None,
+            repo: None,
+            active_states: default_active_states(),
+            terminal_states: default_terminal_states(),
+            required_labels: Vec::new(),
+            completed_state: None,
+        }
+    }
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            command: default_agent_command(),
+            args: default_agent_args(),
+            model: None,
+            sandbox: default_agent_sandbox(),
+            approval_policy: default_agent_approval_policy(),
+            startup_timeout_seconds: default_startup_timeout_seconds(),
+            turn_timeout_seconds: default_turn_timeout_seconds(),
+            prompt_template: default_prompt_template(),
         }
     }
 }
@@ -201,21 +406,213 @@ impl OrchestratorConfig {
 
     /// Validates the configuration, returning typed errors for any invalid field.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.scheduler.max_concurrent_tasks == 0 {
+        if self.scheduler.max_concurrent_tasks == 0
+            || self.scheduler.max_concurrent_tasks > MAX_CONCURRENT_TASKS
+        {
             return Err(ConfigError::ValidationError {
                 field: "scheduler.max_concurrent_tasks".to_string(),
-                reason: "must be >= 1".to_string(),
+                reason: format!("must be between 1 and {MAX_CONCURRENT_TASKS}"),
             });
         }
-        if self.scheduler.default_timeout_seconds == 0 {
+        if self.scheduler.default_timeout_seconds == 0
+            || self.scheduler.default_timeout_seconds > MAX_TIMEOUT_SECONDS
+        {
             return Err(ConfigError::ValidationError {
                 field: "scheduler.default_timeout_seconds".to_string(),
-                reason: "must be >= 1 second".to_string(),
+                reason: format!("must be between 1 and {MAX_TIMEOUT_SECONDS} seconds"),
+            });
+        }
+        if self.scheduler.stall_timeout_seconds == 0
+            || self.scheduler.stall_timeout_seconds > MAX_TIMEOUT_SECONDS
+        {
+            return Err(ConfigError::ValidationError {
+                field: "scheduler.stall_timeout_seconds".to_string(),
+                reason: format!("must be between 1 and {MAX_TIMEOUT_SECONDS} seconds"),
+            });
+        }
+        if self.scheduler.max_retries > MAX_RETRIES {
+            return Err(ConfigError::ValidationError {
+                field: "scheduler.max_retries".to_string(),
+                reason: format!("must be <= {MAX_RETRIES}"),
             });
         }
         if self.workspace.root.as_os_str().is_empty() {
             return Err(ConfigError::ValidationError {
                 field: "workspace.root".to_string(),
+                reason: "must not be empty".to_string(),
+            });
+        }
+        if self.scheduler.poll_interval_ms == 0
+            || self.scheduler.poll_interval_ms > MAX_POLL_INTERVAL_MS
+        {
+            return Err(ConfigError::ValidationError {
+                field: "scheduler.poll_interval_ms".to_string(),
+                reason: format!("must be between 1 and {MAX_POLL_INTERVAL_MS}"),
+            });
+        }
+        if self.scheduler.initial_backoff_ms == 0
+            || self.scheduler.max_backoff_ms < self.scheduler.initial_backoff_ms
+            || self.scheduler.max_backoff_ms > MAX_BACKOFF_MS
+        {
+            return Err(ConfigError::ValidationError {
+                field: "scheduler.max_backoff_ms".to_string(),
+                reason: format!("must be >= initial_backoff_ms >= 1 and <= {MAX_BACKOFF_MS}"),
+            });
+        }
+        if self.workspace.hook_timeout_seconds == 0
+            || self.workspace.hook_timeout_seconds > MAX_TIMEOUT_SECONDS
+        {
+            return Err(ConfigError::ValidationError {
+                field: "workspace.hook_timeout_seconds".to_string(),
+                reason: format!("must be between 1 and {MAX_TIMEOUT_SECONDS} seconds"),
+            });
+        }
+        if self.workspace.after_create.as_deref() == Some("")
+            || self.workspace.before_remove.as_deref() == Some("")
+        {
+            return Err(ConfigError::ValidationError {
+                field: "workspace hooks".to_string(),
+                reason: "hook commands must not be empty".to_string(),
+            });
+        }
+        let provider = self.tracker.provider.trim().to_ascii_lowercase();
+        if provider != "local" && provider != "github-cli" {
+            return Err(ConfigError::ValidationError {
+                field: "tracker.provider".to_string(),
+                reason: "must be one of: local, github-cli".to_string(),
+            });
+        }
+        if self.tracker.enabled && provider == "local" {
+            let path = self.tracker.path.as_deref().unwrap_or("").trim();
+            if path.is_empty() {
+                return Err(ConfigError::ValidationError {
+                    field: "tracker.path".to_string(),
+                    reason: "local tracker requires a path".to_string(),
+                });
+            }
+        }
+        if self.tracker.enabled && provider == "github-cli" {
+            let repo = self.tracker.repo.as_deref().unwrap_or("").trim();
+            if !valid_repo_slug(repo) {
+                return Err(ConfigError::ValidationError {
+                    field: "tracker.repo".to_string(),
+                    reason: "github-cli tracker requires repo in owner/name form".to_string(),
+                });
+            }
+        }
+        if self.tracker.active_states.is_empty() {
+            return Err(ConfigError::ValidationError {
+                field: "tracker.active_states".to_string(),
+                reason: "must contain at least one state".to_string(),
+            });
+        }
+        if self
+            .tracker
+            .active_states
+            .iter()
+            .any(|s| s.trim().is_empty())
+        {
+            return Err(ConfigError::ValidationError {
+                field: "tracker.active_states".to_string(),
+                reason: "states must not be blank".to_string(),
+            });
+        }
+        if self
+            .tracker
+            .terminal_states
+            .iter()
+            .any(|s| s.trim().is_empty())
+        {
+            return Err(ConfigError::ValidationError {
+                field: "tracker.terminal_states".to_string(),
+                reason: "states must not be blank".to_string(),
+            });
+        }
+        let active: std::collections::HashSet<String> = self
+            .tracker
+            .active_states
+            .iter()
+            .map(|state| state.trim().to_ascii_lowercase())
+            .collect();
+        if let Some(overlap) = self
+            .tracker
+            .terminal_states
+            .iter()
+            .map(|state| state.trim().to_ascii_lowercase())
+            .find(|state| active.contains(state))
+        {
+            return Err(ConfigError::ValidationError {
+                field: "tracker.terminal_states".to_string(),
+                reason: format!("state '{overlap}' cannot be both active and terminal"),
+            });
+        }
+        if self
+            .tracker
+            .required_labels
+            .iter()
+            .any(|label| label.trim().is_empty())
+        {
+            return Err(ConfigError::ValidationError {
+                field: "tracker.required_labels".to_string(),
+                reason: "labels must not be blank".to_string(),
+            });
+        }
+        if self
+            .tracker
+            .completed_state
+            .as_deref()
+            .is_some_and(|state| state.trim().is_empty())
+        {
+            return Err(ConfigError::ValidationError {
+                field: "tracker.completed_state".to_string(),
+                reason: "must not be blank when set".to_string(),
+            });
+        }
+        if let Some(completed) = self.tracker.completed_state.as_deref()
+            && active.contains(&completed.trim().to_ascii_lowercase())
+        {
+            return Err(ConfigError::ValidationError {
+                field: "tracker.completed_state".to_string(),
+                reason: "must not also be an active state".to_string(),
+            });
+        }
+        if self.agent.command.trim().is_empty() {
+            return Err(ConfigError::ValidationError {
+                field: "agent.command".to_string(),
+                reason: "must not be empty".to_string(),
+            });
+        }
+        if !matches!(
+            self.agent.sandbox.as_str(),
+            "read-only" | "workspace-write" | "danger-full-access"
+        ) {
+            return Err(ConfigError::ValidationError {
+                field: "agent.sandbox".to_string(),
+                reason: "must be read-only, workspace-write, or danger-full-access".to_string(),
+            });
+        }
+        if !matches!(
+            self.agent.approval_policy.as_str(),
+            "untrusted" | "on-request" | "never"
+        ) {
+            return Err(ConfigError::ValidationError {
+                field: "agent.approval_policy".to_string(),
+                reason: "must be untrusted, on-request, or never".to_string(),
+            });
+        }
+        if self.agent.startup_timeout_seconds == 0
+            || self.agent.startup_timeout_seconds > MAX_TIMEOUT_SECONDS
+            || self.agent.turn_timeout_seconds == 0
+            || self.agent.turn_timeout_seconds > MAX_TIMEOUT_SECONDS
+        {
+            return Err(ConfigError::ValidationError {
+                field: "agent timeouts".to_string(),
+                reason: format!("must be between 1 and {MAX_TIMEOUT_SECONDS} seconds"),
+            });
+        }
+        if self.agent.prompt_template.trim().is_empty() {
+            return Err(ConfigError::ValidationError {
+                field: "agent.prompt_template".to_string(),
                 reason: "must not be empty".to_string(),
             });
         }
@@ -407,6 +804,21 @@ impl ConfigLoader {
             source: None,
         })
     }
+}
+
+fn valid_repo_slug(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let owner = parts.next().unwrap_or("");
+    let name = parts.next().unwrap_or("");
+    parts.next().is_none()
+        && !owner.is_empty()
+        && !name.is_empty()
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
 /// Expands environment variable references in a string.
@@ -870,5 +1282,43 @@ metrics_enabled = false"#
     fn normalize_path_keeps_absolute() {
         let result = normalize_path("/absolute/path").unwrap();
         assert_eq!(result, PathBuf::from("/absolute/path"));
+    }
+    #[test]
+    fn validation_rejects_unbounded_runtime_limits() {
+        let mut config = OrchestratorConfig::documented_default();
+        config.scheduler.max_concurrent_tasks = MAX_CONCURRENT_TASKS + 1;
+        assert!(config.validate().is_err());
+        let mut config = OrchestratorConfig::documented_default();
+        config.scheduler.poll_interval_ms = u64::MAX;
+        assert!(config.validate().is_err());
+        let mut config = OrchestratorConfig::documented_default();
+        config.scheduler.stall_timeout_seconds = u64::MAX;
+        assert!(config.validate().is_err());
+        let mut config = OrchestratorConfig::documented_default();
+        config.agent.turn_timeout_seconds = u64::MAX;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validation_rejects_overlapping_active_and_terminal_states() {
+        let mut config = OrchestratorConfig::documented_default();
+        config.tracker.terminal_states = vec!["Done".to_string()];
+        config.tracker.active_states = vec!["done".to_string()];
+        assert!(config.validate().is_err());
+    }
+    #[test]
+    fn validation_rejects_unbounded_retries_and_blank_required_labels() {
+        let mut config = OrchestratorConfig::documented_default();
+        config.scheduler.max_retries = MAX_RETRIES + 1;
+        assert!(config.validate().is_err());
+        let mut config = OrchestratorConfig::documented_default();
+        config.tracker.required_labels = vec![" ".to_string()];
+        assert!(config.validate().is_err());
+    }
+    #[test]
+    fn validation_rejects_completed_state_that_is_also_active() {
+        let mut config = OrchestratorConfig::documented_default();
+        config.tracker.completed_state = Some("TODO".to_string());
+        assert!(config.validate().is_err());
     }
 }

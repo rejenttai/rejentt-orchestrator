@@ -1,4 +1,4 @@
-//! Benchmark harness for Rejentt Orchestrator (F8).
+//! Benchmark harness for Rejentt Orchestrator.
 //!
 //! Provides latency/cost measurement, precision/recall and false-positive
 //! tracking for deep review and benchmark work. Safe Rust by default; all

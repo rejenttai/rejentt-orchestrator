@@ -1365,8 +1365,8 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput
         ));
 
-        const FIXTURE_ENV: &str = "ORC_KILL_HELPER_FIXTURE";
-        const DUMMY_ENV: &str = "ORC_KILL_HELPER_FIXTURE_SECRET";
+        const FIXTURE_ENV: &str = "REJENTT_KILL_HELPER_FIXTURE";
+        const DUMMY_ENV: &str = "REJENTT_KILL_HELPER_FIXTURE_SECRET";
         if std::env::var_os(FIXTURE_ENV).is_some() {
             let fixture_dir = std::env::current_dir().expect("fixture current directory");
             let probe = fixture_dir.join("probe.sh");

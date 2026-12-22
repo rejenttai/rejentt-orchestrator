@@ -1,8 +1,10 @@
-# Release Readiness — Rejentt Orchestrator (F9)
+# Release Readiness — Rejentt Orchestrator
 
-Status: release readiness plan (pre-release). This document records what must be
-verified before any experimental release of Rejentt Orchestrator. No automatic
-publish or production claim is made. Owner release approval is required.
+Status: release readiness plan (pre-release). The release smoke script and local
+build/check commands exist and are exercised in CI. Release artifacts, SBOM,
+provenance, checksums, clean-install verification and owner approval are not
+yet complete. No automatic publish or production claim is made. Owner release
+approval is required.
 
 ## Scope
 
@@ -14,16 +16,16 @@ publish or production claim is made. Owner release approval is required.
 
 ## Dependencies
 
-This work package depends on ORC-F3 through ORC-F8 being accepted (merged into
-`main`):
+Release readiness depends on the baseline parity, hardening, extension and review
+capabilities being accepted:
 
-- ORC-F3: conformance test harness and behavioral parity evidence
-- ORC-F4: hardening, optimization, threat model, fault injection, dependency audit
-- ORC-F5: GitHub gateway and @rejentt routing
-- ORC-F6A: multi-role and runtime adapter architecture
-- ORC-F6B: Codex Cloud verification plan and adapter interface
-- ORC-F7: MCP server and optional client interface
-- ORC-F8: evidence-based deep review and benchmark harness
+- Conformance test harness and behavioral parity evidence
+- Hardening, optimization, threat model, fault injection, dependency audit
+- GitHub gateway and @rejentt routing
+- Multi-role and runtime adapter architecture
+- Codex Cloud verification plan and adapter interface
+- MCP server and optional client interface
+- Evidence-based deep review and benchmark harness
 
 ## Release readiness checklist
 
@@ -105,5 +107,5 @@ cargo build --release --locked
 ## Release approval
 
 Owner release approval is required before any experimental release. Approval
-must be recorded in the Engineering repository with exact SHA and artifact
+must be recorded in project engineering records with exact SHA and artifact
 evidence.

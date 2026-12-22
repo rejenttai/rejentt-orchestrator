@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.89.0
@@ -27,6 +29,23 @@ jobs:
           cargo --version
           test "$(rustc --version | cut -d' ' -f2)" = "1.89.0"
 
+      - name: Check whitespace and conflict markers
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.sha }}"
+          else
+            before="${{ github.event.before }}"
+            if [ -n "$before" ] \
+              && [ "$before" != "0000000000000000000000000000000000000000" ] \
+              && git cat-file -e "$before^{commit}" 2>/dev/null; then
+              git diff --check "$before..${{ github.sha }}"
+            else
+              # Initial push or unreachable force-push base: validate the full tree.
+              empty_tree="$(git hash-object -t tree /dev/null)"
+              git diff --check "$empty_tree" "${{ github.sha }}"
+            fi
+          fi
+
       - name: cargo fmt check
         run: cargo fmt --all -- --check
 
@@ -38,3 +57,9 @@ jobs:
 
       - name: cargo test
         run: cargo test --workspace --locked
+
+      - name: cargo startup benchmark
+        run: cargo bench --bench startup_bench
+
+      - name: release smoke
+        run: bash scripts/release-smoke.sh

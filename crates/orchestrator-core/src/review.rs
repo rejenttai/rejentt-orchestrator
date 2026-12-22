@@ -1,4 +1,4 @@
-//! Evidence-based deep review framework (F8).
+//! Evidence-based deep review framework.
 //!
 //! Provides structured review reporting bound to exact SHA, severity
 //! classification, verifiable evidence, blind/seeded case controls, and

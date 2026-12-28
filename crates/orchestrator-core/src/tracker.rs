@@ -755,6 +755,7 @@ impl IssueStore for LocalJsonIssueStore {
 /// returned in issue data.
 pub struct GitHubCliIssueStore {
     repo: String,
+    host: Option<String>,
     gh_executable: String,
     command_timeout: Duration,
     supervisor: Option<ProcessSupervisor>,
@@ -765,6 +766,7 @@ impl GitHubCliIssueStore {
     pub fn new(repo: impl Into<String>) -> Self {
         Self {
             repo: repo.into(),
+            host: None,
             gh_executable: "gh".to_string(),
             command_timeout: DEFAULT_GH_COMMAND_TIMEOUT,
             supervisor: None,
@@ -774,6 +776,12 @@ impl GitHubCliIssueStore {
     /// Overrides the `gh` executable path (used for tests and pinning).
     pub fn with_gh_executable(mut self, executable: impl Into<String>) -> Self {
         self.gh_executable = executable.into();
+        self
+    }
+
+    /// Pins every command to a specific GitHub hostname.
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
         self
     }
 
@@ -832,6 +840,9 @@ impl GitHubCliIssueStore {
         command
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
+        if let Some(host) = &self.host {
+            command.env("GH_HOST", host);
+        }
         process::start_process_group(&mut command);
         let child = command.spawn().map_err(|error| TrackerError::IoError {
             operation: "run gh".to_string(),
@@ -1568,6 +1579,7 @@ mod adapter_tests {
             &format!(
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "{}"
+printf 'host=%s\n' "$GH_HOST" >> "{}"
 if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
   case "$*" in
     *'issues(first: 100'*) cat "{}" ;;
@@ -1588,12 +1600,14 @@ else
 fi
 "#,
                 log.display(),
+                log.display(),
                 list_json.display(),
                 view_json.display()
             ),
         );
-        let store =
-            GitHubCliIssueStore::new("owner/name").with_gh_executable(script.display().to_string());
+        let store = GitHubCliIssueStore::new("owner/name")
+            .with_host("ghe.example.com")
+            .with_gh_executable(script.display().to_string());
         let issues = store.list_issues().expect("list");
         assert_eq!(issues.len(), 5);
         assert_eq!(issues[0].id, "42");
@@ -1631,6 +1645,7 @@ fi
         ));
         let logged = fs::read_to_string(&log).expect("log");
         assert!(logged.contains("api graphql --paginate"), "{logged}");
+        assert!(logged.contains("host=ghe.example.com"), "{logged}");
         assert!(logged.contains("issues(first: 100"), "{logged}");
         assert!(
             logged.contains("issue close 42 --repo owner/name"),

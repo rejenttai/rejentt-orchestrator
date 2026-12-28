@@ -686,11 +686,7 @@ fn tracker_scope(
                 .to_string())
         }
         "github-cli" => {
-            let host = github_host
-                .map(str::trim)
-                .filter(|host| !host.is_empty())
-                .unwrap_or("github.com")
-                .to_ascii_lowercase();
+            let host = effective_github_host_from(github_host);
             let repo = config
                 .tracker
                 .repo
@@ -702,6 +698,18 @@ fn tracker_scope(
         }
         other => Ok(other.to_string()),
     }
+}
+
+fn effective_github_host() -> String {
+    effective_github_host_from(std::env::var("GH_HOST").ok().as_deref())
+}
+
+fn effective_github_host_from(github_host: Option<&str>) -> String {
+    github_host
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "github.com".to_string())
 }
 
 fn legacy_tracker_scope(config: &OrchestratorConfig) -> Result<String, RuntimeError> {
@@ -945,7 +953,11 @@ impl OrchestratorRuntime {
                     .ok_or_else(|| RuntimeError::InvalidTrackerConfig {
                         reason: "github-cli tracker requires repo in owner/name form".to_string(),
                     })?;
-                Box::new(GitHubCliIssueStore::new(repo).with_supervisor(supervisor.clone()))
+                Box::new(
+                    GitHubCliIssueStore::new(repo)
+                        .with_host(effective_github_host())
+                        .with_supervisor(supervisor.clone()),
+                )
             }
             other => {
                 return Err(RuntimeError::InvalidTrackerConfig {
@@ -1619,7 +1631,7 @@ impl OrchestratorRuntime {
                 id: task_id,
             }));
         }
-        let workspace_key = workspace_key(issue);
+        let workspace_key = self.workspace_key_for_issue(issue);
         let cancel = Arc::new(AtomicBool::new(false));
         let activity = Arc::new(Mutex::new(Instant::now()));
         let stall_detection_active = Arc::new(AtomicBool::new(false));
@@ -2200,7 +2212,11 @@ impl OrchestratorRuntime {
     }
 
     fn cleanup_terminal_workspace(&self, issue: &TrackerIssue) -> Result<(), RuntimeError> {
-        self.cleanup_workspace(&workspace_key(issue), &issue.identifier)
+        self.cleanup_workspace(&self.workspace_key_for_issue(issue), &issue.identifier)
+    }
+
+    fn workspace_key_for_issue(&self, issue: &TrackerIssue) -> String {
+        workspace_key_for_scope(&self.state_store.identity, issue)
     }
 
     fn cleanup_workspace(&self, key: &str, identifier: &str) -> Result<(), RuntimeError> {
@@ -2806,6 +2822,12 @@ pub fn workspace_key(issue: &TrackerIssue) -> String {
     } else {
         key
     }
+}
+
+fn workspace_key_for_scope(scope: &str, issue: &TrackerIssue) -> String {
+    let mut scoped_issue = issue.clone();
+    scoped_issue.id = format!("{}:{scope}{}", scope.len(), issue.id);
+    workspace_key(&scoped_issue)
 }
 
 /// Parses a configured hook command into argv without invoking a shell.
@@ -4406,6 +4428,21 @@ done
     }
 
     #[test]
+    fn workspace_keys_include_tracker_scope() {
+        let issue = TrackerIssue::new("42", "#42", "Issue", "open");
+        let first = workspace_key_for_scope("github.com/acme/one", &issue);
+        let second = workspace_key_for_scope("github.com/acme/two", &issue);
+
+        assert!(validate_workspace_key(&first).is_ok());
+        assert!(validate_workspace_key(&second).is_ok());
+        assert_ne!(first, second);
+        assert_eq!(
+            first,
+            workspace_key_for_scope("github.com/acme/one", &issue)
+        );
+    }
+
+    #[test]
     fn app_server_start_cleanup_failure_wins_over_cancellation() {
         let outcome = app_server_start_failure(
             AppServerError::CleanupFailed {
@@ -4544,7 +4581,7 @@ done
             Some("/bin/sh -c 'printf initialized > initialized'".to_string());
         let mut runtime = test_runtime(config).expect("runtime");
         let issue = TrackerIssue::new("702", "APP-702", "Recover incomplete workspace", "todo");
-        let key = workspace_key(&issue);
+        let key = runtime.workspace_key_for_issue(&issue);
         let marker_path = runtime.state_store.workspace_setup_marker_path(&key);
         let workspace_path = runtime
             .workspace
@@ -5280,6 +5317,16 @@ done
         assert_eq!(public_host, "github.com/exampleorg/project");
         assert_eq!(enterprise_host, "ghe.example.com/exampleorg/project");
         assert_ne!(public_host, enterprise_host);
+    }
+
+    #[test]
+    fn github_tracker_host_defaults_to_public_and_normalizes_explicit_host() {
+        assert_eq!(effective_github_host_from(None), "github.com");
+        assert_eq!(
+            effective_github_host_from(Some("  GHE.Example.COM ")),
+            "ghe.example.com"
+        );
+        assert_eq!(effective_github_host_from(Some("  ")), "github.com");
     }
 
     #[test]

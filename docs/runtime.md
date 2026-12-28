@@ -72,6 +72,11 @@ prompt_template = """You are working on tracker issue {{issue.identifier}}: {{is
 Complete the issue in the current workspace and make any necessary changes."""
 ```
 
+The runtime pins GitHub CLI commands to the `GH_HOST` environment value so the
+tracker request and its durable state use the same host. Without `GH_HOST`, it
+targets `github.com`; set `GH_HOST` to the GitHub Enterprise hostname when using
+an Enterprise repository.
+
 Hook executables must resolve outside the agent-writable workspace. Hook
 configuration and arguments are trusted operator input; an operator can still
 explicitly invoke workspace content through an interpreter or command wrapper.
@@ -109,7 +114,9 @@ filters are rejected during configuration validation.
    Concurrency is bounded by `max_concurrent_tasks` and one task per issue.
 4. **Workspace** per issue/key is created under the canonical workspace root,
    with symlink checks and containment. Named keys are derived deterministically
-   from the issue identifier plus a SHA-256 suffix of the issue ID. The optional
+   from the issue identifier plus a SHA-256 suffix of the tracker scope and
+   issue ID, so equal issue numbers from different repositories get separate
+   directories. The optional
    `after_create` hook runs only for a newly created workspace. A failed
    `after_create` hook attempts to remove that new workspace and applies retry
    policy. An owner-only setup marker in runtime state records whether the hook

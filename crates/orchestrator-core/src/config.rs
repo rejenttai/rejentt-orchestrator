@@ -198,10 +198,9 @@ pub struct TrackerConfig {
     /// Labels every dispatched issue must contain.
     #[serde(default)]
     pub required_labels: Vec<String>,
-    /// Optional state written back to the tracker after a successful agent
-    /// turn. When absent, the issue is suppressed from redispatch for the
-    /// current runtime process after one successful turn. The tracker may
-    /// dispatch it again after a process restart if it remains active.
+    /// Optional state written back to the tracker after the worker reaches its
+    /// configured turn limit. One-shot runs journal one successful turn even
+    /// when this is absent; continuous runs schedule a continuation retry.
     #[serde(default)]
     pub completed_state: Option<String>,
 }
@@ -233,6 +232,9 @@ pub struct AgentConfig {
     /// Turn idle timeout in seconds, reset by every valid App Server output.
     #[serde(default = "default_turn_timeout_seconds")]
     pub turn_timeout_seconds: u64,
+    /// Maximum coding-agent turns allowed within one worker session.
+    #[serde(default = "default_max_turns")]
+    pub max_turns: u32,
     /// Maximum total duration of one live agent thread, when configured.
     #[serde(default)]
     pub max_turn_duration_seconds: Option<u64>,
@@ -353,6 +355,10 @@ fn default_turn_timeout_seconds() -> u64 {
     300
 }
 
+fn default_max_turns() -> u32 {
+    20
+}
+
 fn default_prompt_template() -> String {
     DEFAULT_PROMPT_TEMPLATE.to_string()
 }
@@ -422,6 +428,7 @@ impl Default for AgentConfig {
             startup_timeout_seconds: default_startup_timeout_seconds(),
             read_timeout_seconds: default_read_timeout_seconds(),
             turn_timeout_seconds: default_turn_timeout_seconds(),
+            max_turns: default_max_turns(),
             max_turn_duration_seconds: None,
             prompt_template: default_prompt_template(),
         }
@@ -655,6 +662,12 @@ impl OrchestratorConfig {
                 reason: format!(
                     "required values must be between 1 and {MAX_TIMEOUT_SECONDS} seconds; optional maximum turn duration must be in the same range"
                 ),
+            });
+        }
+        if self.agent.max_turns == 0 {
+            return Err(ConfigError::ValidationError {
+                field: "agent.max_turns".to_string(),
+                reason: "must be a positive integer".to_string(),
             });
         }
         if self.agent.prompt_template.trim().is_empty() {
@@ -975,6 +988,7 @@ mod tests {
         assert_eq!(config, OrchestratorConfig::documented_default());
         assert_eq!(config.scheduler.max_concurrent_tasks, 1);
         assert_eq!(config.scheduler.default_timeout_seconds, 300);
+        assert_eq!(config.agent.max_turns, 20);
         assert_eq!(config.workspace.root, PathBuf::from("./workspaces"));
         assert!(config.workspace.isolate_per_issue);
         assert_eq!(config.observability.log_level, "info");
@@ -997,6 +1011,16 @@ mod tests {
         assert!(matches!(
             config.validate(),
             Err(ConfigError::ValidationError { .. })
+        ));
+    }
+
+    #[test]
+    fn validation_rejects_zero_max_turns() {
+        let mut config = OrchestratorConfig::documented_default();
+        config.agent.max_turns = 0;
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::ValidationError { field, .. }) if field == "agent.max_turns"
         ));
     }
 
@@ -1171,7 +1195,6 @@ mod tests {
             PathBuf::from("/tmp/orc-test-workspace")
         );
     }
-
     #[test]
     fn explicit_load_requires_existing_file() {
         let dir = tempdir().expect("create temp dir");

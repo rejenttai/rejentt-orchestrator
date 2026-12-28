@@ -476,7 +476,7 @@ pub trait IssueStore: Send + Sync {
     fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError>;
 
     /// Updates the provider-native state for an issue.
-    fn set_issue_state(&mut self, id: &str, state: &str) -> Result<(), TrackerError>;
+    fn set_issue_state(&self, id: &str, state: &str) -> Result<(), TrackerError>;
 }
 
 /// Local JSON-backed issue store for deterministic development and tests.
@@ -708,7 +708,7 @@ impl IssueStore for LocalJsonIssueStore {
         Ok(self.read_issues()?.into_iter().find(|issue| issue.id == id))
     }
 
-    fn set_issue_state(&mut self, id: &str, state: &str) -> Result<(), TrackerError> {
+    fn set_issue_state(&self, id: &str, state: &str) -> Result<(), TrackerError> {
         if id.trim().is_empty() || state.trim().is_empty() {
             return Err(TrackerError::InvalidId {
                 raw: format!("id={id:?} state={state:?}"),
@@ -1335,7 +1335,7 @@ impl IssueStore for GitHubCliIssueStore {
         Ok(Some(issue))
     }
 
-    fn set_issue_state(&mut self, id: &str, state: &str) -> Result<(), TrackerError> {
+    fn set_issue_state(&self, id: &str, state: &str) -> Result<(), TrackerError> {
         let number: u64 = id.parse().map_err(|_| TrackerError::InvalidId {
             raw: id.to_string(),
         })?;
@@ -1396,7 +1396,7 @@ mod adapter_tests {
 ]"#,
         )
         .expect("write issues");
-        let mut store = LocalJsonIssueStore::new(&path);
+        let store = LocalJsonIssueStore::new(&path);
         assert_eq!(store.path(), path.as_path());
         let issues = store.list_issues().expect("list");
         assert_eq!(issues.len(), 1);
@@ -1525,7 +1525,7 @@ fi
                 view_json.display()
             ),
         );
-        let mut store =
+        let store =
             GitHubCliIssueStore::new("owner/name").with_gh_executable(script.display().to_string());
         let issues = store.list_issues().expect("list");
         assert_eq!(issues.len(), 5);

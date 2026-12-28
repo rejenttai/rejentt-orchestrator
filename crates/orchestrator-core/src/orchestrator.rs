@@ -5,7 +5,7 @@
 //! graceful drain into one runtime loop. Safe Rust by default; all external
 //! inputs produce typed errors and no production path panics.
 
-use crate::app_server::{AppServerClient, AppServerError, AppServerOptions, TurnOutcome};
+use crate::app_server::{AppServerClient, AppServerError, AppServerOptions};
 use crate::config::{ConfigError, MAX_TIMEOUT_SECONDS, OrchestratorConfig};
 use crate::process::{ProcessSupervisor, ProcessSupervisorError};
 use crate::scheduler::{Scheduler, SchedulerError, TaskId};
@@ -663,9 +663,18 @@ struct RunningTask {
 }
 
 enum WorkerOutcome {
-    Succeeded { thread_id: String, turn_id: String },
+    Succeeded {
+        thread_id: String,
+        turn_id: String,
+        continue_after_exit: bool,
+        journal_completion: bool,
+        update_completed_state: bool,
+        cleanup_workspace: bool,
+    },
     Cancelled,
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
 }
 
 struct WorkerEvent {
@@ -679,15 +688,19 @@ struct WorkerContext {
     config: OrchestratorConfig,
     supervisor: ProcessSupervisor,
     workspace: WorkspaceManager,
+    tracker: Arc<dyn IssueStore>,
     issue: TrackerIssue,
     workspace_key: String,
     dispatch_attempt: u32,
+    max_turns: u32,
+    once: bool,
     cancel: Arc<AtomicBool>,
     activity: Arc<Mutex<Instant>>,
 }
 
 struct RunState {
     scheduler: Scheduler,
+    once: bool,
     running: HashMap<String, RunningTask>,
     retries: HashMap<String, RetryEntry>,
     state_update_retries: HashMap<String, StateUpdateRetry>,
@@ -705,6 +718,7 @@ impl RunState {
     fn new(config: &OrchestratorConfig) -> Self {
         Self {
             scheduler: Scheduler::new(config.scheduler.max_concurrent_tasks as u64),
+            once: false,
             running: HashMap::new(),
             retries: HashMap::new(),
             state_update_retries: HashMap::new(),
@@ -725,7 +739,7 @@ pub struct OrchestratorRuntime {
     config: OrchestratorConfig,
     supervisor: ProcessSupervisor,
     workspace: WorkspaceManager,
-    tracker: Box<dyn IssueStore>,
+    tracker: Arc<dyn IssueStore>,
     state_store: RuntimeStateStore,
     journal: CompletionJournal,
 }
@@ -831,6 +845,7 @@ impl OrchestratorRuntime {
         if migrated {
             state_store.save(&journal)?;
         }
+        let tracker = Arc::<dyn IssueStore>::from(tracker);
         Ok(Self {
             config,
             supervisor,
@@ -844,6 +859,7 @@ impl OrchestratorRuntime {
     /// Runs the orchestrator polling loop until the requested stop condition.
     pub fn run(&mut self, options: RuntimeOptions) -> Result<RuntimeReport, RuntimeError> {
         let mut state = RunState::new(&self.config);
+        state.once = options.once;
         for (issue_id, entry) in &self.journal.entries {
             state.completed.insert(issue_id.clone());
             if entry.state_update_exhausted {
@@ -1288,9 +1304,16 @@ impl OrchestratorRuntime {
             config: self.config.clone(),
             supervisor: self.supervisor.clone(),
             workspace: self.workspace.clone(),
+            tracker: Arc::clone(&self.tracker),
             issue: issue.clone(),
             workspace_key: workspace_key.clone(),
             dispatch_attempt: attempt,
+            max_turns: if state.once {
+                1
+            } else {
+                self.config.agent.max_turns
+            },
+            once: state.once,
             cancel: Arc::clone(&cancel),
             activity: Arc::clone(&activity),
         };
@@ -1484,7 +1507,14 @@ impl OrchestratorRuntime {
         }
         let stalled = task.cancel_reason == CancelReason::Stall;
         match event.outcome {
-            WorkerOutcome::Succeeded { thread_id, turn_id } => {
+            WorkerOutcome::Succeeded {
+                thread_id,
+                turn_id,
+                continue_after_exit,
+                journal_completion,
+                update_completed_state,
+                cleanup_workspace,
+            } => {
                 if stalled {
                     state
                         .scheduler
@@ -1514,12 +1544,37 @@ impl OrchestratorRuntime {
                 state.failures.remove(&event.issue_id);
                 state.exhausted.remove(&event.issue_id);
                 state.report.completed = state.report.completed.saturating_add(1);
+                if continue_after_exit {
+                    state.retries.insert(
+                        event.issue_id.clone(),
+                        RetryEntry {
+                            attempt: 1,
+                            due_at: deadline_after(Duration::from_secs(1)),
+                        },
+                    );
+                    state.report.retries_scheduled =
+                        state.report.retries_scheduled.saturating_add(1);
+                    eprintln!(
+                        "[rejentt] issue {} reached its per-session turn limit; scheduling continuation",
+                        task.identifier
+                    );
+                    return Ok(());
+                }
+                if !journal_completion {
+                    if cleanup_workspace {
+                        state.cleanup_attempted.insert(event.issue_id.clone());
+                        self.cleanup_workspace(&task.workspace_key, &task.identifier);
+                    }
+                    eprintln!(
+                        "[rejentt] issue {} worker finished after tracker eligibility changed thread={} turn={}",
+                        task.identifier, thread_id, turn_id
+                    );
+                    return Ok(());
+                }
                 state.completed.insert(event.issue_id.clone());
-                let completed_state = self
-                    .config
-                    .tracker
-                    .completed_state
-                    .as_deref()
+                let completed_state = update_completed_state
+                    .then_some(self.config.tracker.completed_state.as_deref())
+                    .flatten()
                     .map(str::trim)
                     .filter(|target| !target.is_empty())
                     .map(str::to_string);
@@ -1737,45 +1792,57 @@ impl OrchestratorRuntime {
     }
 
     fn is_active(&self, issue: &TrackerIssue) -> bool {
-        let state = issue.state.trim().to_ascii_lowercase();
-        self.config
-            .tracker
-            .active_states
-            .iter()
-            .any(|candidate| candidate.trim().to_ascii_lowercase() == state)
-            && !self.is_terminal(issue)
+        issue_is_active(&self.config, issue)
     }
 
     fn is_terminal(&self, issue: &TrackerIssue) -> bool {
-        let state = issue.state.trim().to_ascii_lowercase();
-        self.config
-            .tracker
-            .terminal_states
-            .iter()
-            .any(|candidate| candidate.trim().to_ascii_lowercase() == state)
+        issue_is_terminal(&self.config, issue)
     }
 
     fn is_routable(&self, issue: &TrackerIssue) -> bool {
-        if !issue.dispatchable
-            || !issue.blocked_by.is_empty()
-            || issue.id.trim().is_empty()
-            || issue.identifier.trim().is_empty()
-            || issue.title.trim().is_empty()
-            || issue.state.trim().is_empty()
-        {
-            return false;
-        }
-        let labels: HashSet<String> = issue
-            .labels
-            .iter()
-            .map(|label| label.trim().to_ascii_lowercase())
-            .collect();
-        self.config
-            .tracker
-            .required_labels
-            .iter()
-            .all(|required| labels.contains(&required.trim().to_ascii_lowercase()))
+        issue_is_routable(&self.config, issue)
     }
+}
+
+fn issue_is_active(config: &OrchestratorConfig, issue: &TrackerIssue) -> bool {
+    let state = issue.state.trim().to_ascii_lowercase();
+    config
+        .tracker
+        .active_states
+        .iter()
+        .any(|candidate| candidate.trim().to_ascii_lowercase() == state)
+        && !issue_is_terminal(config, issue)
+}
+
+fn issue_is_terminal(config: &OrchestratorConfig, issue: &TrackerIssue) -> bool {
+    let state = issue.state.trim().to_ascii_lowercase();
+    config
+        .tracker
+        .terminal_states
+        .iter()
+        .any(|candidate| candidate.trim().to_ascii_lowercase() == state)
+}
+
+fn issue_is_routable(config: &OrchestratorConfig, issue: &TrackerIssue) -> bool {
+    if !issue.dispatchable
+        || !issue.blocked_by.is_empty()
+        || issue.id.trim().is_empty()
+        || issue.identifier.trim().is_empty()
+        || issue.title.trim().is_empty()
+        || issue.state.trim().is_empty()
+    {
+        return false;
+    }
+    let labels: HashSet<String> = issue
+        .labels
+        .iter()
+        .map(|label| label.trim().to_ascii_lowercase())
+        .collect();
+    config
+        .tracker
+        .required_labels
+        .iter()
+        .all(|required| labels.contains(&required.trim().to_ascii_lowercase()))
 }
 
 fn begin_drain(state: &mut RunState) {
@@ -1912,33 +1979,117 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
         }
     };
     let turn_timeout = Duration::from_secs(context.config.agent.turn_timeout_seconds);
-    let turn_result = client.run_turn(&prompt, turn_timeout);
-    let shutdown_result = client.shutdown();
-    match turn_result {
-        Ok(TurnOutcome {
-            thread_id, turn_id, ..
-        }) => match shutdown_result {
-            Ok(()) => WorkerOutcome::Succeeded { thread_id, turn_id },
-            Err(error) => WorkerOutcome::Failed {
-                error: format!("agent cleanup failed after completed turn: {error}"),
-            },
-        },
-        Err(error) => {
-            if matches!(error, AppServerError::Cancelled) || context.cancel.load(Ordering::SeqCst) {
-                match shutdown_result {
-                    Ok(()) => WorkerOutcome::Cancelled,
-                    Err(cleanup) => WorkerOutcome::Failed {
-                        error: format!("agent cancelled but cleanup failed: {cleanup}"),
-                    },
-                }
+    let mut last_turn = None;
+    let mut turn_error = None;
+    let mut was_cancelled = false;
+    let mut continue_after_exit = false;
+    let mut journal_completion = false;
+    let mut update_completed_state = false;
+    let mut cleanup_workspace = false;
+    let max_turns = context.max_turns.max(1);
+    for turn_number in 0..max_turns {
+        if context.cancel.load(Ordering::SeqCst) {
+            was_cancelled = true;
+            turn_error = Some("agent turn cancelled".to_string());
+            break;
+        }
+        let turn_prompt = if turn_number == 0 {
+            prompt.as_str()
+        } else {
+            CONTINUATION_PROMPT
+        };
+        let outcome = match client.run_turn(turn_prompt, turn_timeout) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                was_cancelled = matches!(error, AppServerError::Cancelled)
+                    || context.cancel.load(Ordering::SeqCst);
+                turn_error = Some(format!("agent turn failed: {error}"));
+                break;
+            }
+        };
+        last_turn = Some(outcome);
+
+        let refreshed_issue = match context.tracker.get_issue(&context.issue.id) {
+            Ok(issue) => issue,
+            Err(error) => {
+                turn_error = Some(format!("tracker refresh after agent turn failed: {error}"));
+                break;
+            }
+        };
+        let Some(refreshed_issue) = refreshed_issue else {
+            break;
+        };
+        if issue_is_terminal(&context.config, &refreshed_issue) {
+            cleanup_workspace = true;
+            break;
+        }
+        if !issue_is_active(&context.config, &refreshed_issue)
+            || !issue_is_routable(&context.config, &refreshed_issue)
+        {
+            break;
+        }
+
+        if turn_number + 1 == max_turns {
+            if context.once {
+                journal_completion = true;
+                update_completed_state = context
+                    .config
+                    .tracker
+                    .completed_state
+                    .as_deref()
+                    .is_some_and(|target| !target.trim().is_empty());
+            } else if context
+                .config
+                .tracker
+                .completed_state
+                .as_deref()
+                .is_some_and(|target| !target.trim().is_empty())
+            {
+                journal_completion = true;
+                update_completed_state = true;
             } else {
-                WorkerOutcome::Failed {
-                    error: format!("agent turn failed: {error}"),
-                }
+                continue_after_exit = true;
             }
         }
     }
+    let shutdown_result = client.shutdown();
+    if let Some(error) = turn_error {
+        if was_cancelled || context.cancel.load(Ordering::SeqCst) {
+            return match shutdown_result {
+                Ok(()) => WorkerOutcome::Cancelled,
+                Err(cleanup) => WorkerOutcome::Failed {
+                    error: format!("agent cancelled but cleanup failed: {cleanup}"),
+                },
+            };
+        }
+        return WorkerOutcome::Failed {
+            error: match shutdown_result {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; agent cleanup failed: {cleanup}"),
+            },
+        };
+    }
+    let Some(last_turn) = last_turn else {
+        return WorkerOutcome::Failed {
+            error: "agent session ended without a completed turn".to_string(),
+        };
+    };
+    match shutdown_result {
+        Ok(()) => WorkerOutcome::Succeeded {
+            thread_id: last_turn.thread_id,
+            turn_id: last_turn.turn_id,
+            continue_after_exit,
+            journal_completion,
+            update_completed_state,
+            cleanup_workspace,
+        },
+        Err(error) => WorkerOutcome::Failed {
+            error: format!("agent cleanup failed after completed turn: {error}"),
+        },
+    }
 }
+
+const CONTINUATION_PROMPT: &str = "Continue working on the tracker issue in the current workspace. Review the current state, finish any remaining work, and update the tracker when the task is complete.";
 
 fn effective_turn_cap(config: &OrchestratorConfig) -> Duration {
     Duration::from_secs(
@@ -2177,6 +2328,7 @@ done
                 args: vec![agent_script.display().to_string()],
                 startup_timeout_seconds: 5,
                 turn_timeout_seconds: 5,
+                max_turns: 1,
                 ..AgentConfig::default()
             },
             ..OrchestratorConfig::default()
@@ -2267,7 +2419,7 @@ done
     }
 
     #[test]
-    fn continuous_mode_does_not_repeat_successful_issue_without_completion_state() {
+    fn continuous_mode_schedules_continuation_for_active_issue_without_completion_state() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tracker_path = dir.path().join("issues.json");
         let marker = dir.path().join("turn-started");
@@ -2288,18 +2440,201 @@ done
             ]),
         );
         let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.poll_interval_ms = 500;
         config.tracker.completed_state = None;
         let mut runtime = test_runtime(config).expect("runtime");
         let report = runtime
             .run(RuntimeOptions {
-                max_cycles: Some(100),
+                max_cycles: Some(2),
                 ..RuntimeOptions::default()
             })
             .expect("run");
         assert_eq!(report.completed, 1, "{}", report.summary());
         assert_eq!(report.dispatched, 1, "{}", report.summary());
-        assert_eq!(report.cycles, 100, "{}", report.summary());
+        assert_eq!(report.retries_scheduled, 1, "{}", report.summary());
+        assert_eq!(report.cycles, 2, "{}", report.summary());
         assert!(marker.exists());
+    }
+
+    #[test]
+    fn continuation_retry_rechecks_tracker_and_dispatches_a_fresh_worker() {
+        struct ContinuationStore {
+            refreshes: Arc<std::sync::atomic::AtomicUsize>,
+            issue: TrackerIssue,
+        }
+        impl IssueStore for ContinuationStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                let mut issue = self.issue.clone();
+                if self.refreshes.load(Ordering::SeqCst) >= 3 {
+                    issue.state = "done".to_string();
+                }
+                Ok(vec![issue])
+            }
+
+            fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                if id != self.issue.id {
+                    return Ok(None);
+                }
+                let count = self.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut issue = self.issue.clone();
+                if count >= 3 {
+                    issue.state = "done".to_string();
+                }
+                Ok(Some(issue))
+            }
+
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("turn-started");
+        let script = write_script(
+            dir.path(),
+            "continuation-worker.sh",
+            &success_script(&marker.display().to_string()),
+        );
+        let tracker_path = dir.path().join("unused.json");
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.poll_interval_ms = 1_500;
+        config.agent.max_turns = 1;
+        config.tracker.completed_state = None;
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let workspace =
+            WorkspaceManager::new(&config.workspace.root, &supervisor).expect("workspace manager");
+        let state_root = dir.path().join("runtime-state");
+        let state_store = RuntimeStateStore::open(&config, workspace.root(), Some(&state_root))
+            .expect("state store");
+        let journal = state_store.load().expect("journal");
+        let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let issue = TrackerIssue::new("170", "APP-70", "Continue active issue", "todo");
+        let mut runtime = OrchestratorRuntime {
+            config,
+            supervisor,
+            workspace,
+            tracker: Arc::new(ContinuationStore {
+                refreshes: Arc::clone(&refreshes),
+                issue,
+            }),
+            state_store,
+            journal,
+        };
+
+        let report = runtime
+            .run(RuntimeOptions {
+                max_cycles: Some(2),
+                ..RuntimeOptions::default()
+            })
+            .expect("runtime completes continuation and reconciliation");
+
+        assert_eq!(report.dispatched, 2, "{}", report.summary());
+        assert_eq!(report.completed, 2, "{}", report.summary());
+        assert_eq!(report.retries_scheduled, 1, "{}", report.summary());
+        assert_eq!(refreshes.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn worker_runs_multiple_turns_on_one_thread_until_tracker_changes() {
+        struct TurnRefreshStore {
+            refreshes: Arc<std::sync::atomic::AtomicUsize>,
+            issue: TrackerIssue,
+        }
+        impl IssueStore for TurnRefreshStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                let mut issue = self.issue.clone();
+                if self.refreshes.load(Ordering::SeqCst) >= 2 {
+                    issue.state = "done".to_string();
+                }
+                Ok(vec![issue])
+            }
+
+            fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                if id != self.issue.id {
+                    return Ok(None);
+                }
+                let count = self.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut issue = self.issue.clone();
+                if count >= 2 {
+                    issue.state = "done".to_string();
+                }
+                Ok(Some(issue))
+            }
+
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let turn_requests = dir.path().join("turn-requests.jsonl");
+        let script = write_script(
+            dir.path(),
+            "same-thread-worker.sh",
+            &format!(
+                r#"#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr-1"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      turn=$((turn + 1))
+      printf '%s\n' "$line" >> "{}"
+      id=$((turn + 2))
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn-%s"}}}}}}\n' "$id" "$turn"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr-1","turn":{{"id":"turn-%s","status":"completed"}}}}}}\n' "$turn"
+      ;;
+  esac
+done
+"#,
+                turn_requests.display()
+            ),
+        );
+        let tracker_path = dir.path().join("unused.json");
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.poll_interval_ms = 500;
+        config.agent.max_turns = 2;
+        config.tracker.completed_state = None;
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let workspace =
+            WorkspaceManager::new(&config.workspace.root, &supervisor).expect("workspace manager");
+        let state_root = dir.path().join("runtime-state");
+        let state_store = RuntimeStateStore::open(&config, workspace.root(), Some(&state_root))
+            .expect("state store");
+        let journal = state_store.load().expect("journal");
+        let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let issue = TrackerIssue::new("171", "APP-71", "Continue same thread", "todo");
+        let mut runtime = OrchestratorRuntime {
+            config,
+            supervisor,
+            workspace,
+            tracker: Arc::new(TurnRefreshStore {
+                refreshes: Arc::clone(&refreshes),
+                issue,
+            }),
+            state_store,
+            journal,
+        };
+
+        let report = runtime
+            .run(RuntimeOptions {
+                max_cycles: Some(2),
+                ..RuntimeOptions::default()
+            })
+            .expect("runtime completes same-thread turns and reconciliation");
+
+        assert_eq!(report.dispatched, 1, "{}", report.summary());
+        assert_eq!(report.completed, 1, "{}", report.summary());
+        assert_eq!(report.retries_scheduled, 0, "{}", report.summary());
+        assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+        let requests = fs::read_to_string(turn_requests).expect("read turn requests");
+        assert_eq!(requests.lines().count(), 2);
+        assert!(requests.lines().all(|line| line.contains("thr-1")));
     }
 
     #[test]
@@ -3000,7 +3335,7 @@ done
                     source: "simulated refresh failure".to_string(),
                 })
             }
-            fn set_issue_state(&mut self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
                 Ok(())
             }
         }
@@ -3045,7 +3380,7 @@ done
             config,
             supervisor,
             workspace,
-            tracker: Box::new(RefreshErrorStore {
+            tracker: Arc::new(RefreshErrorStore {
                 issues: vec![issue],
             }),
             state_store,
@@ -3075,7 +3410,7 @@ done
             fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
                 Ok(self.issues.iter().find(|issue| issue.id == id).cloned())
             }
-            fn set_issue_state(&mut self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
                 Err(TrackerError::IoError {
                     operation: "test update".to_string(),
                     source: "simulated update failure".to_string(),
@@ -3106,7 +3441,7 @@ done
             config,
             supervisor,
             workspace,
-            tracker: Box::new(UpdateFailsStore {
+            tracker: Arc::new(UpdateFailsStore {
                 issues: vec![issue],
             }),
             state_store,
@@ -3153,7 +3488,7 @@ done
             fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
                 Ok(self.issues.iter().find(|issue| issue.id == id).cloned())
             }
-            fn set_issue_state(&mut self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
                 if self.updates.fetch_add(1, Ordering::SeqCst) == 0 {
                     Err(TrackerError::IoError {
                         operation: "test update".to_string(),
@@ -3181,7 +3516,7 @@ done
         config.scheduler.max_backoff_ms = 10;
         let updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut runtime = test_runtime(config).expect("runtime");
-        runtime.tracker = Box::new(FailOnceStore {
+        runtime.tracker = Arc::new(FailOnceStore {
             issues: vec![TrackerIssue::new("960", "APP-96", "Retry state", "todo")],
             updates: Arc::clone(&updates),
         });
@@ -3222,7 +3557,7 @@ done
                     .find(|issue| issue.id == id)
                     .cloned())
             }
-            fn set_issue_state(&mut self, id: &str, state: &str) -> Result<(), TrackerError> {
+            fn set_issue_state(&self, id: &str, state: &str) -> Result<(), TrackerError> {
                 let mut store = self.shared.lock().expect("store lock");
                 store.1 += 1;
                 if store.1 == 1 {
@@ -3264,7 +3599,7 @@ done
         )));
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut first = test_runtime(config.clone()).expect("first runtime");
-        first.tracker = Box::new(SharedFailOnceStore {
+        first.tracker = Arc::new(SharedFailOnceStore {
             shared: Arc::clone(&shared),
             shutdown: Some(Arc::clone(&shutdown)),
         });
@@ -3285,7 +3620,7 @@ done
 
         config.tracker.completed_state = None;
         let mut recovered = test_runtime(config).expect("recovered runtime");
-        recovered.tracker = Box::new(SharedFailOnceStore {
+        recovered.tracker = Arc::new(SharedFailOnceStore {
             shared: Arc::clone(&shared),
             shutdown: None,
         });

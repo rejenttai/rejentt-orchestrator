@@ -220,6 +220,7 @@ pub struct AppServerClient {
     queued_notifications: VecDeque<(Value, usize)>,
     queued_notification_bytes: usize,
     thread_id: Option<String>,
+    thread_deadline: Option<Instant>,
     read_timeout: Duration,
     max_turn_duration: Option<Duration>,
     sandbox: String,
@@ -386,6 +387,7 @@ impl AppServerClient {
             queued_notifications: VecDeque::new(),
             queued_notification_bytes: 0,
             thread_id: None,
+            thread_deadline: None,
             read_timeout: options.read_timeout,
             max_turn_duration: options.max_turn_duration,
             sandbox: options.sandbox.clone(),
@@ -444,16 +446,16 @@ impl AppServerClient {
             Some(id) => id,
             None => self.start_thread()?,
         };
-        let hard_deadline = self
-            .max_turn_duration
-            .map(|limit| {
-                Instant::now()
-                    .checked_add(limit)
-                    .ok_or_else(|| AppServerError::ProtocolError {
-                        source: "maximum turn duration is out of range".to_string(),
-                    })
-            })
-            .transpose()?;
+        if self.thread_deadline.is_none()
+            && let Some(limit) = self.max_turn_duration
+        {
+            self.thread_deadline = Some(Instant::now().checked_add(limit).ok_or_else(|| {
+                AppServerError::ProtocolError {
+                    source: "maximum turn duration is out of range".to_string(),
+                }
+            })?);
+        }
+        let hard_deadline = self.thread_deadline;
         let mut params = json!({
             "threadId": thread_id,
             "input": [{"type": "text", "text": input}],
@@ -1298,6 +1300,117 @@ done
         assert_eq!(outcome.declined_requests, 0);
         assert_eq!(client.thread_id(), Some("thr-1"));
         client.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn consecutive_turns_reuse_the_live_thread_and_send_only_continuation_guidance() {
+        let (dir, workspace) = temp_workspace();
+        let requests = dir.path().join("turn-requests.jsonl");
+        let script = write_script(
+            dir.path(),
+            "continuation.sh",
+            &format!(
+                r#"#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr-1"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      turn=$((turn + 1))
+      printf '%s\n' "$line" >> "{}"
+      id=$((turn + 2))
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn-%s"}}}}}}\n' "$id" "$turn"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr-1","turn":{{"id":"turn-%s","status":"completed"}}}}}}\n' "$turn"
+      ;;
+  esac
+done
+"#,
+                requests.display()
+            ),
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+
+        let first = client
+            .run_turn("full task prompt", Duration::from_secs(5))
+            .expect("first turn");
+        let second = client
+            .run_turn("continue guidance", Duration::from_secs(5))
+            .expect("continuation turn");
+
+        assert_eq!(first.thread_id, "thr-1");
+        assert_eq!(second.thread_id, "thr-1");
+        assert_eq!(first.turn_id, "turn-1");
+        assert_eq!(second.turn_id, "turn-2");
+        client.shutdown().expect("shutdown");
+        let requests = fs::read_to_string(requests).expect("read turn requests");
+        assert_eq!(requests.matches("full task prompt").count(), 1);
+        assert_eq!(requests.matches("continue guidance").count(), 1);
+        assert!(
+            !requests
+                .lines()
+                .nth(1)
+                .unwrap_or_default()
+                .contains("full task prompt")
+        );
+    }
+
+    #[test]
+    fn absolute_thread_cap_is_shared_across_consecutive_turns() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "thread-cap.sh",
+            r#"#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      turn=$((turn + 1))
+      id=$((turn + 2))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-%s"}}}\n' "$id" "$turn"
+      if [ "$turn" -eq 1 ]; then
+        sleep 0.18
+        printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
+      else
+        while :; do
+          sleep 0.05
+          printf '%s\n' '{"jsonrpc":"2.0","method":"unknown/heartbeat","params":{}}'
+        done
+      fi
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut options = options(&script, &workspace);
+        options.max_turn_duration = Some(Duration::from_millis(350));
+        let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
+        let started = Instant::now();
+
+        client
+            .run_turn("first", Duration::from_secs(1))
+            .expect("first turn completes");
+        let error = client
+            .run_turn("second", Duration::from_secs(1))
+            .expect_err("thread deadline must remain absolute");
+
+        assert!(matches!(error, AppServerError::Timeout { .. }), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(900));
+        client.shutdown().expect("shutdown after timeout");
     }
 
     #[test]

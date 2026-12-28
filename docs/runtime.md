@@ -30,7 +30,7 @@ The legacy `task`, `models` and `version` commands remain available.
 ```toml
 [scheduler]
 max_concurrent_tasks = 1             # 1..=1024
-default_timeout_seconds = 300        # absolute per-turn cap, 1..=86400
+default_timeout_seconds = 300        # default absolute thread cap, 1..=86400
 poll_interval_ms = 30000             # 1..=3600000
 max_retries = 3                      # 0..=100; product extension cap
 initial_backoff_ms = 10000           # >= 1
@@ -63,7 +63,8 @@ approval_policy = "never"            # untrusted | on-request | never
 startup_timeout_seconds = 30         # 1..=86400
 read_timeout_seconds = 5             # JSON-RPC response limit, 1..=86400
 turn_timeout_seconds = 300           # idle limit; any valid App Server output resets it
-# max_turn_duration_seconds = 3600   # optional per-turn cap override
+max_turns = 20                       # turns within one App Server session
+# max_turn_duration_seconds = 3600   # optional per-thread cap override
 prompt_template = """You are working on tracker issue {{issue.identifier}}: {{issue.title}}.
 
 {{issue.description}}
@@ -111,49 +112,59 @@ filters are rejected during configuration validation.
    from the issue identifier plus a SHA-256 suffix of the issue ID. The optional
    `after_create` hook runs only for a newly created workspace. A failed
    `after_create` hook removes that new workspace, reports failure and applies
-   retry policy. Successful runs with `completed_state` update the tracker and
-   remove the workspace, running `before_remove` first; hook failures preserve
-   the workspace and are logged.
+   retry policy. When a worker finishes its bounded turns with
+   `completed_state` configured, it updates the tracker and removes the
+   workspace, running `before_remove` first; hook failures preserve the
+   workspace and are logged.
 5. **Agent** runs the configured command in the workspace with a sanitized
    environment, its own process group, bounded stdout line size (4 MiB),
-   startup, RPC read and turn idle deadlines, and no auto-approval. The turn
-   idle timeout is reset by every valid App Server output. The absolute turn
-   cap defaults to `scheduler.default_timeout_seconds` (300s); an explicit
+   startup, RPC read, turn idle and absolute thread deadlines, and no
+   auto-approval. A worker runs up to `agent.max_turns` (default 20) turns on
+   one App Server thread, refreshing the tracker after every normal turn and
+   using continuation guidance after the first prompt. If the limit is reached
+   while the issue is still eligible and no `completed_state` is configured,
+   the runtime schedules a fresh worker after one second. The `--once` mode
+   caps a worker at one turn. The turn idle timeout is reset by every valid App
+   Server output. The absolute thread cap defaults to
+   `scheduler.default_timeout_seconds` (300s); an explicit
    `agent.max_turn_duration_seconds` overrides it. This safety cap is a
    documented but unaccepted deviation from the pinned reference until the
    conformance gate reviews it. Command/file approval requests
    are declined; user input and MCP elicitation requests are answered without
    granting access; unsupported server requests receive a JSON-RPC method error.
    The client speaks `initialize`/`initialized`, `thread/start`, `turn/start`
-   and waits for the matching `turn/completed`.
+   and waits for each matching `turn/completed` before starting the next turn
+   on the same thread. The absolute thread deadline is shared across turns.
 6. **Retries**: a failed attempt is retried after
    `min(initial_backoff_ms * 2^(attempt-1), max_backoff_ms)`. The product cap
    `scheduler.max_retries` is an explicit extension relative to the pinned
    reference; when failures exceed the cap the issue is marked exhausted for
-   that active interval and reported as a terminal failure. A successful turn
-   is recorded in a durable, atomic completion journal before the tracker state
-   update. If `completed_state` is configured, the runtime retries the persisted
-   state target after failure; it does not rerun the agent prompt once that
-   journal commit exists. A crash after the App Server reports success but
-   before the journal commit can still cause at-least-once execution. Without
-   `completed_state`, the tracker issue stays
-   suppressed until it becomes terminal or is deleted. Temporary ineligibility
-   does not clear the completion record. Only one runtime may hold a given
+   that active interval and reported as a terminal failure. When a worker
+   reaches its turn limit and `completed_state` is configured, the runtime
+   records the completion in a durable, atomic journal before updating the
+   tracker. It retries the persisted state target after failure and does not
+   rerun the agent prompt once that journal commit exists. A crash after the
+   App Server reports success but before the journal commit can still cause
+   at-least-once execution. Without `completed_state`, active eligible issues
+   receive a one-second continuation retry; the runtime does not journal them
+   as completed. `--once` journals one successful turn to preserve its bounded
+   one-shot behavior. Temporary ineligibility does not create a completion
+   record. Only one runtime may hold a given
    workspace root at a time, including configurations that point at different
    trackers. The journal lives under
    `$HOME/.local/state/rejentt-orchestrator`
    with owner-only directory and file permissions. On upgrade, the runtime
-   migrates recognized prior state paths for local trackers after checking
+   merges recognized prior state paths for local trackers after checking
    that each legacy directory is private and owned by the runtime user, and
-   mirrors journal writes for rollback compatibility. The old GitHub journal format
+   mirrors journal writes for rollback compatibility. Conflicting entries
+   across old journals fail closed. The old GitHub journal format
    did not record its host, so startup fails closed if one is found; operators
    must verify its scope before moving it. If the previous
    service used a different `XDG_STATE_HOME` than the current environment,
    move that state directory before upgrading. This avoids repeating a
-   successful prompt after a durable journal commit, but does not implement
-   Symphony's same-thread continuation behavior. Treat this as an unaccepted
-   parity deviation until the conformance gate proves or replaces it; no
-   parity claim is made.
+   successful prompt after a durable journal commit. Same-thread continuation
+   is implemented, but remains unaccepted for parity until the atomic
+   conformance inventory and differential traces pass; no parity claim is made.
 7. **Cancellation and drain**: reconciliation, stall timeout, `--max-cycles`,
    `--once` completion, and the optional shutdown flag set cancellation on
    workers. Workers are joined as their events are handled. At drain deadline,

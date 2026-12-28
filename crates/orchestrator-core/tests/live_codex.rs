@@ -12,7 +12,7 @@ use std::time::Duration;
 
 #[test]
 #[ignore = "requires live codex CLI and authenticated account"]
-fn live_codex_app_server_completes_a_bounded_turn() {
+fn live_codex_app_server_completes_bounded_turns_on_one_thread() {
     let dir = tempfile::tempdir().expect("tempdir");
     let supervisor = ProcessSupervisor::new().expect("supervisor");
     let options = AppServerOptions {
@@ -29,7 +29,7 @@ fn live_codex_app_server_completes_a_bounded_turn() {
         startup_timeout: Duration::from_secs(30),
         read_timeout: Duration::from_secs(5),
         turn_timeout: Duration::from_secs(120),
-        max_turn_duration: None,
+        max_turn_duration: Some(Duration::from_secs(240)),
     };
     let mut client = AppServerClient::start(&options, &supervisor).expect("start live codex");
     let outcome = client
@@ -41,9 +41,23 @@ fn live_codex_app_server_completes_a_bounded_turn() {
     assert_eq!(outcome.status, "completed");
     assert!(!outcome.thread_id.is_empty());
     assert!(!outcome.turn_id.is_empty());
+    let continuation = client
+        .run_turn(
+            "Reply with exactly: REJENTT_LIVE_CONTINUATION_OK. Do not run commands or tools.",
+            Duration::from_secs(120),
+        )
+        .expect("live continuation turn completes");
+    assert_eq!(continuation.status, "completed");
+    assert_eq!(continuation.thread_id, outcome.thread_id);
+    assert_ne!(continuation.turn_id, outcome.turn_id);
     println!(
-        "live codex turn completed thread={} turn={} declined={}",
-        outcome.thread_id, outcome.turn_id, outcome.declined_requests
+        "live codex turns completed thread={} first_turn={} continuation_turn={} declined={}",
+        outcome.thread_id,
+        outcome.turn_id,
+        continuation.turn_id,
+        outcome
+            .declined_requests
+            .saturating_add(continuation.declined_requests)
     );
     client.shutdown().expect("shutdown live codex");
     let remaining: Vec<_> = std::fs::read_dir(dir.path())

@@ -61,8 +61,8 @@ pub enum RuntimeError {
     },
     /// Another runtime already owns this tracker/workspace scope.
     AlreadyRunning {
-        /// Canonical workspace root.
-        workspace: String,
+        /// Tracker or workspace scope held by the other runtime.
+        scope: String,
     },
     /// Durable runtime journal could not be read or written safely.
     RuntimeState {
@@ -87,8 +87,8 @@ impl std::fmt::Display for RuntimeError {
                 write!(f, "invalid {hook} hook: {reason}")
             }
             RuntimeError::ThreadSpawn { source } => write!(f, "worker spawn failed: {source}"),
-            RuntimeError::AlreadyRunning { workspace } => {
-                write!(f, "another runtime already owns workspace {workspace}")
+            RuntimeError::AlreadyRunning { scope } => {
+                write!(f, "another runtime already owns {scope}")
             }
             RuntimeError::RuntimeState { source } => write!(f, "runtime state error: {source}"),
         }
@@ -199,7 +199,7 @@ struct CompletionJournal {
 struct RuntimeStateStore {
     identity: String,
     journal_path: PathBuf,
-    _lock: File,
+    _locks: Vec<File>,
 }
 
 impl RuntimeStateStore {
@@ -223,7 +223,13 @@ impl RuntimeStateStore {
                     .display()
                     .to_string()
             }
-            "github-cli" => config.tracker.repo.as_deref().unwrap_or("").to_string(),
+            "github-cli" => config
+                .tracker
+                .repo
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase(),
             other => other.to_string(),
         };
         let identity = format!(
@@ -252,41 +258,59 @@ impl RuntimeStateStore {
                 source: format!("secure state directory {}: {error}", base.display()),
             }
         })?;
+        let tracker_identity = format!("version=1\nprovider={provider}\ntracker={tracker_scope}");
+        let tracker_digest = Sha256::digest(tracker_identity.as_bytes());
+        let tracker_key = tracker_digest[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let workspace_digest = Sha256::digest(workspace_root.as_os_str().as_encoded_bytes());
         let workspace_key = workspace_digest[..16]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let lock_path = base.join(format!("workspace-{workspace_key}.lock"));
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|error| RuntimeError::RuntimeState {
-                source: format!("open runtime lock {}: {error}", lock_path.display()),
-            })?;
-        if let Err(error) = lock.try_lock() {
-            match error {
-                std::fs::TryLockError::WouldBlock => {
-                    return Err(RuntimeError::AlreadyRunning {
-                        workspace: workspace_root.display().to_string(),
-                    });
-                }
-                std::fs::TryLockError::Error(error) => {
-                    return Err(RuntimeError::RuntimeState {
-                        source: format!("lock runtime scope {}: {error}", workspace_root.display()),
-                    });
+        let mut lock_specs = vec![
+            (
+                base.join(format!("tracker-{tracker_key}.lock")),
+                format!("tracker scope {provider}:{tracker_scope}"),
+            ),
+            (
+                base.join(format!("workspace-{workspace_key}.lock")),
+                format!("workspace {}", workspace_root.display()),
+            ),
+        ];
+        lock_specs.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut locks = Vec::with_capacity(lock_specs.len());
+        for (lock_path, scope) in lock_specs {
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)
+                .map_err(|error| RuntimeError::RuntimeState {
+                    source: format!("open runtime lock {}: {error}", lock_path.display()),
+                })?;
+            if let Err(error) = lock.try_lock() {
+                match error {
+                    std::fs::TryLockError::WouldBlock => {
+                        return Err(RuntimeError::AlreadyRunning { scope });
+                    }
+                    std::fs::TryLockError::Error(error) => {
+                        return Err(RuntimeError::RuntimeState {
+                            source: format!("lock runtime scope {scope}: {error}"),
+                        });
+                    }
                 }
             }
+            locks.push(lock);
         }
         let journal_path = base.join(format!("runtime-{key}.json"));
         Ok(Self {
             identity,
             journal_path,
-            _lock: lock,
+            _locks: locks,
         })
     }
 
@@ -3000,9 +3024,21 @@ done
         let config = base_config(dir.path(), &tracker_path, &script);
         let first = OrchestratorRuntime::from_config(config.clone()).expect("first runtime");
 
-        let second = OrchestratorRuntime::from_config(config);
+        let second = OrchestratorRuntime::from_config(config.clone());
 
         assert!(matches!(second, Err(RuntimeError::AlreadyRunning { .. })));
+
+        let mut other_workspace_config = config;
+        other_workspace_config.workspace.root = dir.path().join("other-workspaces");
+        fs::create_dir_all(&other_workspace_config.workspace.root).expect("other workspace root");
+        let different_workspace = OrchestratorRuntime::from_config(other_workspace_config);
+        assert!(
+            matches!(
+                &different_workspace,
+                Err(RuntimeError::AlreadyRunning { .. })
+            ),
+            "{different_workspace:?}"
+        );
         drop(first);
     }
 }

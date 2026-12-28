@@ -1429,12 +1429,13 @@ while IFS= read -r line; do
       printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
       ;;
     *'"method":"turn/start"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
       i=0
       while [ "$i" -lt 256 ]; do
         printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"x"}}'
         i=$((i + 1))
+        sleep 0.005
       done
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
       ;;
   esac
@@ -1443,13 +1444,13 @@ done
         );
         let supervisor = ProcessSupervisor::new().expect("supervisor");
         let mut options = options(&script, &workspace);
-        options.read_timeout = Duration::from_secs(2);
+        options.read_timeout = Duration::from_secs(5);
         let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
         let error = client
             .run_turn("work", Duration::from_secs(5))
             .expect_err("notification flood must hit a bounded queue");
         assert!(
-            matches!(error, AppServerError::ProtocolError { .. }),
+            matches!(error, AppServerError::ProtocolError { ref source } if source.contains("server notification queue limit exceeded")),
             "unexpected error: {error:?}"
         );
     }

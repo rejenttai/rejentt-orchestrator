@@ -155,7 +155,12 @@ filters are rejected during configuration validation.
    `min(initial_backoff_ms * 2^(attempt-1), max_backoff_ms)`. The product cap
    `scheduler.max_retries` is an explicit extension relative to the pinned
    reference; when failures exceed the cap the issue is marked exhausted for
-   that active interval and reported as a terminal failure. When a worker
+   that active interval and reported as a terminal failure. Completed-turn
+   tracker-refresh retries run only while the issue is active; an inactive
+   interval suspends the retry and a later active interval starts a fresh
+   budget. The pending refresh marker is durable, but its retry attempt count
+   is in memory and restarts from the initial attempt after process restart.
+   When a worker
    reaches its turn limit and `completed_state` is configured, the runtime
    records the completion in a durable, atomic journal before updating the
    tracker. A failed post-turn tracker read is also journaled; retries resume
@@ -174,17 +179,24 @@ filters are rejected during configuration validation.
    with owner-only directory and file permissions. On upgrade, the runtime
    merges recognized prior state paths for local trackers after checking
    that each legacy directory is private and owned by the runtime user, and
-   synchronizes journal writes to recognized legacy paths for rollback
-   compatibility. A failed mirror write marks synchronization stale; the
-   runtime retries on the next poll and after worker drain before returning.
-   A persistent failure is returned as an error, and startup synchronizes the
-   current journal before accepting work. A crash before a retry succeeds can
-   still leave a legacy journal stale, so rollback is unsafe until the current
-   runtime starts successfully or logs that compatibility synchronization
-   recovered. Conflicting entries across old
-   journals fail closed. The old GitHub journal format
-   did not record its host, so startup fails closed if one is found; operators
-   must verify its scope before moving it. If the previous
+   writes a version-3 rollback barrier to recognized legacy paths while it
+   owns the runtime locks. Product readers that accept only versions 1 and 2
+   fail closed while this barrier is present. Every run invocation synchronizes
+   the barrier to every known legacy path before accepting work. A failed
+   mirror write marks synchronization stale; the runtime retries on the next
+   poll. After worker drain, a run with no pending workers writes the current
+   journal format to every mirror and releases the barrier. A persistent sync
+   failure, fatal runtime error, or drain timeout leaves rollback unverified.
+   A crash after the barrier has synchronized to all known paths leaves older
+   Product readers unable to replay from a stale mirror. If startup was
+   interrupted or could not synchronize all known paths, do not roll back until
+   the paths are repaired and verified. Conflicting
+   entries across old
+   journals fail closed. For GitHub CLI, old journals did not record their
+   host, so the compatibility barrier does not cover that legacy state. Startup
+   fails closed if an old host-ambiguous journal is found; operators must
+   verify its scope before moving it, and rollback must not rely on that journal
+   without host verification. If the previous
    service used a different `XDG_STATE_HOME` than the current environment,
    move that state directory before upgrading. This avoids repeating a
    successful prompt after a durable journal commit. Same-thread continuation

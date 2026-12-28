@@ -226,6 +226,12 @@ struct CompletionJournal {
     entries: BTreeMap<String, CompletionEntry>,
 }
 
+const ROLLBACK_BARRIER_JOURNAL_VERSION: u32 = 3;
+
+fn is_supported_completion_journal_version(version: u32) -> bool {
+    (1..=2).contains(&version) || version == ROLLBACK_BARRIER_JOURNAL_VERSION
+}
+
 fn completion_journal_version(journal: &CompletionJournal) -> u32 {
     if journal.entries.values().any(|entry| {
         entry.refresh_pending || entry.continue_after_refresh || entry.continuation_pending
@@ -241,6 +247,7 @@ struct RuntimeStateStore {
     journal_path: PathBuf,
     legacy_journals: Vec<LegacyJournal>,
     legacy_host_ambiguous: bool,
+    rollback_barrier_active: AtomicBool,
     compatibility_mirrors_stale: AtomicBool,
     _locks: Arc<Vec<File>>,
 }
@@ -455,6 +462,7 @@ impl RuntimeStateStore {
             journal_path,
             legacy_journals,
             legacy_host_ambiguous: provider == "github-cli",
+            rollback_barrier_active: AtomicBool::new(true),
             compatibility_mirrors_stale: AtomicBool::new(false),
             _locks: Arc::new(locks),
         })
@@ -475,7 +483,8 @@ impl RuntimeStateStore {
             }
         };
         if current.as_ref().is_some_and(|journal| {
-            !matches!(journal.version, 1 | 2) || journal.identity != self.identity
+            !is_supported_completion_journal_version(journal.version)
+                || journal.identity != self.identity
         }) {
             return Err(RuntimeError::RuntimeState {
                 source: format!(
@@ -485,9 +494,33 @@ impl RuntimeStateStore {
             });
         }
 
+        if self.legacy_host_ambiguous {
+            for legacy in &self.legacy_journals {
+                match fs::symlink_metadata(&legacy.path) {
+                    Ok(_) => {
+                        return Err(RuntimeError::RuntimeState {
+                            source: format!(
+                                "cannot safely migrate host-ambiguous GitHub journal {}",
+                                legacy.path.display()
+                            ),
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(RuntimeError::RuntimeState {
+                            source: format!(
+                                "inspect legacy journal {}: {error}",
+                                legacy.path.display()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
         // The current journal is committed before compatibility mirrors. Once
-        // it exists, it is the source of truth; older mirrors may reflect a
-        // partially completed migration or a failed mirror write.
+        // it exists, it is the source of truth; compatibility mirrors carry a
+        // version barrier while this runtime is active.
         if let Some(mut journal) = current {
             let required_version = completion_journal_version(&journal);
             if required_version > journal.version {
@@ -510,20 +543,14 @@ impl RuntimeStateStore {
                     });
                 }
             };
-            if self.legacy_host_ambiguous {
-                return Err(RuntimeError::RuntimeState {
-                    source: format!(
-                        "cannot safely migrate host-ambiguous GitHub journal {}",
-                        legacy.path.display()
-                    ),
-                });
-            }
             let journal = serde_json::from_slice::<CompletionJournal>(&bytes).map_err(|error| {
                 RuntimeError::RuntimeState {
                     source: format!("parse legacy journal {}: {error}", legacy.path.display()),
                 }
             })?;
-            if !matches!(journal.version, 1 | 2) || journal.identity != legacy.identity {
+            if !is_supported_completion_journal_version(journal.version)
+                || journal.identity != legacy.identity
+            {
                 return Err(RuntimeError::RuntimeState {
                     source: format!(
                         "{} has an unsupported version or legacy scope",
@@ -555,7 +582,10 @@ impl RuntimeStateStore {
         if found_legacy {
             self.save(&journal)?;
             self.retry_stale_compatibility_mirrors(&journal)?;
+        } else {
+            write_journal_at(&self.journal_path, &journal)?;
         }
+        self.write_compatibility_mirrors(&journal)?;
         Ok(journal)
     }
 
@@ -597,7 +627,11 @@ impl RuntimeStateStore {
         let mut failures = Vec::new();
         for legacy in &self.legacy_journals {
             let mut legacy_copy = journal.clone();
-            legacy_copy.version = journal.version;
+            legacy_copy.version = if self.rollback_barrier_active.load(Ordering::SeqCst) {
+                ROLLBACK_BARRIER_JOURNAL_VERSION
+            } else {
+                journal.version
+            };
             legacy_copy.identity = legacy.identity.clone();
             if let Err(error) = write_journal_at(&legacy.path, &legacy_copy) {
                 failures.push(format!("{}: {error}", legacy.path.display()));
@@ -629,6 +663,55 @@ impl RuntimeStateStore {
             return Ok(());
         }
         self.write_compatibility_mirrors(journal)
+    }
+
+    fn start_compatibility_sync(&self, journal: &CompletionJournal) -> Result<(), RuntimeError> {
+        self.rollback_barrier_active.store(true, Ordering::SeqCst);
+        let current = self.read_durable_journal(journal, "starting")?;
+        self.write_compatibility_mirrors(&current)
+    }
+
+    fn finish_compatibility_sync(&self, journal: &CompletionJournal) -> Result<(), RuntimeError> {
+        let mut current = self.read_durable_journal(journal, "releasing")?;
+        current.version = completion_journal_version(&current);
+        self.rollback_barrier_active.store(false, Ordering::SeqCst);
+        if let Err(error) = self.write_compatibility_mirrors(&current) {
+            self.rollback_barrier_active.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn read_durable_journal(
+        &self,
+        expected: &CompletionJournal,
+        operation: &str,
+    ) -> Result<CompletionJournal, RuntimeError> {
+        let bytes = fs::read(&self.journal_path).map_err(|error| RuntimeError::RuntimeState {
+            source: format!(
+                "read durable journal before {operation} rollback barrier {}: {error}",
+                self.journal_path.display()
+            ),
+        })?;
+        let current = serde_json::from_slice::<CompletionJournal>(&bytes).map_err(|error| {
+            RuntimeError::RuntimeState {
+                source: format!(
+                    "parse durable journal before {operation} rollback barrier {}: {error}",
+                    self.journal_path.display()
+                ),
+            }
+        })?;
+        if !is_supported_completion_journal_version(current.version)
+            || current.identity != self.identity
+            || current.entries != expected.entries
+        {
+            return Err(RuntimeError::RuntimeState {
+                source: format!(
+                    "refusing to {operation} rollback barrier from an uncommitted journal snapshot"
+                ),
+            });
+        }
+        Ok(current)
     }
 }
 
@@ -1062,6 +1145,7 @@ impl OrchestratorRuntime {
 
     /// Runs the orchestrator polling loop until the requested stop condition.
     pub fn run(&mut self, options: RuntimeOptions) -> Result<RuntimeReport, RuntimeError> {
+        self.state_store.start_compatibility_sync(&self.journal)?;
         let mut state = RunState::new(&self.config);
         state.once = options.once;
         for (issue_id, entry) in &self.journal.entries {
@@ -1271,9 +1355,9 @@ impl OrchestratorRuntime {
             }
         }
 
-        if let Err(error) = self
-            .state_store
-            .retry_stale_compatibility_mirrors(&self.journal)
+        if state.report.pending_after_drain == 0
+            && fatal_error.is_none()
+            && let Err(error) = self.state_store.finish_compatibility_sync(&self.journal)
         {
             if fatal_error.is_none() {
                 fatal_error = Some(error);
@@ -1327,7 +1411,7 @@ impl OrchestratorRuntime {
             .filter_map(|(issue_id, retry)| {
                 let keep = by_id.get(issue_id).is_some_and(|issue| {
                     if retry.kind == RetryKind::CompletedTurnRefresh {
-                        !self.is_terminal(issue)
+                        self.is_active(issue)
                     } else {
                         self.is_active(issue) && self.is_routable(issue)
                     }
@@ -1402,7 +1486,12 @@ impl OrchestratorRuntime {
             if state.running.contains_key(issue_id) || state.retries.contains_key(issue_id) {
                 continue;
             }
-            let kind = if entry.refresh_pending && !state.exhausted.contains(issue_id) {
+            let kind = if entry.refresh_pending
+                && !state.exhausted.contains(issue_id)
+                && by_id
+                    .get(issue_id)
+                    .is_some_and(|issue| self.is_active(issue))
+            {
                 Some(RetryKind::CompletedTurnRefresh)
             } else if entry.continuation_pending
                 && !state.exhausted.contains(issue_id)
@@ -1678,10 +1767,14 @@ impl OrchestratorRuntime {
                     }
                 }
             }
+            Ok(Some(issue)) if !self.is_active(&issue) => {
+                // Pause refresh retries while the issue is inactive. Reconciliation
+                // starts a fresh retry budget if the issue becomes active again.
+                state.retry_refresh_failures.remove(issue_id);
+            }
             Ok(Some(_)) => {
-                // Keep the failure count while the issue is temporarily inactive
-                // or unroutable. Recheck on the next poll without resetting the
-                // completed-turn refresh retry budget.
+                // Keep the failure count while an active issue is temporarily
+                // unroutable; reconciliation retries on the next poll.
                 state.retries.insert(
                     issue_id.to_string(),
                     RetryEntry {
@@ -3207,6 +3300,46 @@ done
             .expect("second run");
         assert_eq!(report.completed, 0);
         assert_eq!(report.cycles, 1);
+
+        let blocked_mirror = dir.path().join("blocked-legacy-mirror.json");
+        fs::create_dir(&blocked_mirror).expect("create blocked mirror path");
+        runtime.state_store.legacy_journals.push(LegacyJournal {
+            identity: runtime.state_store.identity.clone(),
+            path: blocked_mirror,
+        });
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([{
+                "id": "101",
+                "identifier": "APP-1",
+                "title": "First issue",
+                "description": "Do the thing",
+                "state": "todo",
+                "labels": ["ready"],
+                "dispatchable": true
+            }]),
+        );
+        fs::remove_file(&marker).expect("remove first run marker");
+        let error = runtime
+            .run(RuntimeOptions {
+                once: true,
+                ..RuntimeOptions::default()
+            })
+            .expect_err("reused runtime must fail closed when the barrier cannot sync");
+        assert!(
+            matches!(error, RuntimeError::RuntimeState { .. }),
+            "{error}"
+        );
+        assert!(
+            runtime
+                .state_store
+                .rollback_barrier_active
+                .load(Ordering::SeqCst)
+        );
+        assert!(
+            !marker.exists(),
+            "the later invocation must not dispatch before barrier synchronization"
+        );
     }
 
     #[test]
@@ -5277,7 +5410,7 @@ done
     }
 
     #[test]
-    fn ineligible_completed_turn_refresh_preserves_retry_budget_across_polls() {
+    fn completed_turn_refresh_retry_budget_is_bounded_per_active_interval() {
         struct BlockedRefreshStore {
             issue: Mutex<TrackerIssue>,
             fail_get: AtomicBool,
@@ -5363,14 +5496,37 @@ done
         runtime
             .poll_cycle(&tx, &mut state)
             .expect("inactive issue reconciliation");
-        assert_eq!(state.retries["907"].attempt, 1);
+        assert!(state.retries.is_empty());
+        assert!(!state.exhausted.contains("907"));
+
+        {
+            let mut issue = store.issue.lock().expect("issue lock");
+            issue.state = "todo".to_string();
+            issue.dispatchable = false;
+        }
+        runtime
+            .poll_cycle(&tx, &mut state)
+            .expect("reactivated issue reconciliation");
+        assert_eq!(state.retries["907"].attempt, 0);
 
         store.fail_get.store(true, Ordering::SeqCst);
         state.retries.get_mut("907").expect("retry entry").due_at = Instant::now();
         runtime
             .dispatch_due_retries(&tx, &mut state)
+            .expect("first retry is scheduled");
+        assert_eq!(state.retries["907"].attempt, 1);
+
+        state.retries.get_mut("907").expect("retry entry").due_at = Instant::now();
+        runtime
+            .dispatch_due_retries(&tx, &mut state)
             .expect("retry exhaustion is reported in state");
-        assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(store.reads.load(Ordering::SeqCst), 3);
+        assert!(state.exhausted.contains("907"));
+        assert!(state.retries.is_empty());
+
+        runtime
+            .poll_cycle(&tx, &mut state)
+            .expect("exhausted refresh is not requeued");
         assert!(state.exhausted.contains("907"));
         assert!(state.retries.is_empty());
     }
@@ -6181,7 +6337,69 @@ done
             &fs::read(&mirror_path).expect("read refreshed compatibility journal"),
         )
         .expect("parse compatibility journal");
+        assert_eq!(mirror.version, 3, "active runtime must block older readers");
         assert!(mirror.entries.contains_key("908"));
+
+        store
+            .finish_compatibility_sync(&journal)
+            .expect("finish and release rollback barrier");
+        let finished: CompletionJournal = serde_json::from_slice(
+            &fs::read(&mirror_path).expect("read finished compatibility journal"),
+        )
+        .expect("parse finished compatibility journal");
+        assert_eq!(finished.version, 1);
+    }
+
+    #[test]
+    fn compatibility_barrier_stays_active_when_current_journal_is_not_durable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let workspace_root = dir.path().join("workspaces");
+        fs::create_dir_all(&workspace_root).expect("workspace root");
+        let legacy_root = dir.path().join("old-state");
+        fs::create_dir_all(&legacy_root).expect("legacy state root");
+        fs::set_permissions(&legacy_root, fs::Permissions::from_mode(0o700))
+            .expect("secure legacy state root");
+        let store = RuntimeStateStore::open_with_paths(
+            &config,
+            &workspace_root,
+            dir.path().join("new-state"),
+            vec![legacy_root],
+        )
+        .expect("state store");
+        let journal = store.load().expect("load empty journal");
+        store.save(&journal).expect("persist empty journal");
+        let mirror_path = store.legacy_journals[0].path.clone();
+
+        fs::remove_file(&store.journal_path).expect("remove current journal");
+        fs::create_dir(&store.journal_path).expect("block current journal path");
+        let mut uncommitted = journal;
+        uncommitted.entries.insert(
+            "909".to_string(),
+            CompletionEntry {
+                identifier: "APP-909".to_string(),
+                workspace_key: "APP-909-909".to_string(),
+                state_update_target: None,
+                state_update_pending: false,
+                state_update_attempts: 0,
+                state_update_exhausted: false,
+                refresh_pending: false,
+                continue_after_refresh: false,
+                continuation_pending: false,
+            },
+        );
+
+        assert!(store.save(&uncommitted).is_err());
+        assert!(store.finish_compatibility_sync(&uncommitted).is_err());
+        assert!(store.rollback_barrier_active.load(Ordering::SeqCst));
+        let mirror: CompletionJournal =
+            serde_json::from_slice(&fs::read(mirror_path).expect("read compatibility barrier"))
+                .expect("parse compatibility barrier");
+        assert_eq!(mirror.version, ROLLBACK_BARRIER_JOURNAL_VERSION);
+        assert!(!mirror.entries.contains_key("909"));
     }
 
     #[test]
@@ -6332,13 +6550,13 @@ done
         let mirror: CompletionJournal =
             serde_json::from_slice(&fs::read(legacy_path).expect("read compatibility mirror"))
                 .expect("parse compatibility mirror");
-        assert_eq!(mirror.version, 2);
+        assert_eq!(mirror.version, 3);
         assert!(mirror.entries["issue-1"].refresh_pending);
 
         let older_view: PreviousCompletionJournal =
             serde_json::from_slice(&fs::read(legacy_path).expect("read older-reader view"))
                 .expect("old struct ignores unknown fields before checking version");
-        assert_eq!(older_view.version, 2);
+        assert_eq!(older_view.version, 3);
         assert_ne!(older_view.version, 1, "older runtime rejects this version");
         assert_eq!(older_view.identity, mirror.identity);
         assert_eq!(older_view.entries["issue-1"].identifier, "APP-1");
@@ -6350,12 +6568,12 @@ done
 
         let reloaded = store
             .load()
-            .expect("current runtime accepts journal version 2");
+            .expect("current runtime accepts and refreshes the rollback barrier");
         assert!(reloaded.entries["issue-1"].refresh_pending);
     }
 
     #[test]
-    fn legacy_github_journal_without_host_is_ignored_when_current_exists() {
+    fn legacy_github_journal_without_host_fails_closed_when_current_exists() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tracker_path = dir.path().join("issues.json");
         write_issues(&tracker_path, &serde_json::json!([]));
@@ -6403,10 +6621,13 @@ done
             },
         )
         .expect("write current journal");
-        let current = store
+        let error = store
             .load()
-            .expect("current host-specific journal remains authoritative");
-        assert!(current.entries.is_empty());
+            .expect_err("host-ambiguous legacy journal must block startup");
+        assert!(
+            matches!(error, RuntimeError::RuntimeState { ref source } if source.contains("cannot safely migrate host-ambiguous GitHub journal")),
+            "{error}"
+        );
     }
 
     #[test]

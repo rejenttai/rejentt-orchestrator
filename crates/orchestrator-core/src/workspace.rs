@@ -656,9 +656,7 @@ impl WorkspaceManager {
             });
         }
 
-        let mut spawned = None;
-        let mut last_spawn_error = None;
-        for resolved_command in &resolved_commands {
+        let spawned = spawn_hook_candidate(&resolved_commands, command, |resolved_command| {
             let mut process = Command::new(resolved_command);
             process
                 .args(args)
@@ -668,31 +666,7 @@ impl WorkspaceManager {
                 .stderr(Stdio::null());
             crate::process::start_process_group(&mut process);
             crate::process::apply_sanitized_env(&mut process);
-            match process.spawn() {
-                Ok(child) => {
-                    spawned = Some(child);
-                    break;
-                }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound
-                        && resolved_commands.len() > 1 =>
-                {
-                    last_spawn_error = Some(error);
-                }
-                Err(error) => {
-                    return Err(WorkspaceError::IoError {
-                        path: PathBuf::from(command),
-                        source: error.to_string(),
-                    });
-                }
-            }
-        }
-        let spawned = spawned.ok_or_else(|| WorkspaceError::IoError {
-            path: PathBuf::from(command),
-            source: last_spawn_error.map_or_else(
-                || "hook executable could not be started".to_string(),
-                |error| error.to_string(),
-            ),
+            process.spawn()
         })?;
         let pid = spawned.id();
         let mut child = Some(spawned);
@@ -846,6 +820,43 @@ fn resolve_hook_executable_candidates_from(
         resolved_candidates.push(resolved);
     }
     Ok(resolved_candidates)
+}
+
+fn should_fallback_hook_spawn(error: &std::io::Error, candidate_count: usize) -> bool {
+    candidate_count > 1
+        && matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        )
+}
+
+fn spawn_hook_candidate(
+    candidates: &[PathBuf],
+    command: &str,
+    mut spawn: impl FnMut(&Path) -> Result<Child, std::io::Error>,
+) -> Result<Child, WorkspaceError> {
+    let mut last_spawn_error = None;
+    for candidate in candidates {
+        match spawn(candidate) {
+            Ok(child) => return Ok(child),
+            Err(error) if should_fallback_hook_spawn(&error, candidates.len()) => {
+                last_spawn_error = Some(error);
+            }
+            Err(error) => {
+                return Err(WorkspaceError::IoError {
+                    path: PathBuf::from(command),
+                    source: error.to_string(),
+                });
+            }
+        }
+    }
+    Err(WorkspaceError::IoError {
+        path: PathBuf::from(command),
+        source: last_spawn_error.map_or_else(
+            || "hook executable could not be started".to_string(),
+            |error| error.to_string(),
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -1123,6 +1134,28 @@ mod tests {
             .status()
             .expect("later candidate starts");
         assert!(status.success());
+    }
+
+    #[test]
+    fn hook_spawn_falls_back_after_candidate_permission_denial() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid = write_script(dir.path(), "valid-hook", "#!/bin/sh\nexit 0\n");
+        let denied = dir.path().join("permission-denied-hook");
+        let candidates = vec![denied.clone(), valid.clone()];
+        let mut attempted = Vec::new();
+
+        let mut child = spawn_hook_candidate(&candidates, "hook", |candidate| {
+            attempted.push(candidate.to_path_buf());
+            if candidate == denied {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Command::new(candidate).spawn()
+            }
+        })
+        .expect("a permission-denied candidate must not hide a later usable candidate");
+
+        assert_eq!(attempted, candidates);
+        assert!(child.wait().expect("wait for fallback hook").success());
     }
 
     #[test]

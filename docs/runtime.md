@@ -174,8 +174,15 @@ filters are rejected during configuration validation.
    with owner-only directory and file permissions. On upgrade, the runtime
    merges recognized prior state paths for local trackers after checking
    that each legacy directory is private and owned by the runtime user, and
-   mirrors journal writes for rollback compatibility. Conflicting entries
-   across old journals fail closed. The old GitHub journal format
+   synchronizes journal writes to recognized legacy paths for rollback
+   compatibility. A failed mirror write marks synchronization stale; the
+   runtime retries on the next poll and after worker drain before returning.
+   A persistent failure is returned as an error, and startup synchronizes the
+   current journal before accepting work. A crash before a retry succeeds can
+   still leave a legacy journal stale, so rollback is unsafe until the current
+   runtime starts successfully or logs that compatibility synchronization
+   recovered. Conflicting entries across old
+   journals fail closed. The old GitHub journal format
    did not record its host, so startup fails closed if one is found; operators
    must verify its scope before moving it. If the previous
    service used a different `XDG_STATE_HOME` than the current environment,

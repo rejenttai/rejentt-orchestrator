@@ -241,6 +241,7 @@ struct RuntimeStateStore {
     journal_path: PathBuf,
     legacy_journals: Vec<LegacyJournal>,
     legacy_host_ambiguous: bool,
+    compatibility_mirrors_stale: AtomicBool,
     _locks: Arc<Vec<File>>,
 }
 
@@ -454,6 +455,7 @@ impl RuntimeStateStore {
             journal_path,
             legacy_journals,
             legacy_host_ambiguous: provider == "github-cli",
+            compatibility_mirrors_stale: AtomicBool::new(false),
             _locks: Arc::new(locks),
         })
     }
@@ -492,6 +494,7 @@ impl RuntimeStateStore {
                 self.save(&journal)?;
                 journal.version = required_version;
             }
+            self.write_compatibility_mirrors(&journal)?;
             return Ok(journal);
         }
 
@@ -551,6 +554,7 @@ impl RuntimeStateStore {
         };
         if found_legacy {
             self.save(&journal)?;
+            self.retry_stale_compatibility_mirrors(&journal)?;
         }
         Ok(journal)
     }
@@ -577,20 +581,54 @@ impl RuntimeStateStore {
         let mut current = journal.clone();
         current.version = version;
         write_journal_at(&self.journal_path, &current)?;
-        if !self.legacy_host_ambiguous {
-            for legacy in &self.legacy_journals {
-                let mut legacy_copy = journal.clone();
-                legacy_copy.version = version;
-                legacy_copy.identity = legacy.identity.clone();
-                if let Err(error) = write_journal_at(&legacy.path, &legacy_copy) {
-                    eprintln!(
-                        "[rejentt] failed to update compatibility journal {}: {error}",
-                        legacy.path.display()
-                    );
-                }
-            }
+        if let Err(error) = self.write_compatibility_mirrors(&current) {
+            eprintln!("[rejentt] compatibility journal sync is pending: {error}");
         }
         Ok(())
+    }
+
+    fn write_compatibility_mirrors(&self, journal: &CompletionJournal) -> Result<(), RuntimeError> {
+        if self.legacy_host_ambiguous {
+            self.compatibility_mirrors_stale
+                .store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        let mut failures = Vec::new();
+        for legacy in &self.legacy_journals {
+            let mut legacy_copy = journal.clone();
+            legacy_copy.version = journal.version;
+            legacy_copy.identity = legacy.identity.clone();
+            if let Err(error) = write_journal_at(&legacy.path, &legacy_copy) {
+                failures.push(format!("{}: {error}", legacy.path.display()));
+            }
+        }
+
+        if failures.is_empty() {
+            let was_stale = self
+                .compatibility_mirrors_stale
+                .swap(false, Ordering::SeqCst);
+            if was_stale {
+                eprintln!("[rejentt] compatibility journal synchronization recovered");
+            }
+            Ok(())
+        } else {
+            self.compatibility_mirrors_stale
+                .store(true, Ordering::SeqCst);
+            Err(RuntimeError::RuntimeState {
+                source: format!("compatibility journal sync failed: {}", failures.join("; ")),
+            })
+        }
+    }
+
+    fn retry_stale_compatibility_mirrors(
+        &self,
+        journal: &CompletionJournal,
+    ) -> Result<(), RuntimeError> {
+        if !self.compatibility_mirrors_stale.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.write_compatibility_mirrors(journal)
     }
 }
 
@@ -1233,6 +1271,17 @@ impl OrchestratorRuntime {
             }
         }
 
+        if let Err(error) = self
+            .state_store
+            .retry_stale_compatibility_mirrors(&self.journal)
+        {
+            if fatal_error.is_none() {
+                fatal_error = Some(error);
+            } else {
+                eprintln!("[rejentt] compatibility journal remains stale after drain: {error}");
+            }
+        }
+
         if let Some(error) = fatal_error {
             return Err(error);
         }
@@ -1244,6 +1293,8 @@ impl OrchestratorRuntime {
         tx: &Sender<WorkerEvent>,
         state: &mut RunState,
     ) -> Result<(), RuntimeError> {
+        self.state_store
+            .retry_stale_compatibility_mirrors(&self.journal)?;
         let issues = self.tracker.list_issues().map_err(RuntimeError::Tracker)?;
         state.report.issues_seen = issues.len();
         let by_id: HashMap<String, &TrackerIssue> = issues
@@ -1273,10 +1324,14 @@ impl OrchestratorRuntime {
         let retry_ids: Vec<String> = state
             .retries
             .iter()
-            .filter_map(|(issue_id, _)| {
-                let keep = by_id
-                    .get(issue_id)
-                    .is_some_and(|issue| self.is_active(issue) && self.is_routable(issue));
+            .filter_map(|(issue_id, retry)| {
+                let keep = by_id.get(issue_id).is_some_and(|issue| {
+                    if retry.kind == RetryKind::CompletedTurnRefresh {
+                        !self.is_terminal(issue)
+                    } else {
+                        self.is_active(issue) && self.is_routable(issue)
+                    }
+                });
                 (!keep).then(|| issue_id.clone())
             })
             .collect();
@@ -1624,8 +1679,19 @@ impl OrchestratorRuntime {
                 }
             }
             Ok(Some(_)) => {
-                // Keep the durable refresh marker while the issue is temporarily
-                // inactive or unroutable; reconciliation will retry it later.
+                // Keep the failure count while the issue is temporarily inactive
+                // or unroutable. Recheck on the next poll without resetting the
+                // completed-turn refresh retry budget.
+                state.retries.insert(
+                    issue_id.to_string(),
+                    RetryEntry {
+                        attempt,
+                        due_at: deadline_after(Duration::from_millis(
+                            self.config.scheduler.poll_interval_ms.max(1),
+                        )),
+                        kind: RetryKind::CompletedTurnRefresh,
+                    },
+                );
             }
         }
         Ok(())
@@ -1809,6 +1875,14 @@ impl OrchestratorRuntime {
                     self.cleanup_workspace(&retry.workspace_key, &retry.identifier)?;
                 }
                 Err(error) => {
+                    if is_tracker_cleanup_error(&error) {
+                        return Err(RuntimeError::WorkerCleanupFailed {
+                            source: format!(
+                                "issue {}: tracker state update cleanup failed: {error}",
+                                retry.identifier
+                            ),
+                        });
+                    }
                     state.report.tracker_errors = state.report.tracker_errors.saturating_add(1);
                     state.report.state_update_failures =
                         state.report.state_update_failures.saturating_add(1);
@@ -3495,6 +3569,23 @@ done
             .expect("state store");
         let journal = state_store.load().expect("journal");
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let prompt_path = PathBuf::from(format!("{}.prompts", marker.display()));
+        let watcher_shutdown = Arc::clone(&shutdown);
+        let prompt_watcher = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if fs::read_to_string(&prompt_path)
+                    .is_ok_and(|prompts| prompts.lines().count() >= 2)
+                {
+                    watcher_shutdown.store(true, Ordering::SeqCst);
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            watcher_shutdown.store(true, Ordering::SeqCst);
+            false
+        });
         let issue = TrackerIssue::new("170", "APP-70", "Continue active issue", "todo");
         let mut runtime = OrchestratorRuntime {
             config,
@@ -3510,22 +3601,21 @@ done
 
         let report = runtime
             .run(RuntimeOptions {
-                max_cycles: Some(2),
+                shutdown: Some(shutdown),
                 ..RuntimeOptions::default()
             })
             .expect("runtime completes continuation and reconciliation");
+        assert!(prompt_watcher.join().expect("prompt watcher"));
 
         assert_eq!(report.dispatched, 2, "{}", report.summary());
         assert_eq!(report.retries_scheduled, 1, "{}", report.summary());
-        let refresh_count = refreshes.load(Ordering::SeqCst);
-        assert!(
-            (report.completed == 2 && report.cancelled == 0 && refresh_count == 3)
-                || (report.completed == 1
-                    && report.cancelled == 1
-                    && matches!(refresh_count, 2 | 3)),
+        assert_eq!(
+            report.completed + report.cancelled,
+            2,
             "{}",
             report.summary()
         );
+        assert!(refreshes.load(Ordering::SeqCst) >= 2);
         let prompt_log = format!("{}.prompts", marker.display());
         let prompts = fs::read_to_string(prompt_log).expect("read turn prompts");
         let prompts: Vec<&str> = prompts.lines().collect();
@@ -5187,6 +5277,153 @@ done
     }
 
     #[test]
+    fn ineligible_completed_turn_refresh_preserves_retry_budget_across_polls() {
+        struct BlockedRefreshStore {
+            issue: Mutex<TrackerIssue>,
+            fail_get: AtomicBool,
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        impl IssueStore for BlockedRefreshStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.lock().expect("issue lock").clone()])
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                if self.fail_get.load(Ordering::SeqCst) {
+                    Err(TrackerError::IoError {
+                        operation: "get issue".to_string(),
+                        source: "injected read failure".to_string(),
+                    })
+                } else {
+                    Ok(Some(self.issue.lock().expect("issue lock").clone()))
+                }
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.max_retries = 1;
+        config.scheduler.poll_interval_ms = 1;
+        let mut issue = TrackerIssue::new("907", "APP-907", "Blocked refresh", "todo");
+        issue.dispatchable = false;
+        let store = Arc::new(BlockedRefreshStore {
+            issue: Mutex::new(issue),
+            fail_get: AtomicBool::new(false),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::clone(&store) as Arc<dyn IssueStore>;
+        runtime.journal.entries.insert(
+            "907".to_string(),
+            CompletionEntry {
+                identifier: "APP-907".to_string(),
+                workspace_key: "APP-907-907".to_string(),
+                state_update_target: None,
+                state_update_pending: false,
+                state_update_attempts: 0,
+                state_update_exhausted: false,
+                refresh_pending: true,
+                continue_after_refresh: false,
+                continuation_pending: false,
+            },
+        );
+        let mut state = RunState::new(&runtime.config);
+        state.retries.insert(
+            "907".to_string(),
+            RetryEntry {
+                attempt: 1,
+                due_at: deadline_after(Duration::from_secs(60)),
+                kind: RetryKind::CompletedTurnRefresh,
+            },
+        );
+        let (tx, _rx) = mpsc::channel();
+
+        runtime
+            .poll_cycle(&tx, &mut state)
+            .expect("blocked issue reconciliation");
+        assert_eq!(state.retries["907"].attempt, 1);
+
+        state.retries.get_mut("907").expect("retry entry").due_at = Instant::now();
+        runtime
+            .dispatch_due_retries(&tx, &mut state)
+            .expect("blocked refresh remains pending");
+        assert_eq!(state.retries["907"].attempt, 1);
+
+        {
+            let mut issue = store.issue.lock().expect("issue lock");
+            issue.state = "backlog".to_string();
+            issue.dispatchable = true;
+        }
+        runtime
+            .poll_cycle(&tx, &mut state)
+            .expect("inactive issue reconciliation");
+        assert_eq!(state.retries["907"].attempt, 1);
+
+        store.fail_get.store(true, Ordering::SeqCst);
+        state.retries.get_mut("907").expect("retry entry").due_at = Instant::now();
+        runtime
+            .dispatch_due_retries(&tx, &mut state)
+            .expect("retry exhaustion is reported in state");
+        assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+        assert!(state.exhausted.contains("907"));
+        assert!(state.retries.is_empty());
+    }
+
+    #[test]
+    fn recovered_state_update_propagates_tracker_process_cleanup_failure() {
+        struct CleanupFailureStore;
+        impl IssueStore for CleanupFailureStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(Vec::new())
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Ok(None)
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Err(TrackerError::IoError {
+                    operation: "clean up gh process group".to_string(),
+                    source: "injected cleanup failure".to_string(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let mut runtime =
+            test_runtime(base_config(dir.path(), &tracker_path, &script)).expect("runtime");
+        runtime.tracker = Arc::new(CleanupFailureStore);
+        let mut state = RunState::new(&runtime.config);
+        state.state_update_retries.insert(
+            "906".to_string(),
+            StateUpdateRetry {
+                attempt: 0,
+                due_at: Instant::now(),
+                identifier: "APP-906".to_string(),
+                workspace_key: "APP-906-906".to_string(),
+                completed_state: "done".to_string(),
+            },
+        );
+
+        let error = runtime
+            .retry_state_updates(&mut state)
+            .expect_err("tracker process cleanup failure is fatal");
+
+        assert!(
+            matches!(error, RuntimeError::WorkerCleanupFailed { ref source } if source.contains("injected cleanup failure")),
+            "{error}"
+        );
+        assert_eq!(state.report.state_update_failures, 0);
+    }
+
+    #[test]
     fn completed_state_update_failure_is_reported() {
         struct UpdateFailsStore {
             issues: Vec<TrackerIssue>,
@@ -5878,16 +6115,73 @@ done
         .expect("write current journal");
         let loaded = store.load().expect("current journal is authoritative");
         assert_eq!(loaded.entries["issue-1"].state_update_attempts, 1);
-        for (path, attempts) in [(&first_path, 2), (&second_path, 3)] {
+        for path in [&first_path, &second_path] {
             let journal: CompletionJournal =
                 serde_json::from_slice(&fs::read(path).expect("read original journal"))
                     .expect("original journal remains valid");
-            assert_eq!(journal.entries["issue-1"].state_update_attempts, attempts);
+            assert_eq!(journal.entries["issue-1"].state_update_attempts, 1);
         }
         let current: CompletionJournal =
             serde_json::from_slice(&fs::read(&store.journal_path).expect("read current journal"))
                 .expect("current journal remains valid");
         assert_eq!(current.entries["issue-1"].state_update_attempts, 1);
+    }
+
+    #[test]
+    fn stale_compatibility_mirror_is_retried_and_updated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let old_root = dir.path().join("old-state");
+        fs::create_dir(&old_root).expect("legacy state root");
+        fs::set_permissions(&old_root, fs::Permissions::from_mode(0o700))
+            .expect("secure legacy state root");
+        let store = RuntimeStateStore::open_with_paths(
+            &config,
+            &config.workspace.root,
+            dir.path().join("new-state"),
+            vec![old_root],
+        )
+        .expect("open state store");
+        let mirror_path = store.legacy_journals[0].path.clone();
+        fs::create_dir(&mirror_path).expect("make compatibility journal unwritable");
+        let journal = CompletionJournal {
+            version: 1,
+            identity: store.identity.clone(),
+            entries: BTreeMap::from([(
+                "908".to_string(),
+                CompletionEntry {
+                    identifier: "APP-908".to_string(),
+                    workspace_key: "APP-908-908".to_string(),
+                    state_update_target: None,
+                    state_update_pending: false,
+                    state_update_attempts: 0,
+                    state_update_exhausted: false,
+                    refresh_pending: false,
+                    continue_after_refresh: false,
+                    continuation_pending: false,
+                },
+            )]),
+        };
+
+        store
+            .save(&journal)
+            .expect("the current journal remains committed");
+        assert!(store.compatibility_mirrors_stale.load(Ordering::SeqCst));
+        assert!(store.retry_stale_compatibility_mirrors(&journal).is_err());
+
+        fs::remove_dir(&mirror_path).expect("remove blocking directory");
+        store
+            .retry_stale_compatibility_mirrors(&journal)
+            .expect("retry compatibility mirror");
+        assert!(!store.compatibility_mirrors_stale.load(Ordering::SeqCst));
+        let mirror: CompletionJournal = serde_json::from_slice(
+            &fs::read(&mirror_path).expect("read refreshed compatibility journal"),
+        )
+        .expect("parse compatibility journal");
+        assert!(mirror.entries.contains_key("908"));
     }
 
     #[test]

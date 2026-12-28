@@ -111,8 +111,11 @@ filters are rejected during configuration validation.
    with symlink checks and containment. Named keys are derived deterministically
    from the issue identifier plus a SHA-256 suffix of the issue ID. The optional
    `after_create` hook runs only for a newly created workspace. A failed
-   `after_create` hook removes that new workspace, reports failure and applies
-   retry policy. When a worker finishes its bounded turns with
+   `after_create` hook attempts to remove that new workspace and applies retry
+   policy. An owner-only setup marker in runtime state records whether the hook
+   is pending or complete. If cleanup or the process stops during initialization,
+   the next attempt removes the incomplete workspace before creating a fresh one.
+   When a worker finishes its bounded turns with
    `completed_state` configured, it updates the tracker and removes the
    workspace, running `before_remove` first; hook failures preserve the
    workspace and are logged.

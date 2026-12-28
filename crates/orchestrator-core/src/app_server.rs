@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -663,7 +664,7 @@ impl AppServerClient {
                 return Ok(object.get("result").cloned().unwrap_or(Value::Null));
             }
             if object.contains_key("method") && object.contains_key("id") {
-                self.handle_server_request(&message)?;
+                self.handle_server_request(&message, Some(deadline))?;
                 continue;
             }
             if object.contains_key("method") {
@@ -706,7 +707,7 @@ impl AppServerClient {
             }
         };
         if object.contains_key("method") && object.contains_key("id") {
-            if let Err(error) = self.handle_server_request(&message) {
+            if let Err(error) = self.handle_server_request(&message, deadline) {
                 return Err(self.terminate_with_error(error));
             }
             return Ok(None);
@@ -798,7 +799,11 @@ impl AppServerClient {
         }
     }
 
-    fn handle_server_request(&mut self, message: &Value) -> Result<(), AppServerError> {
+    fn handle_server_request(
+        &mut self,
+        message: &Value,
+        parent_deadline: Option<Instant>,
+    ) -> Result<(), AppServerError> {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let response = match method {
@@ -840,9 +845,11 @@ impl AppServerClient {
                 })
             }
         };
+        let response_timeout = Instant::now().checked_add(self.read_timeout);
+        let response_deadline = parent_deadline.into_iter().chain(response_timeout).min();
         self.send_json(
             &response,
-            Instant::now().checked_add(self.read_timeout),
+            response_deadline,
             self.read_timeout,
             "server request response",
         )
@@ -1020,13 +1027,22 @@ impl Drop for AppServerClient {
 }
 
 fn resolve_executable(executable: &str) -> Result<PathBuf, AppServerError> {
+    let host_cwd = std::env::current_dir().map_err(|error| AppServerError::StartError {
+        source: format!("host cwd unavailable: {error}"),
+    })?;
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    resolve_executable_from(executable, &host_cwd, &path_var)
+}
+
+fn resolve_executable_from(
+    executable: &str,
+    host_cwd: &Path,
+    path_var: &std::ffi::OsStr,
+) -> Result<PathBuf, AppServerError> {
     let path = Path::new(executable);
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
-    let host_cwd = std::env::current_dir().map_err(|error| AppServerError::StartError {
-        source: format!("host cwd unavailable: {error}"),
-    })?;
     if executable.contains('/') {
         let candidate = host_cwd.join(path);
         return match std::fs::metadata(&candidate) {
@@ -1036,10 +1052,9 @@ fn resolve_executable(executable: &str) -> Result<PathBuf, AppServerError> {
             }),
         };
     }
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    for entry in std::env::split_paths(&path_var) {
+    for entry in std::env::split_paths(path_var) {
         let base = if entry.as_os_str().is_empty() {
-            host_cwd.clone()
+            host_cwd.to_path_buf()
         } else if entry.is_absolute() {
             entry
         } else {
@@ -1047,7 +1062,7 @@ fn resolve_executable(executable: &str) -> Result<PathBuf, AppServerError> {
         };
         let candidate = base.join(executable);
         if std::fs::metadata(&candidate)
-            .map(|m| m.is_file())
+            .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
             .unwrap_or(false)
         {
             return Ok(candidate);
@@ -1368,6 +1383,25 @@ mod tests {
             turn_timeout: Duration::from_secs(5),
             max_turn_duration: None,
         }
+    }
+
+    #[test]
+    fn executable_resolution_skips_non_executable_path_candidates() {
+        let (dir, _) = temp_workspace();
+        let first = dir.path().join("first-bin");
+        let second = dir.path().join("second-bin");
+        fs::create_dir_all(&first).expect("first PATH directory");
+        fs::create_dir_all(&second).expect("second PATH directory");
+        let unusable = write_script(&first, "codex", "#!/bin/sh\nexit 1\n");
+        fs::set_permissions(&unusable, fs::Permissions::from_mode(0o644))
+            .expect("remove executable bit");
+        let usable = write_script(&second, "codex", "#!/bin/sh\nexit 0\n");
+        let path = std::env::join_paths([&first, &second]).expect("PATH value");
+
+        let resolved = resolve_executable_from("codex", dir.path(), &path)
+            .expect("find executable PATH candidate");
+
+        assert_eq!(resolved, usable);
     }
 
     const SUCCESS_SCRIPT: &str = r#"#!/bin/sh
@@ -2205,6 +2239,33 @@ done
             .expect("turn completes after decline");
         assert_eq!(outcome.declined_requests, 1);
         client.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn server_request_reply_respects_parent_turn_deadline() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(dir.path(), "mock-codex.sh", SUCCESS_SCRIPT);
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        let expired = Instant::now() - Duration::from_millis(1);
+
+        let error = client
+            .handle_server_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "item/tool/requestUserInput",
+                    "params": {}
+                }),
+                Some(expired),
+            )
+            .expect_err("expired parent deadline must stop a server reply");
+
+        assert!(
+            matches!(error, AppServerError::Timeout { ref context, .. } if context == "server request response write"),
+            "{error}"
+        );
     }
 
     #[test]

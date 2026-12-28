@@ -375,6 +375,19 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Removes terminal bookkeeping after the owning runtime has consumed the
+    /// task outcome. Running tasks are left intact.
+    pub(crate) fn retire(&mut self, task_id: TaskId) {
+        if self.slots.iter().any(|slot| slot.task == Some(task_id)) {
+            return;
+        }
+        self.queue.retain(|&id| id != task_id);
+        self.states.remove(&task_id);
+        self.retries_remaining.remove(&task_id);
+        self.terminal.retain(|&id| id != task_id);
+        self.stalled.retain(|&id| id != task_id);
+    }
+
     /// Returns the current state of a task.
     pub fn state(&self, task_id: TaskId) -> Option<TaskState> {
         self.states.get(&task_id).copied()
@@ -622,6 +635,21 @@ mod tests {
         scheduler.restart(task_id).unwrap();
         assert_eq!(scheduler.state(task_id), Some(TaskState::Queued));
         assert_eq!(scheduler.terminal_count(), 0);
+    }
+
+    #[test]
+    fn retired_terminal_task_releases_all_scheduler_metadata() {
+        let mut scheduler = Scheduler::new(1);
+        let task_id = TaskId::new(42);
+        scheduler.enqueue(task_id).expect("enqueue");
+        let (slot_id, _) = scheduler.claim_next().expect("claim");
+        scheduler.complete(slot_id, task_id).expect("complete");
+
+        scheduler.retire(task_id);
+
+        assert_eq!(scheduler.state(task_id), None);
+        assert_eq!(scheduler.terminal_count(), 0);
+        assert_eq!(scheduler.stalled_count(), 0);
     }
 
     #[test]

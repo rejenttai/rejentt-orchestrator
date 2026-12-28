@@ -636,7 +636,13 @@ impl WorkspaceManager {
         if has_symlink_in_path(&self.root, &dir) {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
         }
-        let resolved_command = resolve_hook_executable(command, &dir)?;
+        let resolved_commands = resolve_hook_executable_candidates(command, &dir)?;
+        if resolved_commands.is_empty() {
+            return Err(WorkspaceError::IoError {
+                path: PathBuf::from(command),
+                source: "hook executable was not found or is not executable".to_string(),
+            });
+        }
 
         if cancel.load(Ordering::Relaxed) {
             return Err(WorkspaceError::HookCancelled {
@@ -650,23 +656,43 @@ impl WorkspaceManager {
             });
         }
 
-        let mut process = Command::new(
-            resolved_command
-                .as_deref()
-                .unwrap_or_else(|| Path::new(command)),
-        );
-        process
-            .args(args)
-            .current_dir(&dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        crate::process::start_process_group(&mut process);
-        crate::process::apply_sanitized_env(&mut process);
-
-        let spawned = process.spawn().map_err(|e| WorkspaceError::IoError {
+        let mut spawned = None;
+        let mut last_spawn_error = None;
+        for resolved_command in &resolved_commands {
+            let mut process = Command::new(resolved_command);
+            process
+                .args(args)
+                .current_dir(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            crate::process::start_process_group(&mut process);
+            crate::process::apply_sanitized_env(&mut process);
+            match process.spawn() {
+                Ok(child) => {
+                    spawned = Some(child);
+                    break;
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && resolved_commands.len() > 1 =>
+                {
+                    last_spawn_error = Some(error);
+                }
+                Err(error) => {
+                    return Err(WorkspaceError::IoError {
+                        path: PathBuf::from(command),
+                        source: error.to_string(),
+                    });
+                }
+            }
+        }
+        let spawned = spawned.ok_or_else(|| WorkspaceError::IoError {
             path: PathBuf::from(command),
-            source: e.to_string(),
+            source: last_spawn_error.map_or_else(
+                || "hook executable could not be started".to_string(),
+                |error| error.to_string(),
+            ),
         })?;
         let pid = spawned.id();
         let mut child = Some(spawned);
@@ -763,10 +789,19 @@ fn terminate_hook_child(
     }
 }
 
-fn resolve_hook_executable(
+fn resolve_hook_executable_candidates(
     command: &str,
     workspace: &Path,
-) -> Result<Option<PathBuf>, WorkspaceError> {
+) -> Result<Vec<PathBuf>, WorkspaceError> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    resolve_hook_executable_candidates_from(command, workspace, &path_var)
+}
+
+fn resolve_hook_executable_candidates_from(
+    command: &str,
+    workspace: &Path,
+    path_var: &std::ffi::OsStr,
+) -> Result<Vec<PathBuf>, WorkspaceError> {
     let workspace = workspace
         .canonicalize()
         .map_err(|error| WorkspaceError::IoError {
@@ -779,9 +814,7 @@ fn resolve_hook_executable(
     } else if command_path.components().count() > 1 {
         vec![workspace.join(command_path)]
     } else {
-        std::env::var_os("PATH")
-            .into_iter()
-            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        std::env::split_paths(path_var)
             .map(|entry| {
                 let entry = if entry.is_absolute() {
                     entry
@@ -793,6 +826,7 @@ fn resolve_hook_executable(
             .collect()
     };
 
+    let mut resolved_candidates = Vec::new();
     for candidate in candidates {
         let Ok(resolved) = candidate.canonicalize() else {
             continue;
@@ -806,9 +840,9 @@ fn resolve_hook_executable(
         if resolved.starts_with(&workspace) {
             return Err(WorkspaceError::UnsafeHookExecutable { path: resolved });
         }
-        return Ok(Some(resolved));
+        resolved_candidates.push(resolved);
     }
-    Ok(None)
+    Ok(resolved_candidates)
 }
 
 #[cfg(test)]
@@ -820,6 +854,15 @@ mod tests {
 
     fn temp_root() -> PathBuf {
         std::env::temp_dir().join(format!("orc-workspace-test-{}", std::process::id()))
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write script");
+        let mut permissions = fs::metadata(&path).expect("script metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("make script executable");
+        path
     }
 
     fn wait_for_file(path: &Path, timeout: Duration) -> bool {
@@ -1050,6 +1093,33 @@ mod tests {
             "workspace-local executable should be rejected: {result:?}"
         );
         assert!(!workspace.join("escaped-hook-ran").exists());
+    }
+
+    #[test]
+    fn hook_resolution_keeps_later_path_candidate_after_missing_interpreter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let first = dir.path().join("first-bin");
+        let second = dir.path().join("second-bin");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&first).expect("first PATH directory");
+        fs::create_dir_all(&second).expect("second PATH directory");
+        let broken = write_script(&first, "hook", "#!/rejentt-missing-interpreter\nexit 0\n");
+        let valid = write_script(&second, "hook", "#!/bin/sh\nexit 0\n");
+        let path = std::env::join_paths([&first, &second]).expect("PATH value");
+
+        let candidates = resolve_hook_executable_candidates_from("hook", &workspace, &path)
+            .expect("resolve PATH candidates");
+
+        assert_eq!(candidates, vec![broken, valid.clone()]);
+        let error = Command::new(&candidates[0])
+            .spawn()
+            .expect_err("missing interpreter prevents the first candidate from starting");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let status = Command::new(&candidates[1])
+            .status()
+            .expect("later candidate starts");
+        assert!(status.success());
     }
 
     #[test]

@@ -178,6 +178,19 @@ impl RuntimeReport {
 struct RetryEntry {
     attempt: u32,
     due_at: Instant,
+    kind: RetryKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryKind {
+    Agent,
+    CompletedTurnRefresh,
+}
+
+impl Default for RetryKind {
+    fn default() -> Self {
+        Self::Agent
+    }
 }
 
 struct StateUpdateRetry {
@@ -197,6 +210,12 @@ struct CompletionEntry {
     state_update_pending: bool,
     state_update_attempts: u32,
     state_update_exhausted: bool,
+    #[serde(default)]
+    refresh_pending: bool,
+    #[serde(default)]
+    continue_after_refresh: bool,
+    #[serde(default)]
+    continuation_pending: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -212,7 +231,13 @@ struct RuntimeStateStore {
     journal_path: PathBuf,
     legacy_journals: Vec<LegacyJournal>,
     legacy_host_ambiguous: bool,
-    _locks: Vec<File>,
+    _locks: Arc<Vec<File>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceSetupStatus {
+    Pending,
+    Complete,
 }
 
 struct LegacyJournal {
@@ -287,6 +312,9 @@ impl RuntimeStateStore {
                 source: format!("secure state directory {}: {error}", base.display()),
             }
         })?;
+        let base = fs::canonicalize(&base).map_err(|error| RuntimeError::RuntimeState {
+            source: format!("canonicalize state directory {}: {error}", base.display()),
+        })?;
         let state_owner = fs::metadata(&base)
             .map_err(|error| RuntimeError::RuntimeState {
                 source: format!("inspect state directory owner {}: {error}", base.display()),
@@ -319,9 +347,6 @@ impl RuntimeStateStore {
         legacy_roots.dedup();
         let mut state_roots = vec![base.clone()];
         for root in legacy_roots {
-            if root == base {
-                continue;
-            }
             match fs::symlink_metadata(&root) {
                 Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                     return Err(RuntimeError::RuntimeState {
@@ -340,7 +365,16 @@ impl RuntimeStateStore {
                             ),
                         });
                     }
-                    state_roots.push(root);
+                    let canonical =
+                        fs::canonicalize(&root).map_err(|error| RuntimeError::RuntimeState {
+                            source: format!(
+                                "canonicalize legacy state directory {}: {error}",
+                                root.display()
+                            ),
+                        })?;
+                    if !state_roots.contains(&canonical) {
+                        state_roots.push(canonical);
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -410,7 +444,7 @@ impl RuntimeStateStore {
             journal_path,
             legacy_journals,
             legacy_host_ambiguous: provider == "github-cli",
-            _locks: locks,
+            _locks: Arc::new(locks),
         })
     }
 
@@ -440,8 +474,14 @@ impl RuntimeStateStore {
             });
         }
 
-        let has_current = current.is_some();
-        let mut entries = current.map(|journal| journal.entries).unwrap_or_default();
+        // The current journal is committed before compatibility mirrors. Once
+        // it exists, it is the source of truth; older mirrors may reflect a
+        // partially completed migration or a failed mirror write.
+        if let Some(journal) = current {
+            return Ok(journal);
+        }
+
+        let mut entries = BTreeMap::new();
         let mut found_legacy = false;
         for legacy in &self.legacy_journals {
             let bytes = match fs::read(&legacy.path) {
@@ -480,7 +520,7 @@ impl RuntimeStateStore {
                     if existing != &entry {
                         return Err(RuntimeError::RuntimeState {
                             source: format!(
-                                "conflicting completion entries across current and legacy journals for issue {issue_id}"
+                                "conflicting completion entries across legacy journals for issue {issue_id}"
                             ),
                         });
                     }
@@ -495,10 +535,22 @@ impl RuntimeStateStore {
             identity: self.identity.clone(),
             entries,
         };
-        if !has_current || found_legacy {
+        if found_legacy {
             self.save(&journal)?;
         }
         Ok(journal)
+    }
+
+    fn workspace_setup_marker_path(&self, workspace_key: &str) -> PathBuf {
+        let namespace = self
+            .journal_path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("runtime");
+        self.journal_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{namespace}-workspace-{workspace_key}.setup"))
     }
 
     fn save(&self, journal: &CompletionJournal) -> Result<(), RuntimeError> {
@@ -512,7 +564,12 @@ impl RuntimeStateStore {
             for legacy in &self.legacy_journals {
                 let mut legacy_copy = journal.clone();
                 legacy_copy.identity = legacy.identity.clone();
-                write_journal_at(&legacy.path, &legacy_copy)?;
+                if let Err(error) = write_journal_at(&legacy.path, &legacy_copy) {
+                    eprintln!(
+                        "[rejentt] failed to update compatibility journal {}: {error}",
+                        legacy.path.display()
+                    );
+                }
             }
         }
         Ok(())
@@ -548,6 +605,63 @@ fn write_journal_at(path: &Path, journal: &CompletionJournal) -> Result<(), Runt
     Ok(())
 }
 
+fn read_workspace_setup_marker(path: &Path) -> Result<Option<WorkspaceSetupStatus>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("inspect setup marker: {error}")),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("workspace setup marker is not a regular file".to_string());
+    }
+    match fs::read(path)
+        .map_err(|error| format!("read setup marker: {error}"))?
+        .as_slice()
+    {
+        b"pending\n" => Ok(Some(WorkspaceSetupStatus::Pending)),
+        b"complete\n" => Ok(Some(WorkspaceSetupStatus::Complete)),
+        _ => Err("workspace setup marker has an invalid value".to_string()),
+    }
+}
+
+fn write_workspace_setup_marker(path: &Path, status: WorkspaceSetupStatus) -> Result<(), String> {
+    let contents: &[u8] = match status {
+        WorkspaceSetupStatus::Pending => b"pending\n",
+        WorkspaceSetupStatus::Complete => b"complete\n",
+    };
+    let temp_path = path.with_extension(format!(
+        "setup-tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&temp_path, path)?;
+        File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("persist workspace setup marker: {error}"));
+    }
+    Ok(())
+}
+
+fn remove_workspace_setup_marker(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => File::open(path.parent().unwrap_or_else(|| Path::new(".")))
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("sync workspace setup marker removal: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("remove workspace setup marker: {error}")),
+    }
+}
+
 fn tracker_scope(
     config: &OrchestratorConfig,
     github_host: Option<&str>,
@@ -555,7 +669,7 @@ fn tracker_scope(
     let provider = config.tracker.provider.trim().to_ascii_lowercase();
     match provider.as_str() {
         "local" => {
-            let path = config.tracker.path.as_deref().unwrap_or("");
+            let path = config.tracker.path.as_deref().map(str::trim).unwrap_or("");
             let path = PathBuf::from(path);
             let path = if path.is_absolute() {
                 path
@@ -660,6 +774,7 @@ struct RunningTask {
     identifier: String,
     workspace_key: String,
     activity: Arc<Mutex<Instant>>,
+    stall_detection_active: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -673,6 +788,13 @@ enum WorkerOutcome {
         cleanup_workspace: bool,
     },
     Cancelled,
+    RefreshFailed {
+        thread_id: String,
+        turn_id: String,
+        continue_after_refresh: bool,
+        update_completed_state: bool,
+        error: String,
+    },
     CleanupFailed {
         error: String,
     },
@@ -695,11 +817,14 @@ struct WorkerContext {
     tracker: Arc<dyn IssueStore>,
     issue: TrackerIssue,
     workspace_key: String,
+    workspace_setup_marker: PathBuf,
     dispatch_attempt: u32,
     max_turns: u32,
     once: bool,
+    continuation: bool,
     cancel: Arc<AtomicBool>,
     activity: Arc<Mutex<Instant>>,
+    stall_detection_active: Arc<AtomicBool>,
 }
 
 struct RunState {
@@ -939,6 +1064,7 @@ impl OrchestratorRuntime {
                         let _ = state
                             .scheduler
                             .fail_terminal_now(task.slot_id, task.task_id);
+                        state.scheduler.retire(task.task_id);
                     }
                     state.running.clear();
                     break;
@@ -1018,9 +1144,11 @@ impl OrchestratorRuntime {
             let now = Instant::now();
             let mut wait = Duration::from_millis(50);
             if !draining {
-                let until_poll = poll_due.saturating_duration_since(now);
-                if until_poll < wait {
-                    wait = until_poll;
+                if !(options.once && cycle_count >= 1) {
+                    let until_poll = poll_due.saturating_duration_since(now);
+                    if until_poll < wait {
+                        wait = until_poll;
+                    }
                 }
                 if state.scheduler.free_slots() > 0
                     && let Some(earliest) = state.retries.values().map(|entry| entry.due_at).min()
@@ -1094,11 +1222,14 @@ impl OrchestratorRuntime {
                 None => Some(CancelReason::IssueRemoved),
                 Some(_) => None,
             };
-            if let Some(cancel_reason) = cancel_reason
-                && task.cancel_reason == CancelReason::None
-            {
-                task.cancel_reason = cancel_reason;
-                task.cancel.store(true, Ordering::SeqCst);
+            if let Some(cancel_reason) = cancel_reason {
+                let issue_removed_after_reconciliation = cancel_reason
+                    == CancelReason::IssueRemoved
+                    && task.cancel_reason == CancelReason::Reconciliation;
+                if task.cancel_reason == CancelReason::None || issue_removed_after_reconciliation {
+                    task.cancel_reason = cancel_reason;
+                    task.cancel.store(true, Ordering::SeqCst);
+                }
             }
         }
 
@@ -1137,6 +1268,12 @@ impl OrchestratorRuntime {
             .collect();
         if !resolved_entries.is_empty() {
             for id in &resolved_entries {
+                if let Some(entry) = self.journal.entries.get(id)
+                    && (entry.refresh_pending || entry.continuation_pending)
+                    && !by_id.contains_key(id)
+                {
+                    self.cleanup_workspace(&entry.workspace_key, &entry.identifier)?;
+                }
                 if state.durable_exhausted.remove(id) {
                     state.report.terminal_failures =
                         state.report.terminal_failures.saturating_sub(1);
@@ -1151,13 +1288,46 @@ impl OrchestratorRuntime {
             }
             self.persist_journal()?;
         }
-        state.completed.extend(self.journal.entries.keys().cloned());
+        for (issue_id, entry) in &self.journal.entries {
+            if entry.refresh_pending || entry.continuation_pending {
+                state.completed.remove(issue_id);
+            } else {
+                state.completed.insert(issue_id.clone());
+            }
+        }
         state.state_update_retries.retain(|id, _| {
             self.journal
                 .entries
                 .get(id)
-                .is_some_and(|entry| entry.state_update_pending)
+                .is_some_and(|entry| entry.state_update_pending && !entry.refresh_pending)
         });
+        for (issue_id, entry) in &self.journal.entries {
+            if state.running.contains_key(issue_id) || state.retries.contains_key(issue_id) {
+                continue;
+            }
+            let kind = if entry.refresh_pending {
+                Some(RetryKind::CompletedTurnRefresh)
+            } else if entry.continuation_pending
+                && !state.exhausted.contains(issue_id)
+                && by_id
+                    .get(issue_id)
+                    .is_some_and(|issue| self.is_active(issue) && self.is_routable(issue))
+            {
+                Some(RetryKind::Agent)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                state.retries.insert(
+                    issue_id.clone(),
+                    RetryEntry {
+                        attempt: 0,
+                        due_at: Instant::now(),
+                        kind,
+                    },
+                );
+            }
+        }
         state
             .cleanup_attempted
             .retain(|id| by_id.get(id).is_some_and(|issue| self.is_terminal(issue)));
@@ -1169,21 +1339,25 @@ impl OrchestratorRuntime {
                 && !state.cleanup_attempted.contains(&issue.id)
             {
                 state.cleanup_attempted.insert(issue.id.clone());
-                self.cleanup_terminal_workspace(issue);
+                self.cleanup_terminal_workspace(issue)?;
             }
         }
 
-        let mut candidates: Vec<&TrackerIssue> = issues
-            .iter()
-            .filter(|issue| {
-                self.is_active(issue)
-                    && self.is_routable(issue)
-                    && !state.running.contains_key(&issue.id)
-                    && !state.retries.contains_key(&issue.id)
-                    && !state.exhausted.contains(&issue.id)
-                    && !state.completed.contains(&issue.id)
-            })
-            .collect();
+        let mut candidates: Vec<&TrackerIssue> =
+            issues
+                .iter()
+                .filter(|issue| {
+                    self.is_active(issue)
+                        && self.is_routable(issue)
+                        && !state.running.contains_key(&issue.id)
+                        && !state.retries.contains_key(&issue.id)
+                        && !state.exhausted.contains(&issue.id)
+                        && !state.completed.contains(&issue.id)
+                        && !self.journal.entries.get(&issue.id).is_some_and(|entry| {
+                            entry.refresh_pending || entry.continuation_pending
+                        })
+                })
+                .collect();
         candidates.sort_by(|left, right| {
             let left_key = (
                 priority_rank(left.priority),
@@ -1204,7 +1378,7 @@ impl OrchestratorRuntime {
             if state.scheduler.free_slots() == 0 {
                 break;
             }
-            self.dispatch_issue(issue, 0, tx, state)?;
+            self.dispatch_issue(issue, 0, false, tx, state)?;
         }
         Ok(())
     }
@@ -1215,30 +1389,39 @@ impl OrchestratorRuntime {
         state: &mut RunState,
     ) -> Result<(), RuntimeError> {
         let now = Instant::now();
-        let mut due: Vec<(String, u32)> = state
+        let mut due: Vec<(String, u32, RetryKind)> = state
             .retries
             .iter()
             .filter(|(_, entry)| entry.due_at <= now)
-            .map(|(issue_id, entry)| (issue_id.clone(), entry.attempt))
+            .map(|(issue_id, entry)| (issue_id.clone(), entry.attempt, entry.kind))
             .collect();
         due.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
-        for (issue_id, attempt) in due {
+        for (issue_id, attempt, kind) in due {
             if state.running.contains_key(&issue_id) {
                 continue;
             }
-            if state.scheduler.free_slots() == 0 {
+            if kind == RetryKind::Agent && state.scheduler.free_slots() == 0 {
                 break;
             }
             state.retries.remove(&issue_id);
+            if kind == RetryKind::CompletedTurnRefresh {
+                self.retry_completed_turn_refresh(&issue_id, attempt, state)?;
+                continue;
+            }
             match self.tracker.get_issue(&issue_id) {
                 Ok(Some(issue)) if self.is_active(&issue) && self.is_routable(&issue) => {
                     state.retry_refresh_failures.remove(&issue_id);
-                    self.dispatch_issue(&issue, attempt, tx, state)?;
+                    let continuation = self
+                        .journal
+                        .entries
+                        .get(&issue_id)
+                        .is_some_and(|entry| entry.continuation_pending);
+                    self.dispatch_issue(&issue, attempt, continuation, tx, state)?;
                 }
                 Ok(Some(issue)) if self.is_terminal(&issue) => {
                     state.retry_refresh_failures.remove(&issue_id);
                     if state.cleanup_attempted.insert(issue.id.clone()) {
-                        self.cleanup_terminal_workspace(&issue);
+                        self.cleanup_terminal_workspace(&issue)?;
                     }
                 }
                 Ok(Some(_)) | Ok(None) => {
@@ -1273,6 +1456,7 @@ impl OrchestratorRuntime {
                         RetryEntry {
                             attempt: next_attempt,
                             due_at: deadline_after(delay),
+                            kind: RetryKind::Agent,
                         },
                     );
                     eprintln!("[rejentt] retry refresh failed: {error}");
@@ -1282,10 +1466,136 @@ impl OrchestratorRuntime {
         Ok(())
     }
 
+    fn retry_completed_turn_refresh(
+        &mut self,
+        issue_id: &str,
+        attempt: u32,
+        state: &mut RunState,
+    ) -> Result<(), RuntimeError> {
+        let Some(pending) = self.journal.entries.get(issue_id).cloned() else {
+            return Ok(());
+        };
+        if !pending.refresh_pending {
+            return Ok(());
+        }
+
+        match self.tracker.get_issue(issue_id) {
+            Err(error) => {
+                state.report.tracker_errors = state.report.tracker_errors.saturating_add(1);
+                let failures = state
+                    .retry_refresh_failures
+                    .entry(issue_id.to_string())
+                    .and_modify(|count| *count = count.saturating_add(1))
+                    .or_insert(1);
+                let limit = self.config.scheduler.max_retries.max(1);
+                if *failures < limit {
+                    let next_attempt = attempt.saturating_add(1);
+                    let delay = retry_delay(
+                        self.config.scheduler.initial_backoff_ms,
+                        self.config.scheduler.max_backoff_ms,
+                        next_attempt,
+                    );
+                    state.retries.insert(
+                        issue_id.to_string(),
+                        RetryEntry {
+                            attempt: next_attempt,
+                            due_at: deadline_after(delay),
+                            kind: RetryKind::CompletedTurnRefresh,
+                        },
+                    );
+                }
+                eprintln!("[rejentt] completed-turn tracker refresh failed: {error}");
+            }
+            Ok(None) => {
+                self.journal.entries.remove(issue_id);
+                state.completed.remove(issue_id);
+                self.persist_journal()?;
+                self.cleanup_workspace(&pending.workspace_key, &pending.identifier)?;
+                state.retry_refresh_failures.remove(issue_id);
+            }
+            Ok(Some(issue)) if self.is_terminal(&issue) => {
+                self.journal.entries.remove(issue_id);
+                state.completed.remove(issue_id);
+                self.persist_journal()?;
+                self.cleanup_terminal_workspace(&issue)?;
+                state.cleanup_attempted.insert(issue_id.to_string());
+                state.retry_refresh_failures.remove(issue_id);
+            }
+            Ok(Some(issue)) if self.is_active(&issue) && self.is_routable(&issue) => {
+                state.retry_refresh_failures.remove(issue_id);
+                let (continue_after_refresh, target) = {
+                    let Some(entry) = self.journal.entries.get_mut(issue_id) else {
+                        return Ok(());
+                    };
+                    entry.refresh_pending = false;
+                    let continue_after_refresh = entry.continue_after_refresh;
+                    entry.continue_after_refresh = false;
+                    entry.continuation_pending = continue_after_refresh;
+                    if !continue_after_refresh {
+                        entry.state_update_pending = entry.state_update_target.is_some();
+                        entry.state_update_attempts = 0;
+                    }
+                    let target = (!continue_after_refresh)
+                        .then(|| entry.state_update_target.clone())
+                        .flatten();
+                    (continue_after_refresh, target)
+                };
+                self.persist_journal()?;
+                if continue_after_refresh {
+                    state.retries.insert(
+                        issue_id.to_string(),
+                        RetryEntry {
+                            attempt: 1,
+                            due_at: Instant::now(),
+                            kind: RetryKind::Agent,
+                        },
+                    );
+                    state.report.retries_scheduled =
+                        state.report.retries_scheduled.saturating_add(1);
+                } else {
+                    state.completed.insert(issue_id.to_string());
+                    state.report.completed = state.report.completed.saturating_add(1);
+                    if let Some(target) = target {
+                        if self.config.scheduler.max_retries > 0 {
+                            if let Some(entry) = self.journal.entries.get_mut(issue_id) {
+                                entry.state_update_pending = true;
+                                entry.state_update_attempts = 1;
+                            }
+                            self.persist_journal()?;
+                            state.state_update_retries.insert(
+                                issue_id.to_string(),
+                                StateUpdateRetry {
+                                    attempt: 1,
+                                    due_at: Instant::now(),
+                                    identifier: pending.identifier,
+                                    workspace_key: pending.workspace_key,
+                                    completed_state: target,
+                                },
+                            );
+                        } else if let Some(entry) = self.journal.entries.get_mut(issue_id) {
+                            entry.state_update_pending = false;
+                            entry.state_update_exhausted = true;
+                            state.exhausted.insert(issue_id.to_string());
+                            state.report.terminal_failures =
+                                state.report.terminal_failures.saturating_add(1);
+                            self.persist_journal()?;
+                        }
+                    }
+                }
+            }
+            Ok(Some(_)) => {
+                // Keep the durable refresh marker while the issue is temporarily
+                // inactive or unroutable; reconciliation will retry it later.
+            }
+        }
+        Ok(())
+    }
+
     fn dispatch_issue(
         &mut self,
         issue: &TrackerIssue,
         attempt: u32,
+        continuation: bool,
         tx: &Sender<WorkerEvent>,
         state: &mut RunState,
     ) -> Result<(), RuntimeError> {
@@ -1297,11 +1607,14 @@ impl OrchestratorRuntime {
             .map_err(RuntimeError::Scheduler)?;
         let (slot_id, claimed_id) = state.scheduler.claim_next().map_err(|error| {
             let _ = state.scheduler.cancel(task_id);
+            state.scheduler.retire(task_id);
             RuntimeError::Scheduler(error)
         })?;
         if claimed_id != task_id {
             let _ = state.scheduler.cancel(task_id);
+            state.scheduler.retire(task_id);
             let _ = state.scheduler.fail_terminal_now(slot_id, claimed_id);
+            state.scheduler.retire(claimed_id);
             return Err(RuntimeError::Scheduler(SchedulerError::AlreadyClaimed {
                 id: task_id,
             }));
@@ -1309,6 +1622,7 @@ impl OrchestratorRuntime {
         let workspace_key = workspace_key(issue);
         let cancel = Arc::new(AtomicBool::new(false));
         let activity = Arc::new(Mutex::new(Instant::now()));
+        let stall_detection_active = Arc::new(AtomicBool::new(false));
         let context = WorkerContext {
             config: self.config.clone(),
             supervisor: self.supervisor.clone(),
@@ -1316,6 +1630,7 @@ impl OrchestratorRuntime {
             tracker: Arc::clone(&self.tracker),
             issue: issue.clone(),
             workspace_key: workspace_key.clone(),
+            workspace_setup_marker: self.state_store.workspace_setup_marker_path(&workspace_key),
             dispatch_attempt: attempt,
             max_turns: if state.once {
                 1
@@ -1323,15 +1638,21 @@ impl OrchestratorRuntime {
                 self.config.agent.max_turns
             },
             once: state.once,
+            continuation,
             cancel: Arc::clone(&cancel),
             activity: Arc::clone(&activity),
+            stall_detection_active: Arc::clone(&stall_detection_active),
         };
+        // Retain scope locks until worker cleanup finishes, including when a
+        // drain timeout drops the orchestrator's JoinHandle.
+        let worker_lock_guard = Arc::clone(&self.state_store._locks);
         let event_tx = tx.clone();
         let issue_id = issue.id.clone();
         let thread_issue_id = issue_id.clone();
         let spawn_result = thread::Builder::new()
             .name(format!("rejentt-worker-{}", task_id.value()))
             .spawn(move || {
+                let _worker_lock_guard = worker_lock_guard;
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     execute_issue(context)
                 }))
@@ -1349,6 +1670,7 @@ impl OrchestratorRuntime {
             Ok(handle) => handle,
             Err(error) => {
                 let _ = state.scheduler.fail_terminal_now(slot_id, task_id);
+                state.scheduler.retire(task_id);
                 state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
                 eprintln!(
                     "[rejentt] issue {} failed: worker spawn failed: {error}",
@@ -1373,6 +1695,7 @@ impl OrchestratorRuntime {
                 identifier: issue.identifier.clone(),
                 workspace_key,
                 activity,
+                stall_detection_active,
                 handle: Some(handle),
             },
         );
@@ -1384,6 +1707,9 @@ impl OrchestratorRuntime {
         let limit = Duration::from_secs(self.config.scheduler.stall_timeout_seconds);
         let mut newly_stalled = 0u64;
         for task in state.running.values_mut() {
+            if !task.stall_detection_active.load(Ordering::SeqCst) {
+                continue;
+            }
             let last_activity = *task
                 .activity
                 .lock()
@@ -1440,7 +1766,7 @@ impl OrchestratorRuntime {
                     }
                     self.persist_journal()?;
                     state.cleanup_attempted.insert(issue_id);
-                    self.cleanup_workspace(&retry.workspace_key, &retry.identifier);
+                    self.cleanup_workspace(&retry.workspace_key, &retry.identifier)?;
                 }
                 Err(error) => {
                     state.report.tracker_errors = state.report.tracker_errors.saturating_add(1);
@@ -1529,6 +1855,7 @@ impl OrchestratorRuntime {
                         .scheduler
                         .fail_terminal_now(task.slot_id, task.task_id)
                         .map_err(RuntimeError::Scheduler)?;
+                    state.scheduler.retire(task.task_id);
                     state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
                     eprintln!(
                         "[rejentt] issue {} completed after being marked stalled; scheduling failure handling",
@@ -1548,7 +1875,7 @@ impl OrchestratorRuntime {
                         && task.cancel_reason != CancelReason::IssueRemoved
                         && state.cleanup_attempted.insert(event.issue_id.clone())
                     {
-                        self.cleanup_workspace(&task.workspace_key, &task.identifier);
+                        self.cleanup_workspace(&task.workspace_key, &task.identifier)?;
                     }
                     return Ok(());
                 }
@@ -1556,15 +1883,33 @@ impl OrchestratorRuntime {
                     .scheduler
                     .complete(task.slot_id, task.task_id)
                     .map_err(RuntimeError::Scheduler)?;
+                state.scheduler.retire(task.task_id);
                 state.failures.remove(&event.issue_id);
                 state.exhausted.remove(&event.issue_id);
                 state.report.completed = state.report.completed.saturating_add(1);
                 if continue_after_exit {
+                    self.journal.entries.insert(
+                        event.issue_id.clone(),
+                        CompletionEntry {
+                            identifier: task.identifier.clone(),
+                            workspace_key: task.workspace_key.clone(),
+                            state_update_target: None,
+                            state_update_pending: false,
+                            state_update_attempts: 0,
+                            state_update_exhausted: false,
+                            refresh_pending: false,
+                            continue_after_refresh: false,
+                            continuation_pending: true,
+                        },
+                    );
+                    self.persist_journal()?;
+                    state.completed.remove(&event.issue_id);
                     state.retries.insert(
                         event.issue_id.clone(),
                         RetryEntry {
                             attempt: 1,
                             due_at: deadline_after(Duration::from_secs(1)),
+                            kind: RetryKind::Agent,
                         },
                     );
                     state.report.retries_scheduled =
@@ -1578,7 +1923,7 @@ impl OrchestratorRuntime {
                 if !journal_completion {
                     if cleanup_workspace {
                         state.cleanup_attempted.insert(event.issue_id.clone());
-                        self.cleanup_workspace(&task.workspace_key, &task.identifier);
+                        self.cleanup_workspace(&task.workspace_key, &task.identifier)?;
                     }
                     eprintln!(
                         "[rejentt] issue {} worker finished after tracker eligibility changed thread={} turn={}",
@@ -1602,6 +1947,9 @@ impl OrchestratorRuntime {
                         state_update_pending: completed_state.is_some(),
                         state_update_attempts: 0,
                         state_update_exhausted: false,
+                        refresh_pending: false,
+                        continue_after_refresh: false,
+                        continuation_pending: false,
                     },
                 );
                 self.persist_journal()?;
@@ -1616,7 +1964,7 @@ impl OrchestratorRuntime {
                             }
                             self.persist_journal()?;
                             state.cleanup_attempted.insert(event.issue_id.clone());
-                            self.cleanup_workspace(&task.workspace_key, &task.identifier);
+                            self.cleanup_workspace(&task.workspace_key, &task.identifier)?;
                         }
                         Err(error) => {
                             state.report.tracker_errors =
@@ -1668,12 +2016,71 @@ impl OrchestratorRuntime {
                     task.identifier, thread_id, turn_id
                 );
             }
+            WorkerOutcome::RefreshFailed {
+                thread_id,
+                turn_id,
+                continue_after_refresh,
+                update_completed_state,
+                error,
+            } => {
+                let state_update_target = (!continue_after_refresh && update_completed_state)
+                    .then_some(self.config.tracker.completed_state.as_deref())
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|target| !target.is_empty())
+                    .map(str::to_string);
+                self.journal.entries.insert(
+                    event.issue_id.clone(),
+                    CompletionEntry {
+                        identifier: task.identifier.clone(),
+                        workspace_key: task.workspace_key.clone(),
+                        state_update_target,
+                        state_update_pending: false,
+                        state_update_attempts: 0,
+                        state_update_exhausted: false,
+                        refresh_pending: true,
+                        continue_after_refresh,
+                        continuation_pending: false,
+                    },
+                );
+                self.persist_journal()?;
+                state.completed.remove(&event.issue_id);
+                state.report.tracker_errors = state.report.tracker_errors.saturating_add(1);
+                eprintln!(
+                    "[rejentt] issue {} turn completed thread={} turn={}, tracker refresh deferred: {error}",
+                    task.identifier, thread_id, turn_id
+                );
+                if task.cancel_reason != CancelReason::None {
+                    self.cancel_task(&event.issue_id, &task, state)?;
+                    return Ok(());
+                }
+                state
+                    .scheduler
+                    .complete(task.slot_id, task.task_id)
+                    .map_err(RuntimeError::Scheduler)?;
+                state.scheduler.retire(task.task_id);
+                let delay = retry_delay(
+                    self.config.scheduler.initial_backoff_ms,
+                    self.config.scheduler.max_backoff_ms,
+                    1,
+                );
+                state.retries.insert(
+                    event.issue_id.clone(),
+                    RetryEntry {
+                        attempt: 1,
+                        due_at: deadline_after(delay),
+                        kind: RetryKind::CompletedTurnRefresh,
+                    },
+                );
+                state.report.retries_scheduled = state.report.retries_scheduled.saturating_add(1);
+            }
             WorkerOutcome::Cancelled => {
                 if stalled {
                     state
                         .scheduler
                         .fail_terminal_now(task.slot_id, task.task_id)
                         .map_err(RuntimeError::Scheduler)?;
+                    state.scheduler.retire(task.task_id);
                     state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
                     eprintln!(
                         "[rejentt] issue {} cancelled after stall timeout",
@@ -1689,6 +2096,7 @@ impl OrchestratorRuntime {
                     .scheduler
                     .fail_terminal_now(task.slot_id, task.task_id)
                     .map_err(RuntimeError::Scheduler)?;
+                state.scheduler.retire(task.task_id);
                 state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
                 state.report.terminal_failures = state.report.terminal_failures.saturating_add(1);
                 state.exhausted.insert(event.issue_id.clone());
@@ -1702,6 +2110,7 @@ impl OrchestratorRuntime {
                         .scheduler
                         .fail_terminal_now(task.slot_id, task.task_id)
                         .map_err(RuntimeError::Scheduler)?;
+                    state.scheduler.retire(task.task_id);
                     state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
                     eprintln!(
                         "[rejentt] issue {} stalled and failed: {error}",
@@ -1720,6 +2129,7 @@ impl OrchestratorRuntime {
                         .scheduler
                         .fail_terminal_now(task.slot_id, task.task_id)
                         .map_err(RuntimeError::Scheduler)?;
+                    state.scheduler.retire(task.task_id);
                     state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
                     eprintln!("[rejentt] issue {} failed: {error}", task.identifier);
                     self.record_failure(&event.issue_id, &task.identifier, &error, state);
@@ -1740,11 +2150,12 @@ impl OrchestratorRuntime {
         {
             return Err(RuntimeError::Scheduler(error));
         }
+        state.scheduler.retire(task.task_id);
         state.report.cancelled = state.report.cancelled.saturating_add(1);
         if task.cancel_reason == CancelReason::IssueRemoved
             && state.cleanup_attempted.insert(issue_id.to_string())
         {
-            self.cleanup_workspace(&task.workspace_key, &task.identifier);
+            self.cleanup_workspace(&task.workspace_key, &task.identifier)?;
         }
         Ok(())
     }
@@ -1775,6 +2186,7 @@ impl OrchestratorRuntime {
                 RetryEntry {
                     attempt: failure_count,
                     due_at: deadline_after(delay),
+                    kind: RetryKind::Agent,
                 },
             );
             state.report.retries_scheduled = state.report.retries_scheduled.saturating_add(1);
@@ -1787,16 +2199,32 @@ impl OrchestratorRuntime {
         }
     }
 
-    fn cleanup_terminal_workspace(&self, issue: &TrackerIssue) {
-        self.cleanup_workspace(&workspace_key(issue), &issue.identifier);
+    fn cleanup_terminal_workspace(&self, issue: &TrackerIssue) -> Result<(), RuntimeError> {
+        self.cleanup_workspace(&workspace_key(issue), &issue.identifier)
     }
 
-    fn cleanup_workspace(&self, key: &str, identifier: &str) {
-        let Ok(dir) = self.workspace.workspace_dir_named(key) else {
-            return;
-        };
-        if !dir.exists() {
-            return;
+    fn cleanup_workspace(&self, key: &str, identifier: &str) -> Result<(), RuntimeError> {
+        let dir = self.workspace.workspace_dir_named(key).map_err(|error| {
+            RuntimeError::WorkerCleanupFailed {
+                source: format!("issue {identifier}: resolve workspace cleanup path: {error}"),
+            }
+        })?;
+        match fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                remove_workspace_setup_marker(&self.state_store.workspace_setup_marker_path(key))
+                    .map_err(|error| RuntimeError::WorkerCleanupFailed {
+                    source: format!("issue {identifier}: clear workspace setup state: {error}"),
+                })?;
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(RuntimeError::WorkerCleanupFailed {
+                    source: format!(
+                        "issue {identifier}: inspect workspace before cleanup: {error}"
+                    ),
+                });
+            }
+            Ok(_) => {}
         }
         if let Some(command) = self.config.workspace.before_remove.as_deref() {
             match parse_hook_command(command) {
@@ -1810,22 +2238,34 @@ impl OrchestratorRuntime {
                         Duration::from_secs(self.config.workspace.hook_timeout_seconds),
                         &cancel,
                     ) {
-                        eprintln!("[rejentt] before_remove hook failed for {identifier}: {error}");
-                        return;
+                        return Err(RuntimeError::WorkerCleanupFailed {
+                            source: format!(
+                                "issue {identifier}: before_remove hook failed: {error}"
+                            ),
+                        });
                     }
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("[rejentt] invalid before_remove hook for {identifier}: {error}");
-                    return;
+                    return Err(RuntimeError::WorkerCleanupFailed {
+                        source: format!("issue {identifier}: invalid before_remove hook: {error}"),
+                    });
                 }
             }
         }
         if let Err(error) = self.workspace.remove_named(key)
             && !matches!(error, WorkspaceError::NotFoundKey { .. })
         {
-            eprintln!("[rejentt] terminal workspace cleanup failed for {identifier}: {error}");
+            return Err(RuntimeError::WorkerCleanupFailed {
+                source: format!("issue {identifier}: remove workspace failed: {error}"),
+            });
         }
+        remove_workspace_setup_marker(&self.state_store.workspace_setup_marker_path(key)).map_err(
+            |error| RuntimeError::WorkerCleanupFailed {
+                source: format!("issue {identifier}: clear workspace setup state: {error}"),
+            },
+        )?;
+        Ok(())
     }
 
     fn is_active(&self, issue: &TrackerIssue) -> bool {
@@ -1906,14 +2346,88 @@ fn app_server_start_failure(error: AppServerError, cancel_requested: bool) -> Wo
     }
 }
 
+fn cleanup_workspace_setup(context: &WorkerContext) -> Result<(), String> {
+    match context.workspace.remove_named(&context.workspace_key) {
+        Ok(_) | Err(WorkspaceError::NotFoundKey { .. }) => {
+            remove_workspace_setup_marker(&context.workspace_setup_marker)
+        }
+        Err(error) => Err(format!("remove incomplete workspace: {error}")),
+    }
+}
+
 fn execute_issue(context: WorkerContext) -> WorkerOutcome {
     if context.cancel.load(Ordering::SeqCst) {
         return WorkerOutcome::Cancelled;
     }
     let key = &context.workspace_key;
+    let workspace_path = match context.workspace.workspace_dir_named(key) {
+        Ok(path) => path,
+        Err(error) => {
+            return WorkerOutcome::Failed {
+                error: format!("workspace path failed: {error}"),
+            };
+        }
+    };
+    let mut marker_status = match read_workspace_setup_marker(&context.workspace_setup_marker) {
+        Ok(status) => status,
+        Err(error) => {
+            return WorkerOutcome::Failed {
+                error: format!("workspace setup state is unavailable: {error}"),
+            };
+        }
+    };
+    let mut workspace_exists = match fs::symlink_metadata(&workspace_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return WorkerOutcome::Failed {
+                error: format!("inspect workspace setup state: {error}"),
+            };
+        }
+    };
+    if marker_status == Some(WorkspaceSetupStatus::Pending) {
+        if workspace_exists && let Err(error) = context.workspace.remove_named(key) {
+            return WorkerOutcome::Failed {
+                error: format!("remove incomplete workspace before retry: {error}"),
+            };
+        }
+        if let Err(error) = remove_workspace_setup_marker(&context.workspace_setup_marker) {
+            return WorkerOutcome::Failed {
+                error: format!("clear incomplete workspace setup state: {error}"),
+            };
+        }
+        workspace_exists = false;
+        marker_status = None;
+    } else if marker_status == Some(WorkspaceSetupStatus::Complete) && !workspace_exists {
+        if let Err(error) = remove_workspace_setup_marker(&context.workspace_setup_marker) {
+            return WorkerOutcome::Failed {
+                error: format!("clear missing workspace setup state: {error}"),
+            };
+        }
+        marker_status = None;
+    }
+    let needs_setup_marker = context.config.workspace.after_create.is_some();
+    let reserve_new_workspace = needs_setup_marker
+        && !matches!(marker_status, Some(WorkspaceSetupStatus::Complete))
+        && !workspace_exists;
+    if reserve_new_workspace
+        && let Err(error) = write_workspace_setup_marker(
+            &context.workspace_setup_marker,
+            WorkspaceSetupStatus::Pending,
+        )
+    {
+        return WorkerOutcome::Failed {
+            error: format!("reserve workspace initialization: {error}"),
+        };
+    }
     let created = match context.workspace.create_named(key) {
         Ok(_) => true,
         Err(WorkspaceError::AlreadyExistsKey { .. }) => {
+            if reserve_new_workspace {
+                return WorkerOutcome::Failed {
+                    error: "workspace appeared after initialization was reserved".to_string(),
+                };
+            }
             let Ok(dir) = context.workspace.workspace_dir_named(key) else {
                 return WorkerOutcome::Failed {
                     error: "workspace key is invalid".to_string(),
@@ -1942,18 +2456,18 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
             };
         }
     };
-    let workspace_path = match context.workspace.workspace_dir_named(key) {
-        Ok(path) => path,
-        Err(error) => {
-            return WorkerOutcome::Failed {
-                error: format!("workspace path failed: {error}"),
-            };
-        }
-    };
     if created && let Some(command) = context.config.workspace.after_create.as_deref() {
         let parts = match parse_hook_command(command) {
             Ok(parts) => parts,
             Err(reason) => {
+                let cleanup = cleanup_workspace_setup(&context);
+                if let Err(cleanup) = cleanup {
+                    return WorkerOutcome::CleanupFailed {
+                        error: format!(
+                            "invalid after_create hook: {reason}; workspace cleanup failed: {cleanup}"
+                        ),
+                    };
+                }
                 return WorkerOutcome::Failed {
                     error: format!("invalid after_create hook: {reason}"),
                 };
@@ -1971,7 +2485,7 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
                 if matches!(error, WorkspaceError::HookCancelled { .. })
                     || context.cancel.load(Ordering::SeqCst)
                 {
-                    if let Err(cleanup) = context.workspace.remove_named(key) {
+                    if let Err(cleanup) = cleanup_workspace_setup(&context) {
                         return WorkerOutcome::CleanupFailed {
                             error: format!(
                                 "workspace cleanup after cancelled hook failed: {cleanup}"
@@ -1980,7 +2494,7 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
                     }
                     return WorkerOutcome::Cancelled;
                 }
-                if let Err(cleanup) = context.workspace.remove_named(key) {
+                if let Err(cleanup) = cleanup_workspace_setup(&context) {
                     return WorkerOutcome::CleanupFailed {
                         error: format!(
                             "workspace cleanup after after_create failure failed: {cleanup}"
@@ -1992,9 +2506,17 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
                 };
             }
         }
+        if let Err(error) = write_workspace_setup_marker(
+            &context.workspace_setup_marker,
+            WorkspaceSetupStatus::Complete,
+        ) {
+            return WorkerOutcome::CleanupFailed {
+                error: format!("persist initialized workspace state: {error}"),
+            };
+        }
     }
     if context.cancel.load(Ordering::SeqCst) {
-        if created && let Err(error) = context.workspace.remove_named(key) {
+        if created && let Err(error) = cleanup_workspace_setup(&context) {
             return WorkerOutcome::CleanupFailed {
                 error: format!("workspace cleanup after cancellation failed: {error}"),
             };
@@ -2033,7 +2555,8 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
     let mut last_turn = None;
     let mut turn_error = None;
     let mut was_cancelled = false;
-    let mut cancellation_cleanup_failed = false;
+    let mut tracker_cleanup_failed = false;
+    let mut refresh_failure = None;
     let mut continue_after_exit = false;
     let mut journal_completion = false;
     let mut update_completed_state = false;
@@ -2045,12 +2568,21 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
             turn_error = Some("agent turn cancelled".to_string());
             break;
         }
-        let turn_prompt = if turn_number == 0 {
+        let turn_prompt = if turn_number == 0 && !context.continuation {
             prompt.as_str()
         } else {
             CONTINUATION_PROMPT
         };
-        let outcome = match client.run_turn(turn_prompt, turn_timeout) {
+        *context
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+        context.stall_detection_active.store(true, Ordering::SeqCst);
+        let turn_result = client.run_turn(turn_prompt, turn_timeout);
+        context
+            .stall_detection_active
+            .store(false, Ordering::SeqCst);
+        let outcome = match turn_result {
             Ok(outcome) => outcome,
             Err(error) => {
                 was_cancelled = matches!(error, AppServerError::Cancelled)
@@ -2060,6 +2592,14 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
             }
         };
         last_turn = Some(outcome);
+        let completed_thread_id = last_turn
+            .as_ref()
+            .map(|turn| turn.thread_id.clone())
+            .unwrap_or_default();
+        let completed_turn_id = last_turn
+            .as_ref()
+            .map(|turn| turn.turn_id.clone())
+            .unwrap_or_default();
 
         let refreshed_issue = match context
             .tracker
@@ -2067,18 +2607,46 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
         {
             Ok(issue) => issue,
             Err(TrackerError::Cancelled) => {
-                was_cancelled = true;
-                turn_error = Some("agent turn cancelled during tracker refresh".to_string());
+                let completion_state_configured = context
+                    .config
+                    .tracker
+                    .completed_state
+                    .as_deref()
+                    .is_some_and(|target| !target.trim().is_empty());
+                refresh_failure = Some((
+                    completed_thread_id,
+                    completed_turn_id,
+                    turn_number + 1 < max_turns || (!context.once && !completion_state_configured),
+                    completion_state_configured,
+                    "tracker refresh was cancelled after the agent turn completed".to_string(),
+                ));
                 break;
             }
             Err(error) => {
-                cancellation_cleanup_failed = context.cancel.load(Ordering::SeqCst)
-                    && matches!(
-                        &error,
-                        TrackerError::IoError { operation, .. }
-                            if operation == "clean up gh process group"
-                    );
-                turn_error = Some(format!("tracker refresh after agent turn failed: {error}"));
+                tracker_cleanup_failed = matches!(
+                    &error,
+                    TrackerError::IoError { operation, .. }
+                        if operation == "clean up gh process group"
+                );
+                let message = format!("tracker refresh after agent turn failed: {error}");
+                if tracker_cleanup_failed {
+                    turn_error = Some(message);
+                } else {
+                    let completion_state_configured = context
+                        .config
+                        .tracker
+                        .completed_state
+                        .as_deref()
+                        .is_some_and(|target| !target.trim().is_empty());
+                    refresh_failure = Some((
+                        completed_thread_id,
+                        completed_turn_id,
+                        turn_number + 1 < max_turns
+                            || (!context.once && !completion_state_configured),
+                        completion_state_configured,
+                        message,
+                    ));
+                }
                 break;
             }
         };
@@ -2125,8 +2693,24 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
         }
     }
     let shutdown_result = client.shutdown();
+    if let Some((thread_id, turn_id, continue_after_refresh, update_completed_state, error)) =
+        refresh_failure
+    {
+        if let Err(cleanup) = shutdown_result {
+            return WorkerOutcome::CleanupFailed {
+                error: format!("{error}; agent cleanup failed: {cleanup}"),
+            };
+        }
+        return WorkerOutcome::RefreshFailed {
+            thread_id,
+            turn_id,
+            continue_after_refresh,
+            update_completed_state,
+            error,
+        };
+    }
     if let Some(error) = turn_error {
-        if cancellation_cleanup_failed {
+        if tracker_cleanup_failed {
             let error = match shutdown_result {
                 Ok(()) => error,
                 Err(cleanup) => format!("{error}; agent cleanup failed: {cleanup}"),
@@ -2182,7 +2766,7 @@ fn priority_rank(priority: Option<i64>) -> i64 {
 }
 
 fn retry_delay(initial_ms: u64, max_ms: u64, attempt: u32) -> Duration {
-    let exponent = attempt.saturating_sub(1).min(10);
+    let exponent = attempt.saturating_sub(1);
     let multiplier = 1u64.checked_shl(exponent).unwrap_or(u64::MAX);
     let delay = initial_ms.saturating_mul(multiplier).min(max_ms);
     Duration::from_millis(delay.max(1))
@@ -2557,15 +3141,21 @@ done
         }
         impl IssueStore for RemovedWhileRefreshingStore {
             fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
-                if self.list_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Ok(vec![self.issue.clone()])
-                } else {
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while !self.refresh_marker.exists() && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(5));
+                match self.list_calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(vec![self.issue.clone()]),
+                    1 => {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !self.refresh_marker.exists() && Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        let mut issue = self.issue.clone();
+                        issue.dispatchable = false;
+                        Ok(vec![issue])
                     }
-                    fs::write(&self.removed_marker, b"removed").expect("write removal marker");
-                    Ok(Vec::new())
+                    _ => {
+                        fs::write(&self.removed_marker, b"removed").expect("write removal marker");
+                        Ok(Vec::new())
+                    }
                 }
             }
             fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
@@ -2581,6 +3171,7 @@ done
                     thread::sleep(Duration::from_millis(5));
                 }
                 fs::write(&self.cancel_marker, b"cancelled").expect("write cancel marker");
+                thread::sleep(Duration::from_millis(100));
                 Err(TrackerError::Cancelled)
             }
             fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
@@ -2618,7 +3209,9 @@ done
             })
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        while (!refresh_marker.exists() || !cancel_marker.exists()) && Instant::now() < deadline {
+        while (!refresh_marker.exists() || !cancel_marker.exists() || !removed_marker.exists())
+            && Instant::now() < deadline
+        {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(turn_marker.exists(), "agent did not complete its turn");
@@ -2729,9 +3322,14 @@ done
             "worker did not observe reconciliation"
         );
         shutdown.store(true, Ordering::SeqCst);
-        let report = runner.join().expect("runtime thread").expect("run");
-
-        assert_eq!(report.cancelled, 1, "{}", report.summary());
+        let error = runner
+            .join()
+            .expect("runtime thread")
+            .expect_err("failed workspace cleanup must fail the run");
+        assert!(
+            matches!(error, RuntimeError::WorkerCleanupFailed { ref source } if source.contains("before_remove hook failed")),
+            "{error}"
+        );
         assert_eq!(
             fs::read_to_string(&hook_marker)
                 .expect("read hook call count")
@@ -2869,6 +3467,49 @@ done
             "{}",
             report.summary()
         );
+    }
+
+    #[test]
+    fn exhausted_continuation_is_not_requeued_by_reconciliation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([{
+                "id": "171",
+                "identifier": "APP-71",
+                "title": "Exhausted continuation",
+                "state": "todo"
+            }]),
+        );
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.journal.entries.insert(
+            "171".to_string(),
+            CompletionEntry {
+                identifier: "APP-71".to_string(),
+                workspace_key: "APP-71-171".to_string(),
+                state_update_target: None,
+                state_update_pending: false,
+                state_update_attempts: 0,
+                state_update_exhausted: false,
+                refresh_pending: false,
+                continue_after_refresh: false,
+                continuation_pending: true,
+            },
+        );
+        let (tx, _rx) = mpsc::channel();
+        let mut state = RunState::new(&runtime.config);
+        state.exhausted.insert("171".to_string());
+
+        runtime
+            .poll_cycle(&tx, &mut state)
+            .expect("reconciliation cycle");
+
+        assert!(state.retries.is_empty());
+        assert!(state.running.is_empty());
+        assert_eq!(state.report.dispatched, 0);
     }
 
     #[test]
@@ -3035,6 +3676,7 @@ done
                 identifier: "APP-52".to_string(),
                 workspace_key: "APP-52".to_string(),
                 activity: Arc::new(Mutex::new(Instant::now())),
+                stall_detection_active: Arc::new(AtomicBool::new(false)),
                 handle: None,
             },
         );
@@ -3402,6 +4044,76 @@ esac
     }
 
     #[test]
+    fn github_refresh_cleanup_failure_survives_cancellation_during_app_shutdown() {
+        struct CleanupFailureStore {
+            issue: TrackerIssue,
+        }
+        impl IssueStore for CleanupFailureStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.clone()])
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Ok(Some(self.issue.clone()))
+            }
+            fn get_issue_cancellable(
+                &self,
+                _id: &str,
+                _cancel: &AtomicBool,
+            ) -> Result<Option<TrackerIssue>, TrackerError> {
+                Err(TrackerError::IoError {
+                    operation: "clean up gh process group".to_string(),
+                    source: "injected cleanup failure before cancellation".to_string(),
+                })
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                panic!("issue state update is not expected")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let turn_marker = dir.path().join("turn-started");
+        let shutdown_marker = dir.path().join("app-shutdown-started");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script_body = format!(
+            "{}touch \"{}\"\nsleep 0.3\n",
+            success_script(&turn_marker.display().to_string()),
+            shutdown_marker.display()
+        );
+        let script = write_script(dir.path(), "codex.sh", &script_body);
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::new(CleanupFailureStore {
+            issue: TrackerIssue::new("193", "APP-193", "Cleanup timing", "todo"),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let runner_shutdown = Arc::clone(&shutdown);
+        let runner = thread::spawn(move || {
+            runtime.run(RuntimeOptions {
+                shutdown: Some(runner_shutdown),
+                ..RuntimeOptions::default()
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shutdown_marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            shutdown_marker.exists(),
+            "App Server shutdown did not start"
+        );
+        shutdown.store(true, Ordering::SeqCst);
+        let error = runner
+            .join()
+            .expect("runtime thread")
+            .expect_err("GitHub cleanup failure must remain fatal");
+        assert!(
+            matches!(error, RuntimeError::WorkerCleanupFailed { ref source } if source.contains("injected cleanup failure before cancellation")),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn stalled_worker_is_cancelled_and_fails() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tracker_path = dir.path().join("issues.json");
@@ -3456,6 +4168,52 @@ done
         assert_eq!(report.stalls_detected, 1, "{}", report.summary());
         assert_eq!(report.failed_attempts, 1, "{}", report.summary());
         assert_eq!(report.terminal_failures, 1, "{}", report.summary());
+    }
+
+    #[test]
+    fn successful_turn_is_not_marked_stalled_during_tracker_refresh() {
+        struct SlowRefreshStore {
+            issue: TrackerIssue,
+        }
+        impl IssueStore for SlowRefreshStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.clone()])
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                thread::sleep(Duration::from_millis(1200));
+                Ok(Some(self.issue.clone()))
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let marker = dir.path().join("turn-started");
+        let script = write_script(
+            dir.path(),
+            "success.sh",
+            &success_script(&marker.display().to_string()),
+        );
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.stall_timeout_seconds = 1;
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::new(SlowRefreshStore {
+            issue: TrackerIssue::new("503", "APP-503", "Slow refresh", "todo"),
+        });
+
+        let report = runtime
+            .run(RuntimeOptions {
+                once: true,
+                drain_timeout_seconds: 5,
+                ..RuntimeOptions::default()
+            })
+            .expect("run");
+
+        assert_eq!(report.stalls_detected, 0, "{}", report.summary());
+        assert_eq!(report.completed, 1, "{}", report.summary());
     }
 
     #[test]
@@ -3762,6 +4520,70 @@ done
     }
 
     #[test]
+    fn pending_workspace_setup_is_discarded_before_agent_reuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let turn_marker = dir.path().join("turn-started");
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([{
+                "id": "702",
+                "identifier": "APP-702",
+                "title": "Recover incomplete workspace",
+                "state": "todo"
+            }]),
+        );
+        let script = write_script(
+            dir.path(),
+            "success.sh",
+            &success_script(&turn_marker.display().to_string()),
+        );
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.tracker.completed_state = None;
+        config.workspace.after_create =
+            Some("/bin/sh -c 'printf initialized > initialized'".to_string());
+        let mut runtime = test_runtime(config).expect("runtime");
+        let issue = TrackerIssue::new("702", "APP-702", "Recover incomplete workspace", "todo");
+        let key = workspace_key(&issue);
+        let marker_path = runtime.state_store.workspace_setup_marker_path(&key);
+        let workspace_path = runtime
+            .workspace
+            .create_named(&key)
+            .expect("create incomplete workspace");
+        fs::write(workspace_path.join("stale-init-output"), b"partial")
+            .expect("write stale setup output");
+        write_workspace_setup_marker(&marker_path, WorkspaceSetupStatus::Pending)
+            .expect("persist incomplete setup marker");
+
+        let report = runtime
+            .run(RuntimeOptions {
+                once: true,
+                ..RuntimeOptions::default()
+            })
+            .expect("recover and run");
+
+        assert_eq!(report.completed, 1, "{}", report.summary());
+        assert!(
+            turn_marker.exists(),
+            "agent should start after setup recovery"
+        );
+        assert!(!workspace_path.join("stale-init-output").exists());
+        assert!(workspace_path.join("initialized").exists());
+        assert_eq!(
+            read_workspace_setup_marker(&marker_path).expect("read setup marker"),
+            Some(WorkspaceSetupStatus::Complete)
+        );
+        assert_eq!(
+            fs::metadata(&marker_path)
+                .expect("marker permissions")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
     fn reconciliation_cancels_terminal_issue_and_cleans_workspace() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tracker_path = dir.path().join("issues.json");
@@ -3923,6 +4745,139 @@ done
         assert_eq!(report.tracker_errors, 1, "{}", report.summary());
         assert_eq!(report.terminal_failures, 1, "{}", report.summary());
         assert_eq!(report.pending_after_drain, 0, "{}", report.summary());
+    }
+
+    #[test]
+    fn successful_turn_refresh_retry_does_not_dispatch_the_agent_again() {
+        struct RefreshFailsOnceStore {
+            issue: TrackerIssue,
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        impl IssueStore for RefreshFailsOnceStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.clone()])
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(TrackerError::IoError {
+                        operation: "test refresh".to_string(),
+                        source: "simulated transient refresh failure".to_string(),
+                    });
+                }
+                Ok(Some(self.issue.clone()))
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let marker = dir.path().join("turn-started");
+        let script = write_script(
+            dir.path(),
+            "success.sh",
+            &success_script(&marker.display().to_string()),
+        );
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.initial_backoff_ms = 5;
+        config.scheduler.max_backoff_ms = 10;
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::new(RefreshFailsOnceStore {
+            issue: TrackerIssue::new("902", "APP-902", "Refresh recovery", "todo"),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+
+        let report = runtime
+            .run(RuntimeOptions {
+                once: true,
+                drain_timeout_seconds: 5,
+                ..RuntimeOptions::default()
+            })
+            .expect("run");
+
+        assert_eq!(report.dispatched, 1, "{}", report.summary());
+        assert_eq!(report.completed, 1, "{}", report.summary());
+        assert_eq!(report.tracker_errors, 1, "{}", report.summary());
+    }
+
+    #[test]
+    fn pending_completed_turn_refresh_recovers_after_restart_without_replaying_agent() {
+        struct RefreshAlwaysFailsStore {
+            issue: TrackerIssue,
+        }
+        impl IssueStore for RefreshAlwaysFailsStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.clone()])
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Err(TrackerError::IoError {
+                    operation: "test refresh".to_string(),
+                    source: "tracker unavailable".to_string(),
+                })
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Ok(())
+            }
+        }
+        struct RefreshSucceedsStore {
+            issue: TrackerIssue,
+        }
+        impl IssueStore for RefreshSucceedsStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.clone()])
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Ok(Some(self.issue.clone()))
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let marker = dir.path().join("turn-started");
+        let script = write_script(
+            dir.path(),
+            "success.sh",
+            &success_script(&marker.display().to_string()),
+        );
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.max_retries = 1;
+        config.scheduler.initial_backoff_ms = 5;
+        config.scheduler.max_backoff_ms = 10;
+        let issue = TrackerIssue::new("903", "APP-903", "Refresh recovery", "todo");
+        let mut runtime = test_runtime(config.clone()).expect("runtime");
+        runtime.tracker = Arc::new(RefreshAlwaysFailsStore {
+            issue: issue.clone(),
+        });
+
+        let first = runtime
+            .run(RuntimeOptions {
+                once: true,
+                drain_timeout_seconds: 5,
+                ..RuntimeOptions::default()
+            })
+            .expect("first run");
+        assert_eq!(first.dispatched, 1, "{}", first.summary());
+        assert_eq!(first.completed, 0, "{}", first.summary());
+        drop(runtime);
+
+        let mut recovered = test_runtime(config).expect("runtime after restart");
+        recovered.tracker = Arc::new(RefreshSucceedsStore { issue });
+        let second = recovered
+            .run(RuntimeOptions {
+                once: true,
+                drain_timeout_seconds: 5,
+                ..RuntimeOptions::default()
+            })
+            .expect("recovery run");
+
+        assert_eq!(second.dispatched, 0, "{}", second.summary());
+        assert_eq!(second.completed, 1, "{}", second.summary());
     }
     #[test]
     fn completed_state_update_failure_is_reported() {
@@ -4258,6 +5213,61 @@ done
     }
 
     #[test]
+    fn worker_lock_guard_keeps_scope_locked_after_runtime_state_store_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let workspace_root = config.workspace.root.clone();
+        let state_root = dir.path().join("runtime-state");
+        let store = RuntimeStateStore::open(&config, &workspace_root, Some(&state_root))
+            .expect("open state store");
+        let worker_guard = Arc::clone(&store._locks);
+        drop(store);
+
+        let while_worker_alive =
+            RuntimeStateStore::open(&config, &workspace_root, Some(&state_root));
+        assert!(matches!(
+            while_worker_alive,
+            Err(RuntimeError::AlreadyRunning { .. })
+        ));
+
+        drop(worker_guard);
+        RuntimeStateStore::open(&config, &workspace_root, Some(&state_root))
+            .expect("lock is released after worker guard drops");
+    }
+
+    #[test]
+    fn state_root_parent_symlink_alias_is_canonicalized_before_locking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let state_root = dir.path().join("state-parent").join("runtime-state");
+        fs::create_dir_all(state_root.parent().expect("state parent"))
+            .expect("state parent directory");
+        let alias = dir.path().join("state-parent-alias");
+        std::os::unix::fs::symlink(state_root.parent().expect("state parent"), &alias)
+            .expect("state parent symlink");
+
+        RuntimeStateStore::open_with_paths(
+            &config,
+            &config.workspace.root,
+            state_root,
+            vec![alias.join("runtime-state")],
+        )
+        .expect("canonical aliases must not duplicate lock acquisition");
+    }
+
+    #[test]
+    fn retry_delay_reaches_configured_cap_after_large_attempts() {
+        assert_eq!(retry_delay(1, 10_000, 12), Duration::from_millis(2048));
+        assert_eq!(retry_delay(1, 10_000, 15), Duration::from_millis(10_000));
+    }
+
+    #[test]
     fn github_tracker_scope_includes_normalized_host_and_repository() {
         let mut config = OrchestratorConfig::default();
         config.tracker.provider = "github-cli".to_string();
@@ -4270,6 +5280,20 @@ done
         assert_eq!(public_host, "github.com/exampleorg/project");
         assert_eq!(enterprise_host, "ghe.example.com/exampleorg/project");
         assert_ne!(public_host, enterprise_host);
+    }
+
+    #[test]
+    fn local_tracker_scope_trims_path_like_the_adapter() {
+        let mut config = OrchestratorConfig::default();
+        config.tracker.provider = "local".to_string();
+        config.tracker.path = Some(" /tmp/rejentt-issues.json ".to_string());
+
+        assert_eq!(
+            tracker_scope(&config, None).expect("trimmed local tracker scope"),
+            PathBuf::from("/tmp/rejentt-issues.json")
+                .display()
+                .to_string()
+        );
     }
 
     #[test]
@@ -4308,6 +5332,9 @@ done
                 state_update_pending: true,
                 state_update_attempts: 2,
                 state_update_exhausted: false,
+                refresh_pending: false,
+                continue_after_refresh: false,
+                continuation_pending: false,
             },
         );
         write_journal_at(
@@ -4331,6 +5358,9 @@ done
                 state_update_pending: false,
                 state_update_attempts: 0,
                 state_update_exhausted: false,
+                refresh_pending: false,
+                continue_after_refresh: false,
+                continuation_pending: false,
             },
         );
         write_journal_at(
@@ -4375,7 +5405,7 @@ done
     }
 
     #[test]
-    fn conflicting_current_and_legacy_journals_fail_closed_without_overwriting_either() {
+    fn current_journal_is_authoritative_when_legacy_mirrors_conflict() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tracker_path = dir.path().join("issues.json");
         write_issues(&tracker_path, &serde_json::json!([]));
@@ -4405,6 +5435,9 @@ done
             state_update_pending: true,
             state_update_attempts: 2,
             state_update_exhausted: false,
+            refresh_pending: false,
+            continue_after_refresh: false,
+            continuation_pending: false,
         };
         let mut conflicting_entry = first_entry.clone();
         conflicting_entry.state_update_attempts = 3;
@@ -4440,6 +5473,9 @@ done
             state_update_pending: true,
             state_update_attempts: 1,
             state_update_exhausted: false,
+            refresh_pending: false,
+            continue_after_refresh: false,
+            continuation_pending: false,
         };
         current_entries.insert("issue-1".to_string(), current_entry.clone());
         write_journal_at(
@@ -4451,14 +5487,8 @@ done
             },
         )
         .expect("write current journal");
-        let error = store
-            .load()
-            .expect_err("conflicting state must fail closed");
-
-        assert!(
-            matches!(error, RuntimeError::RuntimeState { ref source } if source.contains("conflicting completion entries")),
-            "{error}"
-        );
+        let loaded = store.load().expect("current journal is authoritative");
+        assert_eq!(loaded.entries["issue-1"].state_update_attempts, 1);
         for (path, attempts) in [(&first_path, 2), (&second_path, 3)] {
             let journal: CompletionJournal =
                 serde_json::from_slice(&fs::read(path).expect("read original journal"))
@@ -4472,7 +5502,7 @@ done
     }
 
     #[test]
-    fn existing_current_journal_merges_disjoint_legacy_entries() {
+    fn existing_current_journal_ignores_disjoint_legacy_entries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tracker_path = dir.path().join("issues.json");
         write_issues(&tracker_path, &serde_json::json!([]));
@@ -4505,6 +5535,9 @@ done
             state_update_pending: false,
             state_update_attempts: 0,
             state_update_exhausted: false,
+            refresh_pending: false,
+            continue_after_refresh: false,
+            continuation_pending: false,
         };
         let legacy_entry = CompletionEntry {
             identifier: "APP-2".to_string(),
@@ -4513,6 +5546,9 @@ done
             state_update_pending: true,
             state_update_attempts: 2,
             state_update_exhausted: false,
+            refresh_pending: false,
+            continue_after_refresh: false,
+            continuation_pending: false,
         };
         write_journal_at(
             &store.journal_path,
@@ -4533,19 +5569,18 @@ done
         )
         .expect("write legacy journal");
 
-        let merged = store.load().expect("merge current and legacy journals");
+        let loaded = store.load().expect("load current journal");
 
-        assert_eq!(merged.entries["issue-1"].identifier, "APP-1");
-        assert_eq!(merged.entries["issue-2"].identifier, "APP-2");
-        let persisted: CompletionJournal = serde_json::from_slice(
-            &fs::read(&store.journal_path).expect("read merged current journal"),
-        )
-        .expect("parse merged journal");
-        assert_eq!(persisted.entries.len(), 2);
+        assert_eq!(loaded.entries["issue-1"].identifier, "APP-1");
+        assert!(!loaded.entries.contains_key("issue-2"));
+        let persisted: CompletionJournal =
+            serde_json::from_slice(&fs::read(&store.journal_path).expect("read current journal"))
+                .expect("parse current journal");
+        assert_eq!(persisted.entries.len(), 1);
     }
 
     #[test]
-    fn legacy_github_journal_without_host_fails_closed() {
+    fn legacy_github_journal_without_host_is_ignored_when_current_exists() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tracker_path = dir.path().join("issues.json");
         write_issues(&tracker_path, &serde_json::json!([]));
@@ -4593,13 +5628,10 @@ done
             },
         )
         .expect("write current journal");
-        let error = store
+        let current = store
             .load()
-            .expect_err("unknown host must not import old scope");
-        assert!(
-            matches!(error, RuntimeError::RuntimeState { ref source } if source.contains("host-ambiguous")),
-            "{error}"
-        );
+            .expect("current host-specific journal remains authoritative");
+        assert!(current.entries.is_empty());
     }
 
     #[test]

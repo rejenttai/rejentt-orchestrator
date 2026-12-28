@@ -10,6 +10,7 @@ use crate::process::{self, ProcessSupervisor};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -582,6 +583,7 @@ impl LocalJsonIssueStore {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&tmp_path)
             .map_err(|e| TrackerError::IoError {
                 operation: "create local issue store temp file".to_string(),
@@ -1476,6 +1478,15 @@ mod adapter_tests {
         assert_eq!(updated.state, "in progress");
         assert_eq!(updated.title, "First");
         assert_eq!(updated.labels.len(), 2);
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("updated issue file metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "atomic replacement must retain a private mode"
+        );
         assert!(matches!(
             store.set_issue_state("missing", "done"),
             Err(TrackerError::InvalidId { .. })

@@ -9,8 +9,14 @@ A Rust-native autonomous agent orchestration service by RejenttAI. Initial goal:
 ```bash
 cargo build --release --locked
 ./target/release/rejentt-orchestrator --version
-./target/release/rejentt-orchestrator run --config rejentt.toml --once
+mkdir -p workspaces
+./target/release/rejentt-orchestrator run --config examples/rejentt.local.toml --once
 ```
+
+The checked-in local example points at an empty issue file, so this command
+checks configuration and startup without dispatching work. To run a task,
+replace `examples/issues.local.json` with an issue in the documented local
+tracker format and make sure Codex App Server is installed and authenticated.
 
 `rejentt-orchestrator run` wires tracker polling, reconciliation, bounded concurrency,
 per-issue workspaces, hooks, the Codex app-server JSON-RPC client, retries and

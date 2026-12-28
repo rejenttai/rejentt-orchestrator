@@ -180,7 +180,7 @@ struct StateUpdateRetry {
     completed_state: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CompletionEntry {
     identifier: String,
     workspace_key: String,
@@ -414,6 +414,8 @@ impl RuntimeStateStore {
                 }
             })?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut entries = BTreeMap::new();
+                let mut found_legacy = false;
                 for legacy in &self.legacy_journals {
                     let bytes = match fs::read(&legacy.path) {
                         Ok(bytes) => bytes,
@@ -435,7 +437,7 @@ impl RuntimeStateStore {
                             ),
                         });
                     }
-                    let mut journal =
+                    let journal =
                         serde_json::from_slice::<CompletionJournal>(&bytes).map_err(|error| {
                             RuntimeError::RuntimeState {
                                 source: format!(
@@ -452,7 +454,27 @@ impl RuntimeStateStore {
                             ),
                         });
                     }
-                    journal.identity = self.identity.clone();
+                    found_legacy = true;
+                    for (issue_id, entry) in journal.entries {
+                        if let Some(existing) = entries.get(&issue_id) {
+                            if existing != &entry {
+                                return Err(RuntimeError::RuntimeState {
+                                    source: format!(
+                                        "conflicting legacy completion entries for issue {issue_id}"
+                                    ),
+                                });
+                            }
+                        } else {
+                            entries.insert(issue_id, entry);
+                        }
+                    }
+                }
+                if found_legacy {
+                    let journal = CompletionJournal {
+                        version: 1,
+                        identity: self.identity.clone(),
+                        entries,
+                    };
                     self.save(&journal)?;
                     return Ok(journal);
                 }
@@ -3403,6 +3425,10 @@ done
         fs::create_dir_all(&old_root).expect("legacy state root");
         fs::set_permissions(&old_root, fs::Permissions::from_mode(0o700))
             .expect("secure legacy state root");
+        let other_old_root = dir.path().join("other-old-state");
+        fs::create_dir_all(&other_old_root).expect("second legacy state root");
+        fs::set_permissions(&other_old_root, fs::Permissions::from_mode(0o700))
+            .expect("secure second legacy state root");
 
         let provider = config.tracker.provider.trim().to_ascii_lowercase();
         let old_scope = legacy_tracker_scope(&config).expect("legacy scope");
@@ -3432,18 +3458,42 @@ done
             },
         )
         .expect("write old journal");
+        let other_legacy_path =
+            other_old_root.join(format!("runtime-{}.json", state_key(&legacy_identity)));
+        let mut other_entries = BTreeMap::new();
+        other_entries.insert(
+            "issue-2".to_string(),
+            CompletionEntry {
+                identifier: "APP-2".to_string(),
+                workspace_key: "APP-2-cafefeed".to_string(),
+                state_update_target: None,
+                state_update_pending: false,
+                state_update_attempts: 0,
+                state_update_exhausted: false,
+            },
+        );
+        write_journal_at(
+            &other_legacy_path,
+            &CompletionJournal {
+                version: 1,
+                identity: legacy_identity.clone(),
+                entries: other_entries,
+            },
+        )
+        .expect("write second old journal");
 
         let store = RuntimeStateStore::open_with_paths(
             &config,
             &workspace_root,
             new_root,
-            vec![old_root.clone()],
+            vec![old_root.clone(), other_old_root.clone()],
         )
         .expect("new state store");
         let migrated = store.load().expect("migrate journal");
 
         assert_eq!(migrated.identity, store.identity);
         assert_eq!(migrated.entries["issue-1"].identifier, "APP-1");
+        assert_eq!(migrated.entries["issue-2"].identifier, "APP-2");
         assert_eq!(
             migrated.entries["issue-1"].state_update_target.as_deref(),
             Some("done")
@@ -3454,6 +3504,91 @@ done
                 .expect("legacy journal remains readable");
         assert_eq!(old_mirror.identity, legacy_identity);
         assert_eq!(old_mirror.entries["issue-1"].state_update_attempts, 2);
+        assert_eq!(old_mirror.entries["issue-2"].identifier, "APP-2");
+        let other_mirror: CompletionJournal = serde_json::from_slice(
+            &fs::read(&other_legacy_path).expect("read second compatibility journal"),
+        )
+        .expect("second legacy journal remains readable");
+        assert_eq!(other_mirror.entries["issue-1"].identifier, "APP-1");
+        assert_eq!(other_mirror.entries["issue-2"].identifier, "APP-2");
+    }
+
+    #[test]
+    fn conflicting_legacy_journals_fail_closed_without_overwriting_either() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let workspace_root = dir.path().join("workspaces");
+        fs::create_dir_all(&workspace_root).expect("workspace root");
+        let first_root = dir.path().join("first-old-state");
+        let second_root = dir.path().join("second-old-state");
+        for root in [&first_root, &second_root] {
+            fs::create_dir_all(root).expect("legacy state root");
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700))
+                .expect("secure legacy state root");
+        }
+        let provider = config.tracker.provider.trim().to_ascii_lowercase();
+        let old_scope = legacy_tracker_scope(&config).expect("legacy scope");
+        let identity = format!(
+            "version=1\nprovider={provider}\ntracker={old_scope}\nworkspace={}",
+            workspace_root.display()
+        );
+        let first_path = first_root.join(format!("runtime-{}.json", state_key(&identity)));
+        let second_path = second_root.join(format!("runtime-{}.json", state_key(&identity)));
+        let first_entry = CompletionEntry {
+            identifier: "APP-1".to_string(),
+            workspace_key: "APP-1-deadbeef".to_string(),
+            state_update_target: Some("done".to_string()),
+            state_update_pending: true,
+            state_update_attempts: 2,
+            state_update_exhausted: false,
+        };
+        let mut conflicting_entry = first_entry.clone();
+        conflicting_entry.state_update_attempts = 3;
+        for (path, entry) in [
+            (&first_path, first_entry),
+            (&second_path, conflicting_entry),
+        ] {
+            let mut entries = BTreeMap::new();
+            entries.insert("issue-1".to_string(), entry);
+            write_journal_at(
+                path,
+                &CompletionJournal {
+                    version: 1,
+                    identity: identity.clone(),
+                    entries,
+                },
+            )
+            .expect("write old journal");
+        }
+
+        let store = RuntimeStateStore::open_with_paths(
+            &config,
+            &workspace_root,
+            dir.path().join("new-state"),
+            vec![first_root, second_root],
+        )
+        .expect("new state store");
+        let error = store
+            .load()
+            .expect_err("conflicting state must fail closed");
+
+        assert!(
+            matches!(error, RuntimeError::RuntimeState { ref source } if source.contains("conflicting legacy completion entries")),
+            "{error}"
+        );
+        for (path, attempts) in [(&first_path, 2), (&second_path, 3)] {
+            let journal: CompletionJournal =
+                serde_json::from_slice(&fs::read(path).expect("read original journal"))
+                    .expect("original journal remains valid");
+            assert_eq!(journal.entries["issue-1"].state_update_attempts, attempts);
+        }
+        assert!(
+            !store.journal_path.exists(),
+            "conflict must not write new journal"
+        );
     }
 
     #[test]

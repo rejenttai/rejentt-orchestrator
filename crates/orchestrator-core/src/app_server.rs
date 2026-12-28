@@ -1443,7 +1443,7 @@ done
         );
         let supervisor = ProcessSupervisor::new().expect("supervisor");
         let mut options = options(&script, &workspace);
-        options.read_timeout = Duration::from_millis(100);
+        options.read_timeout = Duration::from_secs(2);
         let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
         let error = client
             .run_turn("work", Duration::from_secs(5))

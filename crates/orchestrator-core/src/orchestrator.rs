@@ -1686,7 +1686,7 @@ impl OrchestratorRuntime {
                 state.exhausted.insert(event.issue_id.clone());
                 return Err(RuntimeError::RuntimeState {
                     source: format!(
-                        "process cleanup failed for issue {}: {error}",
+                        "worker cleanup failed for issue {}: {error}",
                         task.identifier
                     ),
                 });

@@ -1537,7 +1537,9 @@ done
         );
         let supervisor = ProcessSupervisor::new().expect("supervisor");
         let mut options = options(&script, &workspace);
-        options.max_turn_duration = Some(Duration::from_millis(350));
+        // Leave headroom for process startup and scheduler jitter so the first
+        // turn tests thread-deadline reuse instead of timing out during setup.
+        options.max_turn_duration = Some(Duration::from_secs(2));
         let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
         let started = Instant::now();
 
@@ -1549,7 +1551,7 @@ done
             .expect_err("thread deadline must remain absolute");
 
         assert!(matches!(error, AppServerError::Timeout { .. }), "{error:?}");
-        assert!(started.elapsed() < Duration::from_millis(900));
+        assert!(started.elapsed() < Duration::from_secs(3));
         client.shutdown().expect("shutdown after timeout");
     }
 

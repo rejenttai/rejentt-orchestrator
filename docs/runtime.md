@@ -128,7 +128,7 @@ filters are rejected during configuration validation.
    workspace and are logged.
 5. **Agent** runs the configured command in the workspace with a sanitized
    environment, its own process group, bounded stdout line size (4 MiB),
-   startup, RPC read, turn idle and absolute thread deadlines, and no
+   startup, RPC read, turn idle and absolute App Server thread deadlines, and no
    auto-approval. A worker runs up to `agent.max_turns` (default 20) turns on
    one App Server thread, refreshing the tracker after every normal turn and
    using continuation guidance after the first prompt. If the limit is reached
@@ -137,14 +137,18 @@ filters are rejected during configuration validation.
    caps a worker at one turn. The turn idle timeout is reset by every valid App
    Server output. The absolute thread cap defaults to
    `scheduler.default_timeout_seconds` (300s); an explicit
-   `agent.max_turn_duration_seconds` overrides it. This safety cap is a
-   documented but unaccepted deviation from the pinned reference until the
-   conformance gate reviews it. Command/file approval requests
+   `agent.max_turn_duration_seconds` overrides it. The absolute deadline is
+   shared across turns and applies to App Server activity; post-turn tracker
+   refresh and process teardown are outside the cap and may extend worker
+   lifetime. GitHub CLI commands use their separate 30-second command timeout.
+   The safety cap remains a documented but unaccepted deviation from the
+   pinned reference until the conformance gate reviews it. Command/file approval
+   requests
    are declined; user input and MCP elicitation requests are answered without
    granting access; unsupported server requests receive a JSON-RPC method error.
    The client speaks `initialize`/`initialized`, `thread/start`, `turn/start`
    and waits for each matching `turn/completed` before starting the next turn
-   on the same thread. The absolute thread deadline is shared across turns.
+   on the same thread.
 6. **Retries**: a failed attempt is retried after
    `min(initial_backoff_ms * 2^(attempt-1), max_backoff_ms)`. The product cap
    `scheduler.max_retries` is an explicit extension relative to the pinned

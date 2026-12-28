@@ -131,7 +131,8 @@ pub struct SchedulerConfig {
     /// Maximum number of concurrent tasks (bounded, >= 1).
     #[serde(default = "default_max_concurrent_tasks")]
     pub max_concurrent_tasks: usize,
-    /// Absolute maximum duration of a task turn in seconds.
+    /// Fallback absolute App Server thread activity deadline in seconds.
+    /// Post-turn tracker refresh and teardown are outside this deadline.
     #[serde(default = "default_timeout_seconds")]
     pub default_timeout_seconds: u64,
     /// Poll interval in milliseconds between tracker scans.
@@ -235,7 +236,8 @@ pub struct AgentConfig {
     /// Maximum coding-agent turns allowed within one worker session.
     #[serde(default = "default_max_turns")]
     pub max_turns: u32,
-    /// Maximum total duration of one live agent thread, when configured.
+    /// Absolute App Server thread activity deadline override. Post-turn tracker
+    /// refresh and teardown are outside this deadline.
     #[serde(default)]
     pub max_turn_duration_seconds: Option<u64>,
     /// Prompt template with `{{issue.identifier}}`, `{{issue.title}}`,

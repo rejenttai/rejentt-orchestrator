@@ -199,8 +199,9 @@ pub struct TrackerConfig {
     #[serde(default)]
     pub required_labels: Vec<String>,
     /// Optional state written back to the tracker after a successful agent
-    /// turn. When absent, the orchestrator schedules an active-state
-    /// continuation check instead, leaving state transitions to the agent.
+    /// turn. When absent, the issue is suppressed from redispatch for the
+    /// current runtime process after one successful turn. The tracker may
+    /// dispatch it again after a process restart if it remains active.
     #[serde(default)]
     pub completed_state: Option<String>,
 }

@@ -20,7 +20,8 @@ atomic inventory:
   deadline differential cases.
 - The durable completion journal, legacy-state migration/mirroring and
   cross-configuration state locks extend the pinned reference's restart model.
-  They are Product recovery extensions and have not been compared for parity.
+  The core journal is included to satisfy Product crash-recovery scope; the
+  extension has not been compared for parity.
 - Workspace containment checks use pathnames rather than directory handles.
   They have a documented TOCTOU risk if an untrusted process can replace the
   root, an ancestor or a workspace leaf; the required deployment isolation has

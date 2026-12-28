@@ -127,7 +127,7 @@ filters are rejected during configuration validation.
    workspace, running `before_remove` first; a failed removal hook preserves the
    workspace and fails cleanup. This fail-closed behavior differs from the
    pinned reference's ignored-hook-error behavior and remains unaccepted for
-   parity pending the F1 review gate.
+   parity pending the atomic inventory and differential gate.
 5. **Agent** runs the configured command in the workspace with a sanitized
    environment, its own process group, bounded stdout line size (4 MiB),
    startup, RPC read, turn idle and absolute App Server thread deadlines, and no

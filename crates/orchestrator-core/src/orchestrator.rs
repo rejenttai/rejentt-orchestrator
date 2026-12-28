@@ -3971,6 +3971,9 @@ done
                 }
             ]),
         );
+        // Keep the mock server blocked on the protocol pipe. Shutdown closes
+        // stdin and lets this fixture exit cleanly; forceful process-group
+        // termination is covered by the dedicated process and timeout tests.
         let script = write_script(
             dir.path(),
             "slow.sh",
@@ -3987,7 +3990,6 @@ while IFS= read -r line; do
     *'"method":"turn/start"'*)
       printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"turn-1"}}}}}}'
       printf '%s\n' started > "{}"
-      sleep 30
       ;;
   esac
 done

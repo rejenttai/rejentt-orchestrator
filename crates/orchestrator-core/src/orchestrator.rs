@@ -1888,6 +1888,19 @@ fn begin_drain(state: &mut RunState) {
     state.state_update_retries.clear();
 }
 
+fn app_server_start_failure(error: AppServerError, cancel_requested: bool) -> WorkerOutcome {
+    match error {
+        AppServerError::CleanupFailed { source } => WorkerOutcome::CleanupFailed {
+            error: format!("agent startup cleanup failed: {source}"),
+        },
+        AppServerError::Cancelled => WorkerOutcome::Cancelled,
+        _ if cancel_requested => WorkerOutcome::Cancelled,
+        error => WorkerOutcome::Failed {
+            error: format!("agent start failed: {error}"),
+        },
+    }
+}
+
 fn execute_issue(context: WorkerContext) -> WorkerOutcome {
     if context.cancel.load(Ordering::SeqCst) {
         return WorkerOutcome::Cancelled;
@@ -1954,16 +1967,20 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
                     || context.cancel.load(Ordering::SeqCst)
                 {
                     if let Err(cleanup) = context.workspace.remove_named(key) {
-                        eprintln!(
-                            "[rejentt] failed to clean up cancelled workspace after hook: {cleanup}"
-                        );
+                        return WorkerOutcome::CleanupFailed {
+                            error: format!(
+                                "workspace cleanup after cancelled hook failed: {cleanup}"
+                            ),
+                        };
                     }
                     return WorkerOutcome::Cancelled;
                 }
                 if let Err(cleanup) = context.workspace.remove_named(key) {
-                    eprintln!(
-                        "[rejentt] failed to clean up workspace after after_create failure: {cleanup}"
-                    );
+                    return WorkerOutcome::CleanupFailed {
+                        error: format!(
+                            "workspace cleanup after after_create failure failed: {cleanup}"
+                        ),
+                    };
                 }
                 return WorkerOutcome::Failed {
                     error: format!("after_create hook failed: {error}"),
@@ -1973,7 +1990,9 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
     }
     if context.cancel.load(Ordering::SeqCst) {
         if created && let Err(error) = context.workspace.remove_named(key) {
-            eprintln!("[rejentt] failed to clean up cancelled workspace: {error}");
+            return WorkerOutcome::CleanupFailed {
+                error: format!("workspace cleanup after cancellation failed: {error}"),
+            };
         }
         return WorkerOutcome::Cancelled;
     }
@@ -2002,12 +2021,7 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
     ) {
         Ok(client) => client,
         Err(error) => {
-            if matches!(error, AppServerError::Cancelled) || context.cancel.load(Ordering::SeqCst) {
-                return WorkerOutcome::Cancelled;
-            }
-            return WorkerOutcome::Failed {
-                error: format!("agent start failed: {error}"),
-            };
+            return app_server_start_failure(error, context.cancel.load(Ordering::SeqCst));
         }
     };
     let turn_timeout = Duration::from_secs(context.config.agent.turn_timeout_seconds);
@@ -2114,19 +2128,19 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
             };
             return WorkerOutcome::CleanupFailed { error };
         }
-        if was_cancelled || context.cancel.load(Ordering::SeqCst) {
-            return match shutdown_result {
-                Ok(()) => WorkerOutcome::Cancelled,
-                Err(cleanup) => WorkerOutcome::CleanupFailed {
-                    error: format!("agent cancelled but cleanup failed: {cleanup}"),
-                },
-            };
-        }
-        return WorkerOutcome::Failed {
-            error: match shutdown_result {
-                Ok(()) => error,
-                Err(cleanup) => format!("{error}; agent cleanup failed: {cleanup}"),
+        return match shutdown_result {
+            Err(cleanup) => WorkerOutcome::CleanupFailed {
+                error: format!("{error}; agent cleanup failed: {cleanup}"),
             },
+            Ok(()) if was_cancelled || context.cancel.load(Ordering::SeqCst) => {
+                WorkerOutcome::Cancelled
+            }
+            Ok(()) => WorkerOutcome::Failed { error },
+        };
+    }
+    if let Err(error) = shutdown_result {
+        return WorkerOutcome::CleanupFailed {
+            error: format!("agent cleanup failed after completed turn: {error}"),
         };
     }
     let Some(last_turn) = last_turn else {
@@ -2134,18 +2148,13 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
             error: "agent session ended without a completed turn".to_string(),
         };
     };
-    match shutdown_result {
-        Ok(()) => WorkerOutcome::Succeeded {
-            thread_id: last_turn.thread_id,
-            turn_id: last_turn.turn_id,
-            continue_after_exit,
-            journal_completion,
-            update_completed_state,
-            cleanup_workspace,
-        },
-        Err(error) => WorkerOutcome::Failed {
-            error: format!("agent cleanup failed after completed turn: {error}"),
-        },
+    WorkerOutcome::Succeeded {
+        thread_id: last_turn.thread_id,
+        turn_id: last_turn.turn_id,
+        continue_after_exit,
+        journal_completion,
+        update_completed_state,
+        cleanup_workspace,
     }
 }
 
@@ -3625,6 +3634,26 @@ done
             ))
         );
     }
+
+    #[test]
+    fn app_server_start_cleanup_failure_wins_over_cancellation() {
+        let outcome = app_server_start_failure(
+            AppServerError::CleanupFailed {
+                source: "injected startup cleanup failure".to_string(),
+            },
+            true,
+        );
+
+        assert!(
+            matches!(outcome, WorkerOutcome::CleanupFailed { error } if error.contains("injected startup cleanup failure")),
+            "cleanup failure must not be reduced to cancellation"
+        );
+        assert!(matches!(
+            app_server_start_failure(AppServerError::Cancelled, true),
+            WorkerOutcome::Cancelled
+        ));
+    }
+
     #[test]
     fn from_config_rejects_disabled_invalid_and_non_isolated_configuration() {
         let dir = tempfile::tempdir().expect("tempdir");

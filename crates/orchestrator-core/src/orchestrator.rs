@@ -69,6 +69,11 @@ pub enum RuntimeError {
         /// Human-readable cause.
         source: String,
     },
+    /// Worker process or workspace cleanup failed.
+    WorkerCleanupFailed {
+        /// Human-readable cause.
+        source: String,
+    },
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -91,6 +96,9 @@ impl std::fmt::Display for RuntimeError {
                 write!(f, "another runtime already owns {scope}")
             }
             RuntimeError::RuntimeState { source } => write!(f, "runtime state error: {source}"),
+            RuntimeError::WorkerCleanupFailed { source } => {
+                write!(f, "worker cleanup failed: {source}")
+            }
         }
     }
 }
@@ -1684,11 +1692,8 @@ impl OrchestratorRuntime {
                 state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
                 state.report.terminal_failures = state.report.terminal_failures.saturating_add(1);
                 state.exhausted.insert(event.issue_id.clone());
-                return Err(RuntimeError::RuntimeState {
-                    source: format!(
-                        "worker cleanup failed for issue {}: {error}",
-                        task.identifier
-                    ),
+                return Err(RuntimeError::WorkerCleanupFailed {
+                    source: format!("issue {}: {error}", task.identifier),
                 });
             }
             WorkerOutcome::Failed { error } => {
@@ -3384,7 +3389,7 @@ esac
             started.elapsed()
         );
         assert!(
-            matches!(error, RuntimeError::RuntimeState { ref source } if source.contains("injected cleanup failure")),
+            matches!(error, RuntimeError::WorkerCleanupFailed { ref source } if source.contains("injected cleanup failure")),
             "{error}"
         );
     }

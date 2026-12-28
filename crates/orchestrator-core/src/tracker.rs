@@ -814,11 +814,19 @@ impl GitHubCliIssueStore {
         })?;
         let pid = child.id();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
         let stdout_cancel = Arc::clone(&cancelled);
+        let stdout_finished = Arc::clone(&finished);
         let stdout_thread = match thread::Builder::new()
             .name("rejentt-gh-stdout".to_string())
-            .spawn(move || capture_gh_output(stdout_reader, stdout_cancel, MAX_GH_STDOUT_BYTES))
-        {
+            .spawn(move || {
+                capture_gh_output(
+                    stdout_reader,
+                    stdout_cancel,
+                    stdout_finished,
+                    MAX_GH_STDOUT_BYTES,
+                )
+            }) {
             Ok(thread) => thread,
             Err(error) => {
                 let _ = process::terminate_child_process_for_workspace(
@@ -833,10 +841,17 @@ impl GitHubCliIssueStore {
             }
         };
         let stderr_cancel = Arc::clone(&cancelled);
+        let stderr_finished = Arc::clone(&finished);
         let stderr_thread = match thread::Builder::new()
             .name("rejentt-gh-stderr".to_string())
-            .spawn(move || capture_gh_output(stderr_reader, stderr_cancel, MAX_GH_STDERR_BYTES))
-        {
+            .spawn(move || {
+                capture_gh_output(
+                    stderr_reader,
+                    stderr_cancel,
+                    stderr_finished,
+                    MAX_GH_STDERR_BYTES,
+                )
+            }) {
             Ok(thread) => thread,
             Err(error) => {
                 cancelled.store(true, Ordering::SeqCst);
@@ -872,7 +887,16 @@ impl GitHubCliIssueStore {
         }
         let termination =
             process::terminate_child_process_for_workspace(child, &supervisor.reaper(), None);
-        cancelled.store(true, Ordering::SeqCst);
+        if timed_out || wait_error.is_some() || termination.cleanup_error.is_some() {
+            cancelled.store(true, Ordering::SeqCst);
+        } else {
+            // The leader may have exited before the reader threads were
+            // scheduled. Drain all bytes already written before allowing the
+            // nonblocking collectors to stop. A process that escaped the
+            // group cannot hold shutdown open because WouldBlock ends a
+            // finished capture.
+            finished.store(true, Ordering::SeqCst);
+        }
         let stdout = stdout_thread.join().map_err(|_| TrackerError::IoError {
             operation: "collect gh stdout".to_string(),
             source: "output reader panicked".to_string(),
@@ -1112,6 +1136,7 @@ struct GhOutputCapture {
 fn capture_gh_output(
     mut stream: UnixStream,
     cancelled: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
     limit: usize,
 ) -> GhOutputCapture {
     let mut capture = GhOutputCapture {
@@ -1135,6 +1160,9 @@ fn capture_gh_output(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if finished.load(Ordering::SeqCst) {
+                    break;
+                }
                 thread::sleep(Duration::from_millis(10));
             }
             Err(error) => {

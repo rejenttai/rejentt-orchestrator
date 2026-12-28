@@ -518,7 +518,7 @@ impl OrchestratorRuntime {
 
         for (issue_id, task) in state.running.iter_mut() {
             let should_cancel = match by_id.get(issue_id) {
-                Some(issue) => !self.is_active(issue),
+                Some(issue) => !self.is_active(issue) || !self.is_routable(issue),
                 None => true,
             };
             if should_cancel && task.cancel_reason == CancelReason::None {
@@ -1683,6 +1683,53 @@ done
         assert_eq!(report.dispatched, 0, "{}", report.summary());
         assert_eq!(report.completed, 0, "{}", report.summary());
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn newly_blocked_running_issue_is_cancelled_during_reconciliation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([{
+                "id": "152",
+                "identifier": "APP-52",
+                "title": "Became blocked while running",
+                "state": "todo",
+                "blocked_by": ["151"]
+            }]),
+        );
+        let config = base_config(dir.path(), &tracker_path, Path::new("unused"));
+        let mut runtime = OrchestratorRuntime::from_config(config.clone()).expect("runtime");
+        let mut state = RunState::new(&config);
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.running.insert(
+            "152".to_string(),
+            RunningTask {
+                slot_id: 0,
+                task_id: TaskId::new(1),
+                cancel: Arc::clone(&cancel),
+                cancel_reason: CancelReason::None,
+                identifier: "APP-52".to_string(),
+                workspace_key: "APP-52".to_string(),
+                activity: Arc::new(Mutex::new(Instant::now())),
+                handle: None,
+            },
+        );
+        let (tx, _rx) = mpsc::channel();
+
+        runtime
+            .poll_cycle(&tx, &mut state)
+            .expect("reconcile changed issue eligibility");
+
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "a running issue with a newly discovered open blocker must stop"
+        );
+        assert_eq!(
+            state.running["152"].cancel_reason,
+            CancelReason::Reconciliation
+        );
     }
 
     #[test]

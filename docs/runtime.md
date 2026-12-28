@@ -124,8 +124,10 @@ filters are rejected during configuration validation.
    the next attempt removes the incomplete workspace before creating a fresh one.
    When a worker finishes its bounded turns with
    `completed_state` configured, it updates the tracker and removes the
-   workspace, running `before_remove` first; hook failures preserve the
-   workspace and are logged.
+   workspace, running `before_remove` first; a failed removal hook preserves the
+   workspace and fails cleanup. This fail-closed behavior differs from the
+   pinned reference's ignored-hook-error behavior and remains unaccepted for
+   parity pending the F1 review gate.
 5. **Agent** runs the configured command in the workspace with a sanitized
    environment, its own process group, bounded stdout line size (4 MiB),
    startup, RPC read, turn idle and absolute App Server thread deadlines, and no
@@ -156,10 +158,12 @@ filters are rejected during configuration validation.
    that active interval and reported as a terminal failure. When a worker
    reaches its turn limit and `completed_state` is configured, the runtime
    records the completion in a durable, atomic journal before updating the
-   tracker. It retries the persisted state target after failure and does not
-   rerun the agent prompt once that journal commit exists. A crash after the
-   App Server reports success but before the journal commit can still cause
-   at-least-once execution. Without `completed_state`, active eligible issues
+   tracker. A failed post-turn tracker read is also journaled; retries resume
+   that tracker read without starting another agent session. It retries the
+   persisted state target after failure and does not rerun the agent prompt once
+   that journal commit exists. A crash after the App Server reports success but
+   before the journal commit can still cause at-least-once execution. Without
+   `completed_state`, active eligible issues
    receive a one-second continuation retry; the runtime does not journal them
    as completed. `--once` journals one successful turn to preserve its bounded
    one-shot behavior. Temporary ineligibility does not create a completion

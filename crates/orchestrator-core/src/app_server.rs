@@ -308,47 +308,9 @@ impl AppServerClient {
                 source: format!("process observation unavailable: {error}"),
             });
         }
-        let resolved = resolve_executable(&options.executable)?;
-        let host_cwd = std::env::current_dir().map_err(|error| AppServerError::StartError {
-            source: format!("host cwd unavailable: {error}"),
-        })?;
-        let executable = if resolved.is_absolute() {
-            resolved
-        } else {
-            host_cwd.join(resolved)
-        };
-        let (stdout, child_stdout) =
-            UnixStream::pair().map_err(|error| AppServerError::StartError {
-                source: format!("failed to create stdout transport: {error}"),
-            })?;
-        stdout
-            .set_nonblocking(true)
-            .map_err(|error| AppServerError::StartError {
-                source: format!("failed to make stdout transport interruptible: {error}"),
-            })?;
-        let mut command = Command::new(&executable);
-        let (stdin, child_stdin) =
-            UnixStream::pair().map_err(|error| AppServerError::StartError {
-                source: format!("failed to create stdin transport: {error}"),
-            })?;
-        stdin
-            .set_nonblocking(true)
-            .map_err(|error| AppServerError::StartError {
-                source: format!("failed to make stdin transport interruptible: {error}"),
-            })?;
-        command
-            .args(&options.args)
-            .current_dir(&canonical)
-            .stdin(Stdio::from(OwnedFd::from(child_stdin)))
-            .stdout(Stdio::from(OwnedFd::from(child_stdout)))
-            .stderr(Stdio::null());
-        start_process_group(&mut command);
-        apply_sanitized_env(&mut command);
-        let child = command
-            .spawn()
-            .map_err(|error| AppServerError::StartError {
-                source: format!("failed to launch {}: {error}", executable.display()),
-            })?;
+        let executables = resolve_executables(&options.executable)?;
+        let (child, stdin, stdout) =
+            spawn_app_server_with_candidates(&executables, &options.args, &canonical)?;
         let (tx, rx) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
         let cancelled = Arc::new(AtomicBool::new(false));
         let reader_cancelled = Arc::clone(&cancelled);
@@ -1026,32 +988,33 @@ impl Drop for AppServerClient {
     }
 }
 
-fn resolve_executable(executable: &str) -> Result<PathBuf, AppServerError> {
+fn resolve_executables(executable: &str) -> Result<Vec<PathBuf>, AppServerError> {
     let host_cwd = std::env::current_dir().map_err(|error| AppServerError::StartError {
         source: format!("host cwd unavailable: {error}"),
     })?;
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    resolve_executable_from(executable, &host_cwd, &path_var)
+    resolve_executables_from(executable, &host_cwd, &path_var)
 }
 
-fn resolve_executable_from(
+fn resolve_executables_from(
     executable: &str,
     host_cwd: &Path,
     path_var: &std::ffi::OsStr,
-) -> Result<PathBuf, AppServerError> {
+) -> Result<Vec<PathBuf>, AppServerError> {
     let path = Path::new(executable);
     if path.is_absolute() {
-        return Ok(path.to_path_buf());
+        return Ok(vec![path.to_path_buf()]);
     }
     if executable.contains('/') {
         let candidate = host_cwd.join(path);
         return match std::fs::metadata(&candidate) {
-            Ok(_) => Ok(candidate),
+            Ok(_) => Ok(vec![candidate]),
             Err(error) => Err(AppServerError::StartError {
                 source: format!("agent executable {}: {error}", candidate.display()),
             }),
         };
     }
+    let mut candidates = Vec::new();
     for entry in std::env::split_paths(path_var) {
         let base = if entry.as_os_str().is_empty() {
             host_cwd.to_path_buf()
@@ -1065,11 +1028,58 @@ fn resolve_executable_from(
             .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
             .unwrap_or(false)
         {
-            return Ok(candidate);
+            candidates.push(candidate);
         }
+    }
+    if !candidates.is_empty() {
+        return Ok(candidates);
     }
     Err(AppServerError::StartError {
         source: format!("agent executable not found: {executable}"),
+    })
+}
+
+fn spawn_app_server_with_candidates(
+    executables: &[PathBuf],
+    args: &[String],
+    workspace: &Path,
+) -> Result<(Child, UnixStream, UnixStream), AppServerError> {
+    let mut failures = Vec::new();
+    for executable in executables {
+        let (stdout, child_stdout) =
+            UnixStream::pair().map_err(|error| AppServerError::StartError {
+                source: format!("failed to create stdout transport: {error}"),
+            })?;
+        stdout
+            .set_nonblocking(true)
+            .map_err(|error| AppServerError::StartError {
+                source: format!("failed to make stdout transport interruptible: {error}"),
+            })?;
+        let (stdin, child_stdin) =
+            UnixStream::pair().map_err(|error| AppServerError::StartError {
+                source: format!("failed to create stdin transport: {error}"),
+            })?;
+        stdin
+            .set_nonblocking(true)
+            .map_err(|error| AppServerError::StartError {
+                source: format!("failed to make stdin transport interruptible: {error}"),
+            })?;
+        let mut command = Command::new(executable);
+        command
+            .args(args)
+            .current_dir(workspace)
+            .stdin(Stdio::from(OwnedFd::from(child_stdin)))
+            .stdout(Stdio::from(OwnedFd::from(child_stdout)))
+            .stderr(Stdio::null());
+        start_process_group(&mut command);
+        apply_sanitized_env(&mut command);
+        match command.spawn() {
+            Ok(child) => return Ok((child, stdin, stdout)),
+            Err(error) => failures.push(format!("{}: {error}", executable.display())),
+        }
+    }
+    Err(AppServerError::StartError {
+        source: format!("failed to launch agent; {}", failures.join("; ")),
     })
 }
 
@@ -1398,10 +1408,30 @@ mod tests {
         let usable = write_script(&second, "codex", "#!/bin/sh\nexit 0\n");
         let path = std::env::join_paths([&first, &second]).expect("PATH value");
 
-        let resolved = resolve_executable_from("codex", dir.path(), &path)
-            .expect("find executable PATH candidate");
+        let resolved = resolve_executables_from("codex", dir.path(), &path)
+            .expect("find executable PATH candidates");
 
-        assert_eq!(resolved, usable);
+        assert_eq!(resolved, vec![usable]);
+    }
+
+    #[test]
+    fn executable_launch_falls_back_to_later_path_candidate() {
+        let (dir, _) = temp_workspace();
+        let first = dir.path().join("first-bin");
+        let second = dir.path().join("second-bin");
+        fs::create_dir_all(&first).expect("first PATH directory");
+        fs::create_dir_all(&second).expect("second PATH directory");
+        let broken = write_script(&first, "codex", "#!/missing/test-interpreter\nexit 1\n");
+        let usable = write_script(&second, "codex", "#!/bin/sh\nexit 0\n");
+        let candidates = vec![broken, usable];
+
+        let (mut child, stdin, stdout) =
+            spawn_app_server_with_candidates(&candidates, &[], dir.path())
+                .expect("later executable candidate should launch");
+        drop(stdin);
+        drop(stdout);
+
+        assert!(child.wait().expect("wait for executable").success());
     }
 
     const SUCCESS_SCRIPT: &str = r#"#!/bin/sh

@@ -123,11 +123,16 @@ filters are rejected during configuration validation.
    `min(initial_backoff_ms * 2^(attempt-1), max_backoff_ms)`. The product cap
    `scheduler.max_retries` is an explicit extension relative to the pinned
    reference; when failures exceed the cap the issue is marked exhausted for
-   that active interval and reported as a terminal failure. Successful turns
-   with no `completed_state` schedule a 1-second active-state continuation check
-   in continuous mode (suppressed by `--once`). This is intentionally different
-   from Symphony's refillable retry semantics and must be accounted for in
-   parity comparison.
+   that active interval and reported as a terminal failure. A successful turn
+   is dispatched once per runtime process. If `completed_state` is configured,
+   the runtime updates the tracker and retries only that state update on
+   failure; it does not rerun the agent prompt. Without `completed_state`, the
+   tracker issue remains active but is suppressed from further dispatch for
+   this process lifetime. Restarting the process can dispatch it again. This
+   avoids repeating a successful prompt in a new App Server session, but does
+   not implement Symphony's same-thread continuation behavior. Treat this as
+   an unaccepted parity deviation until the conformance gate proves or replaces
+   it; no parity claim is made.
 7. **Cancellation and drain**: reconciliation, stall timeout, `--max-cycles`,
    `--once` completion, and the optional shutdown flag set cancellation on
    workers. Workers are joined as their events are handled. At drain deadline,

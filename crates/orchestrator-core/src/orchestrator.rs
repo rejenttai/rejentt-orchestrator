@@ -1536,8 +1536,10 @@ impl OrchestratorRuntime {
                 }
                 if task.cancel_reason != CancelReason::None {
                     self.cancel_task(&event.issue_id, &task, state)?;
-                    if cleanup_workspace {
-                        state.cleanup_attempted.insert(event.issue_id.clone());
+                    if cleanup_workspace
+                        && task.cancel_reason != CancelReason::IssueRemoved
+                        && state.cleanup_attempted.insert(event.issue_id.clone())
+                    {
                         self.cleanup_workspace(&task.workspace_key, &task.identifier);
                     }
                     return Ok(());
@@ -2112,11 +2114,10 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
             };
             return WorkerOutcome::CleanupFailed { error };
         }
-        if (was_cancelled || context.cancel.load(Ordering::SeqCst)) && !cancellation_cleanup_failed
-        {
+        if was_cancelled || context.cancel.load(Ordering::SeqCst) {
             return match shutdown_result {
                 Ok(()) => WorkerOutcome::Cancelled,
-                Err(cleanup) => WorkerOutcome::Failed {
+                Err(cleanup) => WorkerOutcome::CleanupFailed {
                     error: format!("agent cancelled but cleanup failed: {cleanup}"),
                 },
             };
@@ -2624,6 +2625,112 @@ done
                 .count(),
             0,
             "workspace for an issue removed during refresh must be removed"
+        );
+    }
+
+    #[test]
+    fn issue_removed_cleanup_hook_runs_once_when_refresh_finishes_with_none() {
+        struct RemovedReturningNoneStore {
+            issue: TrackerIssue,
+            list_calls: std::sync::atomic::AtomicUsize,
+            refresh_marker: PathBuf,
+            cancel_marker: PathBuf,
+        }
+        impl IssueStore for RemovedReturningNoneStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                if self.list_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(vec![self.issue.clone()])
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !self.refresh_marker.exists() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(Vec::new())
+                }
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Ok(None)
+            }
+            fn get_issue_cancellable(
+                &self,
+                _id: &str,
+                cancel: &AtomicBool,
+            ) -> Result<Option<TrackerIssue>, TrackerError> {
+                fs::write(&self.refresh_marker, b"started").expect("write refresh marker");
+                while !cancel.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                fs::write(&self.cancel_marker, b"cancelled").expect("write cancel marker");
+                Ok(None)
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                panic!("a removed issue must not receive a state update")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let turn_marker = dir.path().join("turn-started");
+        let refresh_marker = dir.path().join("refresh-started");
+        let cancel_marker = dir.path().join("refresh-cancelled");
+        let hook_marker = dir.path().join("before-remove-count");
+        let hook = write_script(
+            dir.path(),
+            "before-remove.sh",
+            &format!(
+                "#!/bin/sh\nprintf x >> '{}'\nexit 1\n",
+                hook_marker.display()
+            ),
+        );
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let app_server = write_script(
+            dir.path(),
+            "codex.sh",
+            &success_script(&turn_marker.display().to_string()),
+        );
+        let mut config = base_config(dir.path(), &tracker_path, &app_server);
+        config.workspace.before_remove = Some(hook.display().to_string());
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::new(RemovedReturningNoneStore {
+            issue: TrackerIssue::new("193", "APP-193", "Removal hook count", "todo"),
+            list_calls: std::sync::atomic::AtomicUsize::new(0),
+            refresh_marker: refresh_marker.clone(),
+            cancel_marker: cancel_marker.clone(),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let runner_shutdown = Arc::clone(&shutdown);
+        let runner = thread::spawn(move || {
+            runtime.run(RuntimeOptions {
+                shutdown: Some(runner_shutdown),
+                ..RuntimeOptions::default()
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancel_marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(turn_marker.exists(), "agent did not complete its turn");
+        assert!(
+            cancel_marker.exists(),
+            "worker did not observe reconciliation"
+        );
+        shutdown.store(true, Ordering::SeqCst);
+        let report = runner.join().expect("runtime thread").expect("run");
+
+        assert_eq!(report.cancelled, 1, "{}", report.summary());
+        assert_eq!(
+            fs::read_to_string(&hook_marker)
+                .expect("read hook call count")
+                .len(),
+            1,
+            "failed before_remove hook must not run twice"
+        );
+        assert_eq!(
+            fs::read_dir(dir.path().join("workspaces"))
+                .expect("workspace root")
+                .count(),
+            1,
+            "workspace remains after its before_remove hook fails"
         );
     }
 

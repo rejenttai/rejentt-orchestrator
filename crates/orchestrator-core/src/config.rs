@@ -131,7 +131,7 @@ pub struct SchedulerConfig {
     /// Maximum number of concurrent tasks (bounded, >= 1).
     #[serde(default = "default_max_concurrent_tasks")]
     pub max_concurrent_tasks: usize,
-    /// Default task timeout in seconds.
+    /// Absolute maximum duration of a task turn in seconds.
     #[serde(default = "default_timeout_seconds")]
     pub default_timeout_seconds: u64,
     /// Poll interval in milliseconds between tracker scans.
@@ -227,7 +227,7 @@ pub struct AgentConfig {
     /// Startup timeout in seconds for the app-server session.
     #[serde(default = "default_startup_timeout_seconds")]
     pub startup_timeout_seconds: u64,
-    /// Per-turn timeout in seconds.
+    /// Turn idle timeout in seconds, reset only by correlated progress.
     #[serde(default = "default_turn_timeout_seconds")]
     pub turn_timeout_seconds: u64,
     /// Prompt template with `{{issue.identifier}}`, `{{issue.title}}`,

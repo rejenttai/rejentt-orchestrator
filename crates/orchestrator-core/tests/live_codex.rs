@@ -28,6 +28,7 @@ fn live_codex_app_server_completes_a_bounded_turn() {
         approval_policy: "never".to_string(),
         startup_timeout: Duration::from_secs(30),
         turn_timeout: Duration::from_secs(120),
+        max_turn_duration: Duration::from_secs(300),
     };
     let mut client = AppServerClient::start(&options, &supervisor).expect("start live codex");
     let outcome = client

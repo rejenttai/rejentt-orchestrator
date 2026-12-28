@@ -19,7 +19,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -178,8 +178,10 @@ pub struct AppServerOptions {
     pub approval_policy: String,
     /// Startup/initialize deadline.
     pub startup_timeout: Duration,
-    /// Per-turn deadline.
+    /// Idle timeout reset only by matching progress or RPC responses.
     pub turn_timeout: Duration,
+    /// Absolute maximum duration for one task turn, regardless of progress.
+    pub max_turn_duration: Duration,
 }
 
 /// Result of one completed agent turn.
@@ -205,7 +207,7 @@ enum ReaderMessage {
 /// Supervised Codex App Server JSON-RPC session.
 pub struct AppServerClient {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    stdin: Option<UnixStream>,
     rx: Receiver<ReaderMessage>,
     reader: Option<thread::JoinHandle<()>>,
     reader_cancelled: Arc<AtomicBool>,
@@ -216,6 +218,7 @@ pub struct AppServerClient {
     queued_notifications: VecDeque<(Value, usize)>,
     queued_notification_bytes: usize,
     thread_id: Option<String>,
+    max_turn_duration: Duration,
     sandbox: String,
     approval_policy: String,
     model: Option<String>,
@@ -317,51 +320,36 @@ impl AppServerClient {
                 source: format!("failed to make stdout transport interruptible: {error}"),
             })?;
         let mut command = Command::new(&executable);
+        let (stdin, child_stdin) =
+            UnixStream::pair().map_err(|error| AppServerError::StartError {
+                source: format!("failed to create stdin transport: {error}"),
+            })?;
+        stdin
+            .set_nonblocking(true)
+            .map_err(|error| AppServerError::StartError {
+                source: format!("failed to make stdin transport interruptible: {error}"),
+            })?;
         command
             .args(&options.args)
             .current_dir(&canonical)
-            .stdin(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(child_stdin)))
             .stdout(Stdio::from(OwnedFd::from(child_stdout)))
             .stderr(Stdio::null());
         start_process_group(&mut command);
         apply_sanitized_env(&mut command);
-        let mut child = command
+        let child = command
             .spawn()
             .map_err(|error| AppServerError::StartError {
                 source: format!("failed to launch {}: {error}", executable.display()),
             })?;
-        let stdin = match child.stdin.take() {
-            Some(stdin) => stdin,
-            None => {
-                let termination = process::terminate_child_process_for_workspace(
-                    child,
-                    &reaper,
-                    Some(&canonical),
-                );
-                let mut message = "child stdin pipe unavailable".to_string();
-                if let Some(cleanup) = termination.cleanup_error {
-                    message.push_str(&format!("; cleanup failed: {cleanup}"));
-                }
-                return Err(AppServerError::StartError { source: message });
-            }
-        };
         let (tx, rx) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
         let cancelled = Arc::new(AtomicBool::new(false));
         let reader_cancelled = Arc::clone(&cancelled);
         let overflow = Arc::new(AtomicBool::new(false));
         let reader_overflow = Arc::clone(&overflow);
-        let reader_activity = Arc::clone(&activity);
         let reader = thread::Builder::new()
             .name("rejentt-app-server-reader".to_string())
-            .spawn(move || {
-                reader_loop(
-                    stdout,
-                    tx,
-                    reader_cancelled,
-                    reader_overflow,
-                    reader_activity,
-                )
-            });
+            .spawn(move || reader_loop(stdout, tx, reader_cancelled, reader_overflow));
         let reader = match reader {
             Ok(handle) => handle,
             Err(error) => {
@@ -395,6 +383,7 @@ impl AppServerClient {
             queued_notifications: VecDeque::new(),
             queued_notification_bytes: 0,
             thread_id: None,
+            max_turn_duration: options.max_turn_duration,
             sandbox: options.sandbox.clone(),
             approval_policy: options.approval_policy.clone(),
             model: options.model.clone(),
@@ -451,6 +440,11 @@ impl AppServerClient {
             Some(id) => id,
             None => self.start_thread(timeout)?,
         };
+        let hard_deadline = Instant::now()
+            .checked_add(self.max_turn_duration)
+            .ok_or_else(|| AppServerError::ProtocolError {
+                source: "maximum turn duration is out of range".to_string(),
+            })?;
         let mut params = json!({
             "threadId": thread_id,
             "input": [{"type": "text", "text": input}],
@@ -463,7 +457,7 @@ impl AppServerClient {
         {
             object.insert("model".to_string(), json!(model));
         }
-        let response = self.request("turn/start", params, None, timeout)?;
+        let response = self.request("turn/start", params, Some(hard_deadline), timeout)?;
         let turn_id = response
             .get("turn")
             .and_then(|turn| turn.get("id"))
@@ -474,7 +468,7 @@ impl AppServerClient {
             .to_string();
         let declined_before = self.declined_requests;
         loop {
-            let notification = match self.next_notification(None, timeout)? {
+            let notification = match self.next_notification(Some(hard_deadline), timeout)? {
                 Some(value) => value,
                 None => continue,
             };
@@ -490,6 +484,7 @@ impl AppServerClient {
                 if completed_thread != thread_id || completed_turn != turn_id {
                     continue;
                 }
+                record_activity(&self.activity);
                 let status = turn
                     .get("status")
                     .and_then(Value::as_str)
@@ -529,6 +524,9 @@ impl AppServerClient {
                 };
                 return Err(self.terminate_with_error(error));
             }
+            if is_current_turn_progress(&notification, &thread_id, &turn_id) {
+                record_activity(&self.activity);
+            }
         }
     }
 
@@ -564,7 +562,12 @@ impl AppServerClient {
                 source: "initialize response must be an object".to_string(),
             });
         }
-        self.send_json(&json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+        self.send_json(
+            &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+            Some(deadline),
+            timeout,
+            "initialize",
+        )
     }
 
     fn start_thread(&mut self, timeout: Duration) -> Result<String, AppServerError> {
@@ -598,16 +601,27 @@ impl AppServerClient {
         deadline: Option<Instant>,
         timeout: Duration,
     ) -> Result<Value, AppServerError> {
+        let Some(timeout_deadline) = Instant::now().checked_add(timeout) else {
+            return Err(AppServerError::ProtocolError {
+                source: format!("{method}: request timeout is out of range"),
+            });
+        };
+        let deadline = deadline.map_or(timeout_deadline, |absolute| absolute.min(timeout_deadline));
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))?;
+        self.send_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }),
+            Some(deadline),
+            timeout,
+            method,
+        )?;
         loop {
-            let message = self.next_message(deadline, timeout, method)?;
+            let message = self.next_message(Some(deadline), timeout, method, false)?;
             let object = match message.as_object() {
                 Some(object) => object,
                 None => {
@@ -637,6 +651,7 @@ impl AppServerClient {
                             .to_string(),
                     });
                 }
+                record_activity(&self.activity);
                 return Ok(object.get("result").cloned().unwrap_or(Value::Null));
             }
             if object.contains_key("method") && object.contains_key("id") {
@@ -673,7 +688,7 @@ impl AppServerClient {
             self.queued_notification_bytes = self.queued_notification_bytes.saturating_sub(bytes);
             return Ok(Some(notification));
         }
-        let message = self.next_message(deadline, timeout, "turn")?;
+        let message = self.next_message(deadline, timeout, "turn", true)?;
         let object = match message.as_object() {
             Some(object) => object,
             None => {
@@ -701,6 +716,7 @@ impl AppServerClient {
         deadline: Option<Instant>,
         timeout: Duration,
         context: &str,
+        idle_timeout: bool,
     ) -> Result<Value, AppServerError> {
         loop {
             if self.cancel_flag.load(Ordering::SeqCst) {
@@ -712,19 +728,27 @@ impl AppServerClient {
                     source: "server stdout reader queue limit exceeded".to_string(),
                 }));
             }
-            let remaining = match deadline {
-                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-                None => {
-                    let last_activity = *self
-                        .activity
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    last_activity
-                        .checked_add(timeout)
-                        .map_or(Duration::ZERO, |deadline| {
-                            deadline.saturating_duration_since(Instant::now())
-                        })
-                }
+            let now = Instant::now();
+            let idle_remaining = if idle_timeout {
+                let last_activity = *self
+                    .activity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                last_activity
+                    .checked_add(timeout)
+                    .map_or(Duration::ZERO, |idle_deadline| {
+                        idle_deadline.saturating_duration_since(now)
+                    })
+            } else {
+                Duration::MAX
+            };
+            let absolute_remaining =
+                deadline.map(|deadline| deadline.saturating_duration_since(now));
+            let remaining = match (idle_timeout, absolute_remaining) {
+                (true, Some(absolute)) => idle_remaining.min(absolute),
+                (true, None) => idle_remaining,
+                (false, Some(absolute)) => absolute,
+                (false, None) => Duration::ZERO,
             };
             if remaining.is_zero() {
                 return Err(self.terminate_with_error(AppServerError::Timeout {
@@ -772,64 +796,120 @@ impl AppServerClient {
     fn handle_server_request(&mut self, message: &Value) -> Result<(), AppServerError> {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-        match method {
+        let response = match method {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 self.declined_requests = self.declined_requests.saturating_add(1);
-                self.send_json(&json!({
+                json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {"decision": "decline"},
-                }))
+                })
             }
             "execCommandApproval" | "applyPatchApproval" => {
                 self.declined_requests = self.declined_requests.saturating_add(1);
-                self.send_json(&json!({
+                json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {"decision": "denied"},
-                }))
+                })
             }
-            "item/tool/requestUserInput" => self.send_json(&json!({
+            "item/tool/requestUserInput" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {"answers": {}},
-            })),
-            "mcpServer/elicitation/request" => self.send_json(&json!({
+            }),
+            "mcpServer/elicitation/request" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {"action": "decline", "content": null},
-            })),
+            }),
             _ => {
                 self.declined_requests = self.declined_requests.saturating_add(1);
-                self.send_json(&json!({
+                json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": {
                         "code": -32601,
                         "message": "request not supported by orchestrator policy",
                     },
-                }))
+                })
             }
-        }
+        };
+        self.send_json(
+            &response,
+            Instant::now().checked_add(Duration::from_secs(5)),
+            Duration::from_secs(5),
+            "server request response",
+        )
     }
 
-    fn send_json(&mut self, value: &Value) -> Result<(), AppServerError> {
+    fn send_json(
+        &mut self,
+        value: &Value,
+        deadline: Option<Instant>,
+        timeout: Duration,
+        context: &str,
+    ) -> Result<(), AppServerError> {
+        let Some(deadline) = deadline else {
+            return Err(AppServerError::ProtocolError {
+                source: format!("{context}: write deadline is out of range"),
+            });
+        };
+        let mut line = LimitedBuffer::new(MAX_APP_SERVER_LINE_BYTES);
+        if let Err(error) = serde_json::to_writer(&mut line, value) {
+            if line.exceeded {
+                return Err(AppServerError::ProtocolError {
+                    source: format!(
+                        "{context}: outbound JSON message exceeds {MAX_APP_SERVER_LINE_BYTES} bytes"
+                    ),
+                });
+            }
+            return Err(AppServerError::ProtocolError {
+                source: format!("serialize request: {error}"),
+            });
+        }
+        line.write_all(b"\n")
+            .map_err(|_| AppServerError::ProtocolError {
+                source: format!(
+                    "{context}: outbound JSON message exceeds {MAX_APP_SERVER_LINE_BYTES} bytes"
+                ),
+            })?;
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(AppServerError::TransportClosed {
                 context: "send".to_string(),
             });
         };
-        let mut line =
-            serde_json::to_string(value).map_err(|error| AppServerError::ProtocolError {
-                source: format!("serialize request: {error}"),
-            })?;
-        line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.flush())
-            .map_err(|error| AppServerError::TransportClosed {
-                context: format!("write: {error}"),
-            })
+        let mut written = 0;
+        while written < line.bytes.len() {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                self.cancelled = true;
+                return Err(self.terminate_with_error(AppServerError::Cancelled));
+            }
+            if Instant::now() >= deadline {
+                return Err(self.terminate_with_error(AppServerError::Timeout {
+                    context: format!("{context} write"),
+                    timeout_seconds: timeout.as_secs(),
+                }));
+            }
+            match stdin.write(&line.bytes[written..]) {
+                Ok(0) => {
+                    return Err(self.terminate_with_error(AppServerError::TransportClosed {
+                        context: format!("{context} write"),
+                    }));
+                }
+                Ok(count) => written += count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(self.terminate_with_error(AppServerError::TransportClosed {
+                        context: format!("{context} write: {error}"),
+                    }));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn terminate_with_error(&mut self, error: AppServerError) -> AppServerError {
@@ -984,12 +1064,76 @@ fn sandbox_policy_value(sandbox: &str, workspace: &Path) -> Value {
     }
 }
 
+fn is_current_turn_progress(message: &Value, thread_id: &str, turn_id: &str) -> bool {
+    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+    if !matches!(
+        method,
+        "turn/started"
+            | "item/started"
+            | "item/completed"
+            | "item/agentMessage/delta"
+            | "item/plan/delta"
+            | "item/reasoning/textDelta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta"
+    ) {
+        return false;
+    }
+    let Some(params) = message.get("params") else {
+        return false;
+    };
+    let event_thread = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+    if event_thread != thread_id {
+        return false;
+    }
+    let event_turn = params
+        .get("turnId")
+        .and_then(Value::as_str)
+        .or_else(|| params.pointer("/turn/id").and_then(Value::as_str))
+        .unwrap_or("");
+    event_turn == turn_id
+}
+
+struct LimitedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl LimitedBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(limit.min(4096)),
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for LimitedBuffer {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.bytes.len().saturating_add(buffer.len()) > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "serialized message exceeds configured limit",
+            ));
+        }
+        self.bytes.extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn reader_loop(
     stdout: UnixStream,
     tx: mpsc::SyncSender<ReaderMessage>,
     cancelled: Arc<AtomicBool>,
     overflow: Arc<AtomicBool>,
-    activity: Arc<Mutex<Instant>>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut buffer = Vec::new();
@@ -1031,7 +1175,6 @@ fn reader_loop(
             } else if !buffer.is_empty() {
                 match String::from_utf8(std::mem::take(&mut buffer)) {
                     Ok(line) => {
-                        record_activity(&activity);
                         if !send_reader_message(&tx, ReaderMessage::Line(line), &overflow) {
                             return;
                         }
@@ -1059,7 +1202,6 @@ fn reader_loop(
                 over_limit = false;
                 buffer.clear();
             } else {
-                record_activity(&activity);
                 while buffer
                     .last()
                     .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
@@ -1139,6 +1281,7 @@ mod tests {
             approval_policy: "never".to_string(),
             startup_timeout: Duration::from_secs(5),
             turn_timeout: Duration::from_secs(5),
+            max_turn_duration: Duration::from_secs(5),
         }
     }
 
@@ -1221,6 +1364,199 @@ done
     }
 
     #[test]
+    fn rpc_response_timeout_is_not_extended_by_unrelated_notifications() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "rpc-notifications.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      i=0
+      while [ "$i" -lt 30 ]; do
+        sleep 0.1
+        printf '%s\n' '{"jsonrpc":"2.0","method":"unknown/heartbeat","params":{}}'
+        i=$((i + 1))
+      done
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        let started = Instant::now();
+
+        let error = client
+            .run_turn("work", Duration::from_millis(100))
+            .expect_err("unrelated notifications must not keep an RPC alive");
+
+        assert!(matches!(error, AppServerError::Timeout { .. }), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn unknown_turn_notifications_do_not_reset_idle_timeout() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "turn-notifications.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      i=0
+      while [ "$i" -lt 30 ]; do
+        sleep 0.1
+        printf '%s\n' '{"jsonrpc":"2.0","method":"unknown/heartbeat","params":{}}'
+        i=$((i + 1))
+      done
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        let started = Instant::now();
+
+        let error = client
+            .run_turn("work", Duration::from_millis(100))
+            .expect_err("unknown notifications must not reset turn idle timeout");
+
+        assert!(matches!(error, AppServerError::Timeout { .. }), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn blocked_prompt_write_observes_turn_timeout_and_cancellation() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "blocked-stdin.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      sleep 1
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        let started = Instant::now();
+
+        let error = client
+            .run_turn(&"x".repeat(256 * 1024), Duration::from_millis(100))
+            .expect_err("blocked prompt write must be interrupted");
+
+        assert!(matches!(error, AppServerError::Timeout { .. }), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn blocked_prompt_write_observes_cancellation() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "cancelled-stdin.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      sleep 1
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut client = AppServerClient::start_with_cancel(
+            &options(&script, &workspace),
+            &supervisor,
+            Arc::clone(&cancel),
+        )
+        .expect("start session");
+        let cancel_after = Arc::clone(&cancel);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            cancel_after.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+
+        let error = client
+            .run_turn(&"x".repeat(256 * 1024), Duration::from_secs(3))
+            .expect_err("blocked prompt write must observe cancellation");
+
+        assert_eq!(error, AppServerError::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn oversized_outbound_request_is_rejected_with_a_bounded_buffer() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "large-request.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+
+        let error = client
+            .run_turn(
+                &"x".repeat(MAX_APP_SERVER_LINE_BYTES + 1),
+                Duration::from_secs(2),
+            )
+            .expect_err("outbound message must stay within the protocol frame bound");
+
+        assert!(
+            matches!(error, AppServerError::ProtocolError { ref source } if source.contains("exceeds")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn turn_timeout_resets_when_server_emits_progress() {
         let (dir, workspace) = temp_workspace();
         let script = write_script(
@@ -1240,7 +1576,7 @@ while IFS= read -r line; do
       i=0
       while [ "$i" -lt 5 ]; do
         sleep 0.3
-        printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"step"}}'
+        printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","delta":"step"}}'
         i=$((i + 1))
       done
       printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
@@ -1257,6 +1593,48 @@ done
             .expect("active turn must not time out");
         assert_eq!(outcome.status, "completed");
         client.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn continuous_valid_progress_does_not_exceed_absolute_turn_limit() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "hard-turn-limit.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      i=0
+      while [ "$i" -lt 50 ]; do
+        sleep 0.1
+        printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","delta":"step"}}'
+        i=$((i + 1))
+      done
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut options = options(&script, &workspace);
+        options.max_turn_duration = Duration::from_millis(500);
+        let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
+        let started = Instant::now();
+
+        let error = client
+            .run_turn("work", Duration::from_secs(1))
+            .expect_err("valid progress must not exceed the absolute turn limit");
+
+        assert!(matches!(error, AppServerError::Timeout { .. }), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

@@ -10,8 +10,8 @@ acceptance; see [Conformance](conformance.md).
 
 - `rejentt-orchestrator run --once` loads configuration, performs one tracker poll cycle,
   dispatches eligible work, drains active workers and bounded retries, then
-  exits. It never schedules the successful-turn continuation retry, so it
-  terminates after the dispatched work resolves.
+  exits. It retries failed completion-state writes without rerunning a
+  successful agent turn.
 - `rejentt-orchestrator run --max-cycles N` performs at most `N` poll cycles, then cancels
   active work and drains bounded cleanup. `--once` and `--max-cycles` are
   mutually exclusive.
@@ -30,7 +30,7 @@ The legacy `task`, `models` and `version` commands remain available.
 ```toml
 [scheduler]
 max_concurrent_tasks = 1             # 1..=1024
-default_timeout_seconds = 300        # 1..=86400
+default_timeout_seconds = 300        # absolute task-turn maximum, 1..=86400
 poll_interval_ms = 30000             # 1..=3600000
 max_retries = 3                      # 0..=100; product extension cap
 initial_backoff_ms = 10000           # >= 1
@@ -61,7 +61,7 @@ model = "..."                        # optional
 sandbox = "workspace-write"          # read-only | workspace-write | danger-full-access
 approval_policy = "never"            # untrusted | on-request | never
 startup_timeout_seconds = 30         # 1..=86400
-turn_timeout_seconds = 300           # 1..=86400
+turn_timeout_seconds = 300           # idle limit; only correlated progress resets it
 prompt_template = """You are working on tracker issue {{issue.identifier}}: {{issue.title}}.
 
 {{issue.description}}
@@ -114,7 +114,9 @@ filters are rejected during configuration validation.
    the workspace and are logged.
 5. **Agent** runs the configured command in the workspace with a sanitized
    environment, its own process group, bounded stdout line size (4 MiB),
-   startup/turn deadlines, and no auto-approval. Command/file approval requests
+   startup and turn deadlines, and no auto-approval. The turn idle timeout is
+   reset only by correlated progress; `scheduler.default_timeout_seconds` is
+   the absolute task-turn maximum. Command/file approval requests
    are declined; user input and MCP elicitation requests are answered without
    granting access; unsupported server requests receive a JSON-RPC method error.
    The client speaks `initialize`/`initialized`, `thread/start`, `turn/start`
@@ -124,15 +126,20 @@ filters are rejected during configuration validation.
    `scheduler.max_retries` is an explicit extension relative to the pinned
    reference; when failures exceed the cap the issue is marked exhausted for
    that active interval and reported as a terminal failure. A successful turn
-   is dispatched once per runtime process. If `completed_state` is configured,
-   the runtime updates the tracker and retries only that state update on
-   failure; it does not rerun the agent prompt. Without `completed_state`, the
-   tracker issue remains active but is suppressed from further dispatch for
-   this process lifetime. Restarting the process can dispatch it again. This
-   avoids repeating a successful prompt in a new App Server session, but does
-   not implement Symphony's same-thread continuation behavior. Treat this as
-   an unaccepted parity deviation until the conformance gate proves or replaces
-   it; no parity claim is made.
+   is recorded in a durable, atomic completion journal before the tracker state
+   update. If `completed_state` is configured, the runtime retries only that
+   state update after failure; it does not rerun the agent prompt, including
+   after a process restart. Without `completed_state`, the tracker issue stays
+   suppressed until it becomes terminal or is deleted. Temporary ineligibility
+   does not clear the completion record. Only one runtime may hold a given
+   workspace root at a time, including configurations that point at different
+   trackers. The journal lives under
+   `$XDG_STATE_HOME/rejentt-orchestrator` or `$HOME/.local/state/rejentt-orchestrator`
+   with owner-only directory and file permissions. This avoids repeating a
+   successful prompt in a new App Server session, but does not implement
+   Symphony's same-thread continuation behavior. Treat this as an unaccepted
+   parity deviation until the conformance gate proves or replaces it; no
+   parity claim is made.
 7. **Cancellation and drain**: reconciliation, stall timeout, `--max-cycles`,
    `--once` completion, and the optional shutdown flag set cancellation on
    workers. Workers are joined as their events are handled. At drain deadline,

@@ -226,6 +226,16 @@ struct CompletionJournal {
     entries: BTreeMap<String, CompletionEntry>,
 }
 
+fn completion_journal_version(journal: &CompletionJournal) -> u32 {
+    if journal.entries.values().any(|entry| {
+        entry.refresh_pending || entry.continue_after_refresh || entry.continuation_pending
+    }) {
+        2
+    } else {
+        1
+    }
+}
+
 struct RuntimeStateStore {
     identity: String,
     journal_path: PathBuf,
@@ -462,10 +472,9 @@ impl RuntimeStateStore {
                 });
             }
         };
-        if current
-            .as_ref()
-            .is_some_and(|journal| journal.version != 1 || journal.identity != self.identity)
-        {
+        if current.as_ref().is_some_and(|journal| {
+            !matches!(journal.version, 1 | 2) || journal.identity != self.identity
+        }) {
             return Err(RuntimeError::RuntimeState {
                 source: format!(
                     "{} has an unsupported version or scope",
@@ -477,7 +486,12 @@ impl RuntimeStateStore {
         // The current journal is committed before compatibility mirrors. Once
         // it exists, it is the source of truth; older mirrors may reflect a
         // partially completed migration or a failed mirror write.
-        if let Some(journal) = current {
+        if let Some(mut journal) = current {
+            let required_version = completion_journal_version(&journal);
+            if required_version > journal.version {
+                self.save(&journal)?;
+                journal.version = required_version;
+            }
             return Ok(journal);
         }
 
@@ -506,7 +520,7 @@ impl RuntimeStateStore {
                     source: format!("parse legacy journal {}: {error}", legacy.path.display()),
                 }
             })?;
-            if journal.version != 1 || journal.identity != legacy.identity {
+            if !matches!(journal.version, 1 | 2) || journal.identity != legacy.identity {
                 return Err(RuntimeError::RuntimeState {
                     source: format!(
                         "{} has an unsupported version or legacy scope",
@@ -554,15 +568,19 @@ impl RuntimeStateStore {
     }
 
     fn save(&self, journal: &CompletionJournal) -> Result<(), RuntimeError> {
-        if journal.version != 1 || journal.identity != self.identity {
+        if journal.identity != self.identity {
             return Err(RuntimeError::RuntimeState {
                 source: "refusing to write a journal for a different scope".to_string(),
             });
         }
-        write_journal_at(&self.journal_path, journal)?;
+        let version = completion_journal_version(journal);
+        let mut current = journal.clone();
+        current.version = version;
+        write_journal_at(&self.journal_path, &current)?;
         if !self.legacy_host_ambiguous {
             for legacy in &self.legacy_journals {
                 let mut legacy_copy = journal.clone();
+                legacy_copy.version = version;
                 legacy_copy.identity = legacy.identity.clone();
                 if let Err(error) = write_journal_at(&legacy.path, &legacy_copy) {
                     eprintln!(
@@ -811,6 +829,13 @@ enum WorkerOutcome {
     },
 }
 
+fn is_tracker_cleanup_error(error: &TrackerError) -> bool {
+    matches!(
+        error,
+        TrackerError::IoError { operation, .. } if operation == "clean up gh process group"
+    )
+}
+
 struct WorkerEvent {
     issue_id: String,
     task_id: TaskId,
@@ -1015,7 +1040,7 @@ impl OrchestratorRuntime {
                 state.state_update_retries.insert(
                     issue_id.clone(),
                     StateUpdateRetry {
-                        attempt: entry.state_update_attempts.max(1),
+                        attempt: entry.state_update_attempts,
                         due_at: Instant::now(),
                         identifier: entry.identifier.clone(),
                         workspace_key: entry.workspace_key.clone(),
@@ -1275,7 +1300,10 @@ impl OrchestratorRuntime {
             .journal
             .entries
             .keys()
-            .filter(|id| by_id.get(*id).is_none_or(|issue| self.is_terminal(issue)))
+            .filter(|id| {
+                !state.running.contains_key(id.as_str())
+                    && by_id.get(*id).is_none_or(|issue| self.is_terminal(issue))
+            })
             .cloned()
             .collect();
         if !resolved_entries.is_empty() {
@@ -1283,8 +1311,10 @@ impl OrchestratorRuntime {
                 if let Some(entry) = self.journal.entries.get(id)
                     && (entry.refresh_pending || entry.continuation_pending)
                     && !by_id.contains_key(id)
+                    && !state.cleanup_attempted.contains(id)
                 {
                     self.cleanup_workspace(&entry.workspace_key, &entry.identifier)?;
+                    state.cleanup_attempted.insert(id.clone());
                 }
                 if state.durable_exhausted.remove(id) {
                     state.report.terminal_failures =
@@ -1317,7 +1347,7 @@ impl OrchestratorRuntime {
             if state.running.contains_key(issue_id) || state.retries.contains_key(issue_id) {
                 continue;
             }
-            let kind = if entry.refresh_pending {
+            let kind = if entry.refresh_pending && !state.exhausted.contains(issue_id) {
                 Some(RetryKind::CompletedTurnRefresh)
             } else if entry.continuation_pending
                 && !state.exhausted.contains(issue_id)
@@ -1493,14 +1523,17 @@ impl OrchestratorRuntime {
 
         match self.tracker.get_issue(issue_id) {
             Err(error) => {
+                if is_tracker_cleanup_error(&error) {
+                    return Err(RuntimeError::WorkerCleanupFailed {
+                        source: format!(
+                            "issue {}: completed-turn tracker cleanup failed: {error}",
+                            pending.identifier
+                        ),
+                    });
+                }
                 state.report.tracker_errors = state.report.tracker_errors.saturating_add(1);
-                let failures = state
-                    .retry_refresh_failures
-                    .entry(issue_id.to_string())
-                    .and_modify(|count| *count = count.saturating_add(1))
-                    .or_insert(1);
-                let limit = self.config.scheduler.max_retries.max(1);
-                if *failures < limit {
+                let limit = self.config.scheduler.max_retries;
+                if attempt < limit {
                     let next_attempt = attempt.saturating_add(1);
                     let delay = retry_delay(
                         self.config.scheduler.initial_backoff_ms,
@@ -1515,7 +1548,11 @@ impl OrchestratorRuntime {
                             kind: RetryKind::CompletedTurnRefresh,
                         },
                     );
+                } else if state.exhausted.insert(issue_id.to_string()) {
+                    state.report.terminal_failures =
+                        state.report.terminal_failures.saturating_add(1);
                 }
+                state.retry_refresh_failures.remove(issue_id);
                 eprintln!("[rejentt] completed-turn tracker refresh failed: {error}");
             }
             Ok(None) => {
@@ -1568,30 +1605,21 @@ impl OrchestratorRuntime {
                     state.completed.insert(issue_id.to_string());
                     state.report.completed = state.report.completed.saturating_add(1);
                     if let Some(target) = target {
-                        if self.config.scheduler.max_retries > 0 {
-                            if let Some(entry) = self.journal.entries.get_mut(issue_id) {
-                                entry.state_update_pending = true;
-                                entry.state_update_attempts = 1;
-                            }
-                            self.persist_journal()?;
-                            state.state_update_retries.insert(
-                                issue_id.to_string(),
-                                StateUpdateRetry {
-                                    attempt: 1,
-                                    due_at: Instant::now(),
-                                    identifier: pending.identifier,
-                                    workspace_key: pending.workspace_key,
-                                    completed_state: target,
-                                },
-                            );
-                        } else if let Some(entry) = self.journal.entries.get_mut(issue_id) {
-                            entry.state_update_pending = false;
-                            entry.state_update_exhausted = true;
-                            state.exhausted.insert(issue_id.to_string());
-                            state.report.terminal_failures =
-                                state.report.terminal_failures.saturating_add(1);
-                            self.persist_journal()?;
+                        if let Some(entry) = self.journal.entries.get_mut(issue_id) {
+                            entry.state_update_pending = true;
+                            entry.state_update_attempts = 0;
                         }
+                        self.persist_journal()?;
+                        state.state_update_retries.insert(
+                            issue_id.to_string(),
+                            StateUpdateRetry {
+                                attempt: 0,
+                                due_at: Instant::now(),
+                                identifier: pending.identifier,
+                                workspace_key: pending.workspace_key,
+                                completed_state: target,
+                            },
+                        );
                     }
                 }
             }
@@ -2071,20 +2099,28 @@ impl OrchestratorRuntime {
                     .complete(task.slot_id, task.task_id)
                     .map_err(RuntimeError::Scheduler)?;
                 state.scheduler.retire(task.task_id);
-                let delay = retry_delay(
-                    self.config.scheduler.initial_backoff_ms,
-                    self.config.scheduler.max_backoff_ms,
-                    1,
-                );
-                state.retries.insert(
-                    event.issue_id.clone(),
-                    RetryEntry {
-                        attempt: 1,
-                        due_at: deadline_after(delay),
-                        kind: RetryKind::CompletedTurnRefresh,
-                    },
-                );
-                state.report.retries_scheduled = state.report.retries_scheduled.saturating_add(1);
+                if self.config.scheduler.max_retries == 0 {
+                    if state.exhausted.insert(event.issue_id.clone()) {
+                        state.report.terminal_failures =
+                            state.report.terminal_failures.saturating_add(1);
+                    }
+                } else {
+                    let delay = retry_delay(
+                        self.config.scheduler.initial_backoff_ms,
+                        self.config.scheduler.max_backoff_ms,
+                        1,
+                    );
+                    state.retries.insert(
+                        event.issue_id.clone(),
+                        RetryEntry {
+                            attempt: 1,
+                            due_at: deadline_after(delay),
+                            kind: RetryKind::CompletedTurnRefresh,
+                        },
+                    );
+                    state.report.retries_scheduled =
+                        state.report.retries_scheduled.saturating_add(1);
+                }
             }
             WorkerOutcome::Cancelled => {
                 if stalled {
@@ -2544,6 +2580,9 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
         &context.issue,
         context.dispatch_attempt,
     );
+    let continuation_task_prompt = context
+        .continuation
+        .then(|| format!("{CONTINUATION_TASK_PROMPT}\n\n{prompt}"));
     let options = AppServerOptions {
         executable: context.config.agent.command.clone(),
         args: context.config.agent.args.clone(),
@@ -2584,8 +2623,8 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
             turn_error = Some("agent turn cancelled".to_string());
             break;
         }
-        let turn_prompt = if turn_number == 0 && !context.continuation {
-            prompt.as_str()
+        let turn_prompt = if turn_number == 0 {
+            continuation_task_prompt.as_deref().unwrap_or(&prompt)
         } else {
             CONTINUATION_PROMPT
         };
@@ -2639,11 +2678,7 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
                 break;
             }
             Err(error) => {
-                tracker_cleanup_failed = matches!(
-                    &error,
-                    TrackerError::IoError { operation, .. }
-                        if operation == "clean up gh process group"
-                );
+                tracker_cleanup_failed = is_tracker_cleanup_error(&error);
                 let message = format!("tracker refresh after agent turn failed: {error}");
                 if tracker_cleanup_failed {
                     turn_error = Some(message);
@@ -2764,6 +2799,7 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
 }
 
 const CONTINUATION_PROMPT: &str = "Continue working on the tracker issue in the current workspace. Review the current state, finish any remaining work, and update the tracker when the task is complete.";
+const CONTINUATION_TASK_PROMPT: &str = "Continue work on this previously started task. Use the existing workspace state and preserve completed work. The previous Codex thread was not resumed, so the task context is included below.";
 
 fn effective_turn_cap(config: &OrchestratorConfig) -> Duration {
     Duration::from_secs(
@@ -2968,6 +3004,7 @@ while IFS= read -r line; do
       printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr-1"}}}}}}'
       ;;
     *'"method":"turn/start"'*)
+      printf '%s\n' "$line" >> "{marker}.prompts"
       printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"turn-1"}}}}}}'
       printf '%s\n' 'done' > "{marker}"
       printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr-1","turn":{{"id":"turn-1","status":"completed"}}}}}}'
@@ -3489,6 +3526,19 @@ done
             "{}",
             report.summary()
         );
+        let prompt_log = format!("{}.prompts", marker.display());
+        let prompts = fs::read_to_string(prompt_log).expect("read turn prompts");
+        let prompts: Vec<&str> = prompts.lines().collect();
+        assert_eq!(prompts.len(), 2, "expected one prompt per worker");
+        let continuation_request: serde_json::Value =
+            serde_json::from_str(prompts[1]).expect("parse continuation request");
+        let continuation_prompt = continuation_request
+            .pointer("/params/input/0/text")
+            .and_then(serde_json::Value::as_str)
+            .expect("continuation prompt text");
+        assert!(continuation_prompt.contains("Continue work on this previously started task"));
+        assert!(continuation_prompt.contains("APP-70"));
+        assert!(continuation_prompt.contains("Continue active issue"));
     }
 
     #[test]
@@ -3532,6 +3582,81 @@ done
         assert!(state.retries.is_empty());
         assert!(state.running.is_empty());
         assert_eq!(state.report.dispatched, 0);
+    }
+
+    #[test]
+    fn reconciliation_defers_continuation_workspace_cleanup_while_worker_runs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let cleanup_marker = dir.path().join("cleanup-ran");
+        let hook = write_script(
+            dir.path(),
+            "before-remove.sh",
+            &format!("#!/bin/sh\ntouch '{}'\n", cleanup_marker.display()),
+        );
+        let agent = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let mut config = base_config(dir.path(), &tracker_path, &agent);
+        config.workspace.before_remove = Some(hook.display().to_string());
+        let mut runtime = test_runtime(config).expect("runtime");
+        let issue_id = "172".to_string();
+        let workspace_key = "APP-72-172".to_string();
+        let workspace_path = runtime
+            .workspace
+            .create_named(&workspace_key)
+            .expect("continuation workspace");
+        runtime.journal.entries.insert(
+            issue_id.clone(),
+            CompletionEntry {
+                identifier: "APP-72".to_string(),
+                workspace_key: workspace_key.clone(),
+                state_update_target: None,
+                state_update_pending: false,
+                state_update_attempts: 0,
+                state_update_exhausted: false,
+                refresh_pending: false,
+                continue_after_refresh: false,
+                continuation_pending: true,
+            },
+        );
+
+        let mut state = RunState::new(&runtime.config);
+        let task_id = TaskId::new(1);
+        state
+            .scheduler
+            .enqueue(task_id)
+            .expect("enqueue running task");
+        let (slot_id, claimed_task) = state.scheduler.claim_next().expect("claim task");
+        assert_eq!(claimed_task, task_id);
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.running.insert(
+            issue_id.clone(),
+            RunningTask {
+                slot_id,
+                task_id,
+                cancel: Arc::clone(&cancel),
+                cancel_reason: CancelReason::None,
+                identifier: "APP-72".to_string(),
+                workspace_key,
+                activity: Arc::new(Mutex::new(Instant::now())),
+                stall_detection_active: Arc::new(AtomicBool::new(true)),
+                handle: None,
+            },
+        );
+
+        let (tx, _rx) = mpsc::channel();
+        runtime
+            .poll_cycle(&tx, &mut state)
+            .expect("reconcile removed issue");
+
+        assert!(cancel.load(Ordering::SeqCst));
+        assert_eq!(
+            state.running[&issue_id].cancel_reason,
+            CancelReason::IssueRemoved
+        );
+        assert!(workspace_path.exists());
+        assert!(!cleanup_marker.exists());
+        assert!(runtime.journal.entries.contains_key(&issue_id));
     }
 
     #[test]
@@ -4789,6 +4914,7 @@ done
         struct RefreshFailsOnceStore {
             issue: TrackerIssue,
             reads: std::sync::atomic::AtomicUsize,
+            updates: Arc<std::sync::atomic::AtomicUsize>,
         }
         impl IssueStore for RefreshFailsOnceStore {
             fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
@@ -4804,7 +4930,14 @@ done
                 Ok(Some(self.issue.clone()))
             }
             fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
-                Ok(())
+                if self.updates.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(TrackerError::IoError {
+                        operation: "test update".to_string(),
+                        source: "simulated transient update failure".to_string(),
+                    })
+                } else {
+                    Ok(())
+                }
             }
         }
 
@@ -4821,9 +4954,11 @@ done
         config.scheduler.initial_backoff_ms = 5;
         config.scheduler.max_backoff_ms = 10;
         let mut runtime = test_runtime(config).expect("runtime");
+        let updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         runtime.tracker = Arc::new(RefreshFailsOnceStore {
             issue: TrackerIssue::new("902", "APP-902", "Refresh recovery", "todo"),
             reads: std::sync::atomic::AtomicUsize::new(0),
+            updates: Arc::clone(&updates),
         });
 
         let report = runtime
@@ -4836,7 +4971,13 @@ done
 
         assert_eq!(report.dispatched, 1, "{}", report.summary());
         assert_eq!(report.completed, 1, "{}", report.summary());
-        assert_eq!(report.tracker_errors, 1, "{}", report.summary());
+        assert_eq!(report.tracker_errors, 2, "{}", report.summary());
+        assert_eq!(report.state_update_failures, 1, "{}", report.summary());
+        assert_eq!(report.retries_scheduled, 2, "{}", report.summary());
+        let entry = &runtime.journal.entries["902"];
+        assert!(!entry.refresh_pending);
+        assert!(!entry.state_update_pending);
+        assert_eq!(updates.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -4916,6 +5057,133 @@ done
         assert_eq!(second.dispatched, 0, "{}", second.summary());
         assert_eq!(second.completed, 1, "{}", second.summary());
     }
+
+    #[test]
+    fn exhausted_completed_turn_refresh_stays_pending_without_poll_requeue() {
+        struct RefreshAlwaysFailsStore {
+            issue: TrackerIssue,
+            reads: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl IssueStore for RefreshAlwaysFailsStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.clone()])
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Err(TrackerError::IoError {
+                    operation: "test refresh".to_string(),
+                    source: "tracker unavailable".to_string(),
+                })
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.max_retries = 1;
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::new(RefreshAlwaysFailsStore {
+            issue: TrackerIssue::new("904", "APP-904", "Exhausted refresh", "todo"),
+            reads: Arc::clone(&reads),
+        });
+        runtime.journal.entries.insert(
+            "904".to_string(),
+            CompletionEntry {
+                identifier: "APP-904".to_string(),
+                workspace_key: "APP-904-904".to_string(),
+                state_update_target: None,
+                state_update_pending: false,
+                state_update_attempts: 0,
+                state_update_exhausted: false,
+                refresh_pending: true,
+                continue_after_refresh: false,
+                continuation_pending: false,
+            },
+        );
+        let mut state = RunState::new(&runtime.config);
+
+        runtime
+            .retry_completed_turn_refresh("904", 1, &mut state)
+            .expect("ordinary refresh failure remains recoverable");
+        assert!(state.exhausted.contains("904"));
+        assert_eq!(state.report.terminal_failures, 1);
+        assert!(state.retries.is_empty());
+        assert!(runtime.journal.entries["904"].refresh_pending);
+
+        let (tx, _rx) = mpsc::channel();
+        runtime
+            .poll_cycle(&tx, &mut state)
+            .expect("reconciliation after exhaustion");
+
+        assert!(state.retries.is_empty());
+        assert!(state.running.is_empty());
+        assert!(runtime.journal.entries["904"].refresh_pending);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn completed_turn_refresh_propagates_tracker_process_cleanup_failure() {
+        struct CleanupFailureStore {
+            issue: TrackerIssue,
+        }
+        impl IssueStore for CleanupFailureStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.clone()])
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Err(TrackerError::IoError {
+                    operation: "clean up gh process group".to_string(),
+                    source: "injected cleanup failure".to_string(),
+                })
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let mut runtime =
+            test_runtime(base_config(dir.path(), &tracker_path, &script)).expect("runtime");
+        runtime.tracker = Arc::new(CleanupFailureStore {
+            issue: TrackerIssue::new("905", "APP-905", "Cleanup recovery", "todo"),
+        });
+        runtime.journal.entries.insert(
+            "905".to_string(),
+            CompletionEntry {
+                identifier: "APP-905".to_string(),
+                workspace_key: "APP-905-905".to_string(),
+                state_update_target: None,
+                state_update_pending: false,
+                state_update_attempts: 0,
+                state_update_exhausted: false,
+                refresh_pending: true,
+                continue_after_refresh: false,
+                continuation_pending: false,
+            },
+        );
+        let mut state = RunState::new(&runtime.config);
+
+        let error = runtime
+            .retry_completed_turn_refresh("905", 1, &mut state)
+            .expect_err("tracker process cleanup failure is fatal");
+
+        assert!(
+            matches!(error, RuntimeError::WorkerCleanupFailed { ref source } if source.contains("injected cleanup failure")),
+            "{error}"
+        );
+        assert!(state.retries.is_empty());
+        assert!(runtime.journal.entries["905"].refresh_pending);
+    }
+
     #[test]
     fn completed_state_update_failure_is_reported() {
         struct UpdateFailsStore {
@@ -5164,6 +5432,78 @@ done
         assert_eq!(shared.lock().expect("store lock").1, 2);
         assert!(!recovered.journal.entries["970"].state_update_pending);
         assert!(marker.exists());
+    }
+
+    #[test]
+    fn recovery_attempts_pending_initial_state_update_before_retry_budget() {
+        struct FailOnceStore {
+            issue: TrackerIssue,
+            updates: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl IssueStore for FailOnceStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.clone()])
+            }
+            fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Ok((id == self.issue.id).then(|| self.issue.clone()))
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                if self.updates.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(TrackerError::IoError {
+                        operation: "test update".to_string(),
+                        source: "simulated transient update failure".to_string(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.scheduler.max_retries = 1;
+        config.scheduler.initial_backoff_ms = 1;
+        config.scheduler.max_backoff_ms = 2;
+        let updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::new(FailOnceStore {
+            issue: TrackerIssue::new("971", "APP-971", "Recover pending state", "todo"),
+            updates: Arc::clone(&updates),
+        });
+        runtime.journal.entries.insert(
+            "971".to_string(),
+            CompletionEntry {
+                identifier: "APP-971".to_string(),
+                workspace_key: "APP-971-971".to_string(),
+                state_update_target: Some("done".to_string()),
+                state_update_pending: true,
+                state_update_attempts: 0,
+                state_update_exhausted: false,
+                refresh_pending: false,
+                continue_after_refresh: false,
+                continuation_pending: false,
+            },
+        );
+        runtime
+            .persist_journal()
+            .expect("persist pending state update");
+
+        let report = runtime
+            .run(RuntimeOptions {
+                once: true,
+                ..RuntimeOptions::default()
+            })
+            .expect("recovery run");
+
+        assert_eq!(report.dispatched, 0, "{}", report.summary());
+        assert_eq!(report.state_update_failures, 1, "{}", report.summary());
+        assert_eq!(report.retries_scheduled, 1, "{}", report.summary());
+        assert_eq!(report.terminal_failures, 0, "{}", report.summary());
+        assert_eq!(updates.load(Ordering::SeqCst), 2);
+        assert!(!runtime.journal.entries["971"].state_update_pending);
     }
 
     #[test]
@@ -5624,6 +5964,98 @@ done
             serde_json::from_slice(&fs::read(&store.journal_path).expect("read current journal"))
                 .expect("parse current journal");
         assert_eq!(persisted.entries.len(), 1);
+    }
+
+    #[test]
+    fn pending_turn_journal_version_prevents_older_runtime_false_completion() {
+        #[derive(serde::Deserialize)]
+        struct PreviousCompletionEntry {
+            identifier: String,
+            workspace_key: String,
+            state_update_target: Option<String>,
+            state_update_pending: bool,
+            state_update_attempts: u32,
+            state_update_exhausted: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct PreviousCompletionJournal {
+            version: u32,
+            identity: String,
+            entries: BTreeMap<String, PreviousCompletionEntry>,
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let workspace_root = dir.path().join("workspaces");
+        fs::create_dir_all(&workspace_root).expect("workspace root");
+        let state_root = dir.path().join("state");
+        let legacy_root = dir.path().join("legacy");
+        fs::create_dir_all(&legacy_root).expect("legacy state root");
+        fs::set_permissions(&legacy_root, fs::Permissions::from_mode(0o700))
+            .expect("secure legacy state root");
+        let store = RuntimeStateStore::open_with_paths(
+            &config,
+            &workspace_root,
+            state_root,
+            vec![legacy_root],
+        )
+        .expect("state store");
+        let journal = CompletionJournal {
+            version: 1,
+            identity: store.identity.clone(),
+            entries: BTreeMap::from([(
+                "issue-1".to_string(),
+                CompletionEntry {
+                    identifier: "APP-1".to_string(),
+                    workspace_key: "APP-1-1".to_string(),
+                    state_update_target: None,
+                    state_update_pending: false,
+                    state_update_attempts: 0,
+                    state_update_exhausted: false,
+                    refresh_pending: true,
+                    continue_after_refresh: false,
+                    continuation_pending: false,
+                },
+            )]),
+        };
+
+        write_journal_at(&store.journal_path, &journal).expect("write prior-format journal");
+        let upgraded = store.load().expect("upgrade pending turn journal");
+        assert_eq!(upgraded.version, 2);
+        assert!(upgraded.entries["issue-1"].refresh_pending);
+
+        let current: CompletionJournal =
+            serde_json::from_slice(&fs::read(&store.journal_path).expect("read current journal"))
+                .expect("parse current journal");
+        assert_eq!(current.version, 2);
+        assert!(current.entries["issue-1"].refresh_pending);
+        let legacy_path = &store.legacy_journals[0].path;
+        let mirror: CompletionJournal =
+            serde_json::from_slice(&fs::read(legacy_path).expect("read compatibility mirror"))
+                .expect("parse compatibility mirror");
+        assert_eq!(mirror.version, 2);
+        assert!(mirror.entries["issue-1"].refresh_pending);
+
+        let older_view: PreviousCompletionJournal =
+            serde_json::from_slice(&fs::read(legacy_path).expect("read older-reader view"))
+                .expect("old struct ignores unknown fields before checking version");
+        assert_eq!(older_view.version, 2);
+        assert_ne!(older_view.version, 1, "older runtime rejects this version");
+        assert_eq!(older_view.identity, mirror.identity);
+        assert_eq!(older_view.entries["issue-1"].identifier, "APP-1");
+        assert_eq!(older_view.entries["issue-1"].workspace_key, "APP-1-1");
+        assert_eq!(older_view.entries["issue-1"].state_update_target, None);
+        assert!(!older_view.entries["issue-1"].state_update_pending);
+        assert_eq!(older_view.entries["issue-1"].state_update_attempts, 0);
+        assert!(!older_view.entries["issue-1"].state_update_exhausted);
+
+        let reloaded = store
+            .load()
+            .expect("current runtime accepts journal version 2");
+        assert!(reloaded.entries["issue-1"].refresh_pending);
     }
 
     #[test]

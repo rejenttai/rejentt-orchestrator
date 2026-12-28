@@ -838,7 +838,10 @@ fn resolve_hook_executable_candidates_from(
             continue;
         }
         if resolved.starts_with(&workspace) {
-            return Err(WorkspaceError::UnsafeHookExecutable { path: resolved });
+            if resolved_candidates.is_empty() {
+                return Err(WorkspaceError::UnsafeHookExecutable { path: resolved });
+            }
+            break;
         }
         resolved_candidates.push(resolved);
     }
@@ -1120,6 +1123,42 @@ mod tests {
             .status()
             .expect("later candidate starts");
         assert!(status.success());
+    }
+
+    #[test]
+    fn trusted_hook_path_candidate_ignores_later_workspace_candidate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspaces/issue");
+        let trusted = dir.path().join("trusted-bin");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&trusted).expect("trusted PATH directory");
+        let trusted_hook = write_script(&trusted, "hook", "#!/bin/sh\nexit 0\n");
+        write_script(&workspace, "hook", "#!/bin/sh\nexit 99\n");
+        let path = std::env::join_paths([&trusted, &workspace]).expect("PATH value");
+
+        let candidates = resolve_hook_executable_candidates_from("hook", &workspace, &path)
+            .expect("a later workspace candidate must not reject an earlier trusted candidate");
+
+        assert_eq!(candidates, vec![trusted_hook]);
+    }
+
+    #[test]
+    fn workspace_hook_path_candidate_blocks_later_trusted_candidate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspaces/issue");
+        let trusted = dir.path().join("trusted-bin");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&trusted).expect("trusted PATH directory");
+        write_script(&workspace, "hook", "#!/bin/sh\nexit 99\n");
+        write_script(&trusted, "hook", "#!/bin/sh\nexit 0\n");
+        let path = std::env::join_paths([&workspace, &trusted]).expect("PATH value");
+
+        let result = resolve_hook_executable_candidates_from("hook", &workspace, &path);
+
+        assert!(
+            matches!(result, Err(WorkspaceError::UnsafeHookExecutable { .. })),
+            "workspace-local command must not be bypassed: {result:?}"
+        );
     }
 
     #[test]

@@ -1552,7 +1552,12 @@ while IFS= read -r line; do
       id=$((turn + 2))
       printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-%s"}}}\n' "$id" "$turn"
       if [ "$turn" -eq 1 ]; then
-        sleep 0.18
+        i=0
+        while [ "$i" -lt 24 ]; do
+          sleep 0.05
+          printf '%s\n' '{"jsonrpc":"2.0","method":"unknown/heartbeat","params":{}}'
+          i=$((i + 1))
+        done
         printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
       else
         while :; do
@@ -1567,8 +1572,8 @@ done
         );
         let supervisor = ProcessSupervisor::new().expect("supervisor");
         let mut options = options(&script, &workspace);
-        // Leave headroom for process startup and scheduler jitter so the first
-        // turn tests thread-deadline reuse instead of timing out during setup.
+        // Keep the first turn active past one second, then distinguish a shared
+        // deadline from one reset after that turn.
         options.max_turn_duration = Some(Duration::from_secs(2));
         let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
         let started = Instant::now();
@@ -1581,7 +1586,7 @@ done
             .expect_err("thread deadline must remain absolute");
 
         assert!(matches!(error, AppServerError::Timeout { .. }), "{error:?}");
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_millis(2_800));
         client.shutdown().expect("shutdown after timeout");
     }
 

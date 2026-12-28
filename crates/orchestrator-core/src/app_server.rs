@@ -20,7 +20,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,6 +31,8 @@ pub const MAX_APP_SERVER_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum number of stdout messages waiting for the RPC client to consume.
 const READER_QUEUE_CAPACITY: usize = 8;
+/// Maximum stdout bytes buffered across one session's reader, send, and queue.
+const READER_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum notifications buffered while waiting for an RPC response.
 const NOTIFICATION_QUEUE_MAX_COUNT: usize = 128;
 /// Maximum serialized bytes buffered while waiting for an RPC response.
@@ -213,7 +215,7 @@ pub struct AppServerClient {
     rx: Receiver<ReaderMessage>,
     reader: Option<thread::JoinHandle<()>>,
     reader_cancelled: Arc<AtomicBool>,
-    reader_overflow: Arc<AtomicBool>,
+    reader_buffered_bytes: Arc<AtomicUsize>,
     reaper: ProcessReaper,
     workspace: PathBuf,
     next_id: u64,
@@ -349,11 +351,11 @@ impl AppServerClient {
         let (tx, rx) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
         let cancelled = Arc::new(AtomicBool::new(false));
         let reader_cancelled = Arc::clone(&cancelled);
-        let overflow = Arc::new(AtomicBool::new(false));
-        let reader_overflow = Arc::clone(&overflow);
+        let buffered_bytes = Arc::new(AtomicUsize::new(0));
+        let reader_buffered_bytes = Arc::clone(&buffered_bytes);
         let reader = thread::Builder::new()
             .name("rejentt-app-server-reader".to_string())
-            .spawn(move || reader_loop(stdout, tx, reader_cancelled, reader_overflow));
+            .spawn(move || reader_loop(stdout, tx, reader_cancelled, reader_buffered_bytes));
         let reader = match reader {
             Ok(handle) => handle,
             Err(error) => {
@@ -380,7 +382,7 @@ impl AppServerClient {
             rx,
             reader: Some(reader),
             reader_cancelled: cancelled,
-            reader_overflow: overflow,
+            reader_buffered_bytes: buffered_bytes,
             reaper,
             workspace: canonical,
             next_id: 1,
@@ -419,11 +421,9 @@ impl AppServerClient {
     /// Requests cancellation and terminates the child process group.
     pub fn cancel(&mut self) -> Result<(), AppServerError> {
         self.cancel_flag.store(true, Ordering::SeqCst);
-        if self.cancelled {
-            return self.cleanup_result();
-        }
         self.cancelled = true;
         let _ = self.terminate_child();
+        self.join_reader();
         self.cleanup_result()
     }
 
@@ -440,7 +440,7 @@ impl AppServerClient {
     ) -> Result<TurnOutcome, AppServerError> {
         if self.is_cancelled() {
             self.cancelled = true;
-            return Err(AppServerError::Cancelled);
+            return Err(self.terminate_with_error(AppServerError::Cancelled));
         }
         let thread_id = match self.thread_id.clone() {
             Some(id) => id,
@@ -731,11 +731,6 @@ impl AppServerClient {
                 self.cancelled = true;
                 return Err(self.terminate_with_error(AppServerError::Cancelled));
             }
-            if self.reader_overflow.load(Ordering::SeqCst) {
-                return Err(self.terminate_with_error(AppServerError::ProtocolError {
-                    source: "server stdout reader queue limit exceeded".to_string(),
-                }));
-            }
             let now = Instant::now();
             let idle_remaining = if idle_timeout {
                 let last_activity = *self
@@ -767,6 +762,7 @@ impl AppServerClient {
             let poll = remaining.min(Duration::from_millis(25));
             match self.rx.recv_timeout(poll) {
                 Ok(ReaderMessage::Line(line)) => {
+                    release_reader_bytes(&self.reader_buffered_bytes, line.len());
                     record_activity(&self.activity);
                     return match serde_json::from_str(&line) {
                         Ok(value) => Ok(value),
@@ -923,7 +919,9 @@ impl AppServerClient {
 
     fn terminate_with_error(&mut self, error: AppServerError) -> AppServerError {
         self.close_stdin();
-        if let Err(source) = self.terminate_child() {
+        let termination = self.terminate_child();
+        self.join_reader();
+        if let Err(source) = termination {
             let combined = self.cleanup_failure.take().map_or_else(
                 || format!("{error}; cleanup failed: {source}"),
                 |existing| format!("{existing}; {error}; cleanup failed: {source}"),
@@ -985,6 +983,7 @@ impl AppServerClient {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+        drain_reader_queue(&self.rx, &self.reader_buffered_bytes);
     }
 
     fn cleanup_result(&self) -> Result<(), AppServerError> {
@@ -1111,14 +1110,15 @@ fn reader_loop(
     stdout: UnixStream,
     tx: mpsc::SyncSender<ReaderMessage>,
     cancelled: Arc<AtomicBool>,
-    overflow: Arc<AtomicBool>,
+    buffered_bytes: Arc<AtomicUsize>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut buffer = Vec::new();
     let mut over_limit = false;
     loop {
         if cancelled.load(Ordering::Relaxed) {
-            break;
+            release_reader_bytes(&buffered_bytes, buffer.len());
+            return;
         }
         let (consume_len, ended_line, eof) = match reader.fill_buf() {
             Ok([]) => (0, false, true),
@@ -1128,9 +1128,14 @@ fn reader_loop(
                 if !over_limit {
                     if buffer.len().saturating_add(consume_len) > MAX_APP_SERVER_LINE_BYTES {
                         over_limit = true;
-                        buffer.clear();
-                    } else {
+                        release_reader_bytes(&buffered_bytes, buffer.len());
+                        buffer = Vec::new();
+                    } else if reserve_reader_bytes(consume_len, &buffered_bytes, &cancelled, || {})
+                    {
                         buffer.extend_from_slice(&available[..consume_len]);
+                    } else {
+                        release_reader_bytes(&buffered_bytes, buffer.len());
+                        return;
                     }
                 }
                 (consume_len, newline.is_some(), false)
@@ -1140,33 +1145,47 @@ fn reader_loop(
                 continue;
             }
             Err(error) => {
-                let _ =
-                    send_reader_message(&tx, ReaderMessage::IoError(error.to_string()), &overflow);
+                release_reader_bytes(&buffered_bytes, buffer.len());
+                drop(buffer);
+                let _ = send_reader_message(
+                    &tx,
+                    ReaderMessage::IoError(error.to_string()),
+                    &cancelled,
+                    &buffered_bytes,
+                );
                 return;
             }
         };
         if eof {
             if over_limit {
-                if !send_reader_message(&tx, ReaderMessage::TooLong, &overflow) {
+                if !send_reader_message(&tx, ReaderMessage::TooLong, &cancelled, &buffered_bytes) {
                     return;
                 }
             } else if !buffer.is_empty() {
+                let line_bytes = buffer.len();
                 match String::from_utf8(std::mem::take(&mut buffer)) {
                     Ok(line) => {
-                        if !send_reader_message(&tx, ReaderMessage::Line(line), &overflow) {
+                        if !send_reader_message(
+                            &tx,
+                            ReaderMessage::Line(line),
+                            &cancelled,
+                            &buffered_bytes,
+                        ) {
                             return;
                         }
                     }
                     Err(_) => {
+                        release_reader_bytes(&buffered_bytes, line_bytes);
                         let _ = send_reader_message(
                             &tx,
                             ReaderMessage::IoError("server emitted non-UTF-8 output".to_string()),
-                            &overflow,
+                            &cancelled,
+                            &buffered_bytes,
                         );
                     }
                 }
             }
-            let _ = send_reader_message(&tx, ReaderMessage::Eof, &overflow);
+            let _ = send_reader_message(&tx, ReaderMessage::Eof, &cancelled, &buffered_bytes);
             return;
         }
         if consume_len > 0 {
@@ -1174,29 +1193,39 @@ fn reader_loop(
         }
         if ended_line {
             if over_limit {
-                if !send_reader_message(&tx, ReaderMessage::TooLong, &overflow) {
+                if !send_reader_message(&tx, ReaderMessage::TooLong, &cancelled, &buffered_bytes) {
                     return;
                 }
                 over_limit = false;
-                buffer.clear();
+                buffer = Vec::new();
             } else {
+                let reserved_bytes = buffer.len();
                 while buffer
                     .last()
                     .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
                 {
                     buffer.pop();
                 }
+                release_reader_bytes(&buffered_bytes, reserved_bytes - buffer.len());
+                let line_bytes = buffer.len();
                 match String::from_utf8(std::mem::take(&mut buffer)) {
                     Ok(line) => {
-                        if !send_reader_message(&tx, ReaderMessage::Line(line), &overflow) {
+                        if !send_reader_message(
+                            &tx,
+                            ReaderMessage::Line(line),
+                            &cancelled,
+                            &buffered_bytes,
+                        ) {
                             return;
                         }
                     }
                     Err(_) => {
+                        release_reader_bytes(&buffered_bytes, line_bytes);
                         let _ = send_reader_message(
                             &tx,
                             ReaderMessage::IoError("server emitted non-UTF-8 output".to_string()),
-                            &overflow,
+                            &cancelled,
+                            &buffered_bytes,
                         );
                         return;
                     }
@@ -1215,15 +1244,92 @@ fn record_activity(activity: &Mutex<Instant>) {
 fn send_reader_message(
     tx: &mpsc::SyncSender<ReaderMessage>,
     message: ReaderMessage,
-    overflow: &AtomicBool,
+    cancelled: &AtomicBool,
+    buffered_bytes: &AtomicUsize,
 ) -> bool {
-    match tx.try_send(message) {
-        Ok(()) => true,
-        Err(mpsc::TrySendError::Full(_)) => {
-            overflow.store(true, Ordering::SeqCst);
-            false
+    send_reader_message_with_backpressure_hook(tx, message, cancelled, buffered_bytes, || {})
+}
+
+fn send_reader_message_with_backpressure_hook(
+    tx: &mpsc::SyncSender<ReaderMessage>,
+    message: ReaderMessage,
+    cancelled: &AtomicBool,
+    buffered_bytes: &AtomicUsize,
+    mut on_backpressure: impl FnMut(),
+) -> bool {
+    let bytes = match &message {
+        ReaderMessage::Line(line) => line.len(),
+        ReaderMessage::TooLong | ReaderMessage::Eof | ReaderMessage::IoError(_) => 0,
+    };
+    let mut pending = message;
+    let mut reported_backpressure = false;
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            release_reader_bytes(buffered_bytes, bytes);
+            return false;
         }
-        Err(mpsc::TrySendError::Disconnected(_)) => false,
+        match tx.try_send(pending) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(message)) => {
+                pending = message;
+                if !reported_backpressure {
+                    on_backpressure();
+                    reported_backpressure = true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                release_reader_bytes(buffered_bytes, bytes);
+                return false;
+            }
+        }
+    }
+}
+
+fn reserve_reader_bytes(
+    bytes: usize,
+    buffered_bytes: &AtomicUsize,
+    cancelled: &AtomicBool,
+    mut on_backpressure: impl FnMut(),
+) -> bool {
+    let mut reported_backpressure = false;
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let current = buffered_bytes.load(Ordering::Acquire);
+        if current.saturating_add(bytes) <= READER_BUFFER_MAX_BYTES {
+            match buffered_bytes.compare_exchange_weak(
+                current,
+                current + bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(_) => continue,
+            }
+        }
+        if !reported_backpressure {
+            on_backpressure();
+            reported_backpressure = true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn release_reader_bytes(queued_bytes: &AtomicUsize, bytes: usize) {
+    if bytes > 0 {
+        let _ = queued_bytes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            Some(current.saturating_sub(bytes))
+        });
+    }
+}
+
+fn drain_reader_queue(rx: &Receiver<ReaderMessage>, queued_bytes: &AtomicUsize) {
+    while let Ok(message) = rx.try_recv() {
+        if let ReaderMessage::Line(line) = message {
+            release_reader_bytes(queued_bytes, line.len());
+        }
     }
 }
 
@@ -1456,6 +1562,216 @@ done
     }
 
     #[test]
+    fn stdout_reader_backpressure_preserves_turn_completion_after_notification_burst() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "stdout-reader-flood.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      i=0
+      while [ "$i" -lt 256 ]; do
+        printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"x"}}'
+        i=$((i + 1))
+      done
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut options = options(&script, &workspace);
+        options.read_timeout = Duration::from_secs(5);
+        let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
+        let outcome = client
+            .run_turn("work", Duration::from_secs(5))
+            .expect("stdout reader backpressure must preserve the turn");
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.turn_id, "turn-1");
+    }
+
+    #[test]
+    fn reader_backpressure_resumes_when_the_receiver_drains() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(
+            tx.try_send(ReaderMessage::Line("first".to_string()))
+                .is_ok()
+        );
+        let queued_bytes = Arc::new(AtomicUsize::new("first".len()));
+        queued_bytes.fetch_add("second".len(), Ordering::AcqRel);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_queued_bytes = Arc::clone(&queued_bytes);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (backpressure_tx, backpressure_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).expect("signal sender start");
+            let sent = send_reader_message_with_backpressure_hook(
+                &tx,
+                ReaderMessage::Line("second".to_string()),
+                &worker_cancelled,
+                &worker_queued_bytes,
+                || backpressure_tx.send(()).expect("signal full queue"),
+            );
+            done_tx.send(sent).expect("report sender result");
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("sender starts");
+        backpressure_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("sender observes full queue");
+        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        let first = rx.recv_timeout(Duration::from_secs(1)).expect("first line");
+        assert!(matches!(&first, ReaderMessage::Line(line) if line == "first"));
+        if let ReaderMessage::Line(line) = first {
+            release_reader_bytes(&queued_bytes, line.len());
+        }
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("sender resumes after drain")
+        );
+        worker.join().expect("sender thread joins");
+        let second = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("second line");
+        assert!(matches!(&second, ReaderMessage::Line(line) if line == "second"));
+        if let ReaderMessage::Line(line) = second {
+            release_reader_bytes(&queued_bytes, line.len());
+        }
+        assert_eq!(queued_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn reader_backpressure_stops_promptly_when_cancelled() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(
+            tx.try_send(ReaderMessage::Line("first".to_string()))
+                .is_ok()
+        );
+        let queued_bytes = Arc::new(AtomicUsize::new("first".len()));
+        queued_bytes.fetch_add("second".len(), Ordering::AcqRel);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_queued_bytes = Arc::clone(&queued_bytes);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (backpressure_tx, backpressure_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).expect("signal sender start");
+            let sent = send_reader_message_with_backpressure_hook(
+                &tx,
+                ReaderMessage::Line("second".to_string()),
+                &worker_cancelled,
+                &worker_queued_bytes,
+                || backpressure_tx.send(()).expect("signal full queue"),
+            );
+            done_tx.send(sent).expect("report sender result");
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("sender starts");
+        backpressure_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("sender observes full queue");
+        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(
+            !done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("cancelled sender returns")
+        );
+        worker.join().expect("sender thread joins");
+        let first = rx.try_recv().expect("first line remains queued");
+        assert!(matches!(&first, ReaderMessage::Line(line) if line == "first"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(queued_bytes.load(Ordering::Acquire), "first".len());
+    }
+
+    #[test]
+    fn reader_byte_budget_backpressures_a_max_sized_frame() {
+        let (tx, rx) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+        assert!(tx.try_send(ReaderMessage::Line("x".to_string())).is_ok());
+        let queued_bytes = Arc::new(AtomicUsize::new(1));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_queued_bytes = Arc::clone(&queued_bytes);
+        let (backpressure_tx, backpressure_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let reserved = reserve_reader_bytes(
+                MAX_APP_SERVER_LINE_BYTES,
+                &worker_queued_bytes,
+                &worker_cancelled,
+                || backpressure_tx.send(()).expect("signal byte budget full"),
+            );
+            let sent = reserved
+                && send_reader_message_with_backpressure_hook(
+                    &tx,
+                    ReaderMessage::Line("x".repeat(MAX_APP_SERVER_LINE_BYTES)),
+                    &worker_cancelled,
+                    &worker_queued_bytes,
+                    || {},
+                );
+            done_tx.send(sent).expect("report sender result");
+        });
+
+        backpressure_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("max-sized frame waits for byte budget");
+        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        let first = rx.recv_timeout(Duration::from_secs(1)).expect("first line");
+        assert!(matches!(&first, ReaderMessage::Line(line) if line == "x"));
+        if let ReaderMessage::Line(line) = first {
+            release_reader_bytes(&queued_bytes, line.len());
+        }
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("max-sized frame resumes after drain")
+        );
+        worker.join().expect("sender thread joins");
+        let large = rx.recv_timeout(Duration::from_secs(1)).expect("large line");
+        assert!(matches!(
+            &large,
+            ReaderMessage::Line(line) if line.len() == MAX_APP_SERVER_LINE_BYTES
+        ));
+        if let ReaderMessage::Line(line) = large {
+            release_reader_bytes(&queued_bytes, line.len());
+        }
+        assert_eq!(queued_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn draining_reader_queue_releases_all_line_bytes_after_shutdown() {
+        let (tx, rx) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+        let first = "first".to_string();
+        let second = "second".to_string();
+        let queued_bytes = AtomicUsize::new(first.len() + second.len());
+        assert!(tx.try_send(ReaderMessage::Line(first)).is_ok());
+        assert!(tx.try_send(ReaderMessage::Line(second)).is_ok());
+
+        drain_reader_queue(&rx, &queued_bytes);
+
+        assert_eq!(queued_bytes.load(Ordering::Acquire), 0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn rpc_response_timeout_is_not_extended_by_unrelated_notifications() {
         let (dir, workspace) = temp_workspace();
         let script = write_script(
@@ -1571,6 +1887,44 @@ done
 
         assert!(matches!(error, AppServerError::Timeout { .. }), "{error:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn cancellation_before_turn_start_terminates_child_and_joins_reader() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "pre-cancelled-turn.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut client = AppServerClient::start_with_cancel(
+            &options(&script, &workspace),
+            &supervisor,
+            Arc::clone(&cancelled),
+        )
+        .expect("start session");
+        cancelled.store(true, Ordering::SeqCst);
+
+        let error = client
+            .run_turn("work", Duration::from_secs(1))
+            .expect_err("pre-start cancellation must stop the session");
+
+        assert_eq!(error, AppServerError::Cancelled);
+        assert!(client.child.is_none(), "child process must be terminated");
+        assert!(client.reader.is_none(), "stdout reader must be joined");
+        client.cancel().expect("repeated cancellation is safe");
+        assert!(client.child.is_none());
+        assert!(client.reader.is_none());
     }
 
     #[test]

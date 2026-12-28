@@ -408,89 +408,22 @@ impl RuntimeStateStore {
 
     fn load(&self) -> Result<CompletionJournal, RuntimeError> {
         let current = match fs::read(&self.journal_path) {
-            Ok(bytes) => serde_json::from_slice::<CompletionJournal>(&bytes).map_err(|error| {
-                RuntimeError::RuntimeState {
+            Ok(bytes) => Some(serde_json::from_slice::<CompletionJournal>(&bytes).map_err(
+                |error| RuntimeError::RuntimeState {
                     source: format!("parse {}: {error}", self.journal_path.display()),
-                }
-            })?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut entries = BTreeMap::new();
-                let mut found_legacy = false;
-                for legacy in &self.legacy_journals {
-                    let bytes = match fs::read(&legacy.path) {
-                        Ok(bytes) => bytes,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => {
-                            return Err(RuntimeError::RuntimeState {
-                                source: format!(
-                                    "read legacy journal {}: {error}",
-                                    legacy.path.display()
-                                ),
-                            });
-                        }
-                    };
-                    if self.legacy_host_ambiguous {
-                        return Err(RuntimeError::RuntimeState {
-                            source: format!(
-                                "cannot safely migrate host-ambiguous GitHub journal {}",
-                                legacy.path.display()
-                            ),
-                        });
-                    }
-                    let journal =
-                        serde_json::from_slice::<CompletionJournal>(&bytes).map_err(|error| {
-                            RuntimeError::RuntimeState {
-                                source: format!(
-                                    "parse legacy journal {}: {error}",
-                                    legacy.path.display()
-                                ),
-                            }
-                        })?;
-                    if journal.version != 1 || journal.identity != legacy.identity {
-                        return Err(RuntimeError::RuntimeState {
-                            source: format!(
-                                "{} has an unsupported version or legacy scope",
-                                legacy.path.display()
-                            ),
-                        });
-                    }
-                    found_legacy = true;
-                    for (issue_id, entry) in journal.entries {
-                        if let Some(existing) = entries.get(&issue_id) {
-                            if existing != &entry {
-                                return Err(RuntimeError::RuntimeState {
-                                    source: format!(
-                                        "conflicting legacy completion entries for issue {issue_id}"
-                                    ),
-                                });
-                            }
-                        } else {
-                            entries.insert(issue_id, entry);
-                        }
-                    }
-                }
-                if found_legacy {
-                    let journal = CompletionJournal {
-                        version: 1,
-                        identity: self.identity.clone(),
-                        entries,
-                    };
-                    self.save(&journal)?;
-                    return Ok(journal);
-                }
-                CompletionJournal {
-                    version: 1,
-                    identity: self.identity.clone(),
-                    entries: BTreeMap::new(),
-                }
-            }
+                },
+            )?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(RuntimeError::RuntimeState {
                     source: format!("read {}: {error}", self.journal_path.display()),
                 });
             }
         };
-        if current.version != 1 || current.identity != self.identity {
+        if current
+            .as_ref()
+            .is_some_and(|journal| journal.version != 1 || journal.identity != self.identity)
+        {
             return Err(RuntimeError::RuntimeState {
                 source: format!(
                     "{} has an unsupported version or scope",
@@ -498,7 +431,66 @@ impl RuntimeStateStore {
                 ),
             });
         }
-        Ok(current)
+
+        let has_current = current.is_some();
+        let mut entries = current.map(|journal| journal.entries).unwrap_or_default();
+        let mut found_legacy = false;
+        for legacy in &self.legacy_journals {
+            let bytes = match fs::read(&legacy.path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(RuntimeError::RuntimeState {
+                        source: format!("read legacy journal {}: {error}", legacy.path.display()),
+                    });
+                }
+            };
+            if self.legacy_host_ambiguous {
+                return Err(RuntimeError::RuntimeState {
+                    source: format!(
+                        "cannot safely migrate host-ambiguous GitHub journal {}",
+                        legacy.path.display()
+                    ),
+                });
+            }
+            let journal = serde_json::from_slice::<CompletionJournal>(&bytes).map_err(|error| {
+                RuntimeError::RuntimeState {
+                    source: format!("parse legacy journal {}: {error}", legacy.path.display()),
+                }
+            })?;
+            if journal.version != 1 || journal.identity != legacy.identity {
+                return Err(RuntimeError::RuntimeState {
+                    source: format!(
+                        "{} has an unsupported version or legacy scope",
+                        legacy.path.display()
+                    ),
+                });
+            }
+            found_legacy = true;
+            for (issue_id, entry) in journal.entries {
+                if let Some(existing) = entries.get(&issue_id) {
+                    if existing != &entry {
+                        return Err(RuntimeError::RuntimeState {
+                            source: format!(
+                                "conflicting completion entries across current and legacy journals for issue {issue_id}"
+                            ),
+                        });
+                    }
+                } else {
+                    entries.insert(issue_id, entry);
+                }
+            }
+        }
+
+        let journal = CompletionJournal {
+            version: 1,
+            identity: self.identity.clone(),
+            entries,
+        };
+        if !has_current || found_legacy {
+            self.save(&journal)?;
+        }
+        Ok(journal)
     }
 
     fn save(&self, journal: &CompletionJournal) -> Result<(), RuntimeError> {
@@ -1982,6 +1974,7 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
     let mut last_turn = None;
     let mut turn_error = None;
     let mut was_cancelled = false;
+    let mut cancellation_cleanup_failed = false;
     let mut continue_after_exit = false;
     let mut journal_completion = false;
     let mut update_completed_state = false;
@@ -2009,14 +2002,34 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
         };
         last_turn = Some(outcome);
 
-        let refreshed_issue = match context.tracker.get_issue(&context.issue.id) {
+        let refreshed_issue = match context
+            .tracker
+            .get_issue_cancellable(&context.issue.id, &context.cancel)
+        {
             Ok(issue) => issue,
+            Err(TrackerError::Cancelled) => {
+                was_cancelled = true;
+                turn_error = Some("agent turn cancelled during tracker refresh".to_string());
+                break;
+            }
             Err(error) => {
+                cancellation_cleanup_failed = context.cancel.load(Ordering::SeqCst)
+                    && matches!(
+                        &error,
+                        TrackerError::IoError { operation, .. }
+                            if operation == "clean up gh process group"
+                    );
                 turn_error = Some(format!("tracker refresh after agent turn failed: {error}"));
                 break;
             }
         };
+        if context.cancel.load(Ordering::SeqCst) {
+            was_cancelled = true;
+            turn_error = Some("agent turn cancelled during tracker refresh".to_string());
+            break;
+        }
         let Some(refreshed_issue) = refreshed_issue else {
+            cleanup_workspace = true;
             break;
         };
         if issue_is_terminal(&context.config, &refreshed_issue) {
@@ -2054,7 +2067,8 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
     }
     let shutdown_result = client.shutdown();
     if let Some(error) = turn_error {
-        if was_cancelled || context.cancel.load(Ordering::SeqCst) {
+        if (was_cancelled || context.cancel.load(Ordering::SeqCst)) && !cancellation_cleanup_failed
+        {
             return match shutdown_result {
                 Ok(()) => WorkerOutcome::Cancelled,
                 Err(cleanup) => WorkerOutcome::Failed {
@@ -2416,6 +2430,60 @@ done
             .expect("second run");
         assert_eq!(report.completed, 0);
         assert_eq!(report.cycles, 1);
+    }
+
+    #[test]
+    fn issue_deleted_during_turn_cleans_workspace() {
+        struct DeletedIssueStore {
+            issue: TrackerIssue,
+        }
+        impl IssueStore for DeletedIssueStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.clone()])
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Ok(None)
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                panic!("a deleted issue must not receive a state update")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let marker = dir.path().join("turn-started");
+        write_issues(
+            &tracker_path,
+            &serde_json::json!([{
+                "id":"190", "identifier":"APP-190", "title":"Deleted in flight", "state":"todo"
+            }]),
+        );
+        let script = write_script(
+            dir.path(),
+            "codex.sh",
+            &success_script(&marker.display().to_string()),
+        );
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::new(DeletedIssueStore {
+            issue: TrackerIssue::new("190", "APP-190", "Deleted in flight", "todo"),
+        });
+
+        let report = runtime
+            .run(RuntimeOptions {
+                once: true,
+                ..RuntimeOptions::default()
+            })
+            .expect("run deleted issue");
+
+        assert_eq!(report.dispatched, 1, "{}", report.summary());
+        assert!(marker.exists(), "agent did not complete its turn");
+        let workspaces = dir.path().join("workspaces");
+        assert_eq!(
+            fs::read_dir(workspaces).expect("workspace root").count(),
+            0,
+            "workspace for a deleted issue must be removed"
+        );
     }
 
     #[test]
@@ -2893,6 +2961,97 @@ done
             started.elapsed()
         );
         assert_eq!(report.cancelled, 1, "{}", report.summary());
+    }
+
+    #[test]
+    fn shutdown_cancels_blocked_github_refresh_and_reaps_cli_process() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let app_server_marker = dir.path().join("turn-started");
+        let refresh_marker = dir.path().join("refresh-started");
+        let refresh_pid = dir.path().join("refresh-pid");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let app_server = write_script(
+            dir.path(),
+            "codex.sh",
+            &success_script(&app_server_marker.display().to_string()),
+        );
+        let gh = write_script(
+            dir.path(),
+            "gh.sh",
+            &format!(
+                r#"#!/bin/sh
+query=
+for arg in "$@"; do
+  case "$arg" in
+    query=*) query=${{arg#query=}} ;;
+  esac
+done
+case "$query" in
+  *'issues(first: 100'*)
+    printf '%s\n' '{{"number":42,"title":"Cancelable refresh","body":"","state":"OPEN","created_at":"2026-01-01T00:00:00Z","url":"https://github.com/acme/project/issues/42","labels":[],"labelsHasNextPage":false,"blockedBy":[],"blockedByHasNextPage":false}}'
+    ;;
+  *'issue(number: $number)'*)
+    printf '%s\n' "$$" > "{}"
+    printf '%s\n' started > "{}"
+    exec sleep 30
+    ;;
+esac
+"#,
+                refresh_pid.display(),
+                refresh_marker.display()
+            ),
+        );
+        let mut config = base_config(dir.path(), &tracker_path, &app_server);
+        config.tracker.provider = "github-cli".to_string();
+        config.tracker.repo = Some("acme/project".to_string());
+        config.tracker.active_states = vec!["open".to_string()];
+        config.tracker.completed_state = None;
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::new(
+            crate::tracker::GitHubCliIssueStore::new("acme/project")
+                .with_gh_executable(gh.display().to_string())
+                .with_command_timeout(Duration::from_secs(30))
+                .with_supervisor(runtime.supervisor.clone()),
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let runner_shutdown = Arc::clone(&shutdown);
+        let started = Instant::now();
+        let runner = thread::spawn(move || {
+            runtime.run(RuntimeOptions {
+                shutdown: Some(runner_shutdown),
+                ..RuntimeOptions::default()
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !refresh_marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            refresh_marker.exists(),
+            "post-turn GitHub issue refresh did not start"
+        );
+        shutdown.store(true, Ordering::SeqCst);
+        let report = runner.join().expect("runtime thread").expect("run");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "shutdown waited for the GitHub command timeout: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.pending_after_drain, 0, "{}", report.summary());
+        assert_eq!(report.cancelled, 1, "{}", report.summary());
+        let pid: u32 = fs::read_to_string(refresh_pid)
+            .expect("read GitHub CLI process ID")
+            .trim()
+            .parse()
+            .expect("parse GitHub CLI process ID");
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("check GitHub CLI process");
+        assert!(!alive.success(), "GitHub CLI process was not reaped");
     }
 
     #[test]
@@ -3849,7 +4008,7 @@ done
     }
 
     #[test]
-    fn conflicting_legacy_journals_fail_closed_without_overwriting_either() {
+    fn conflicting_current_and_legacy_journals_fail_closed_without_overwriting_either() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tracker_path = dir.path().join("issues.json");
         write_issues(&tracker_path, &serde_json::json!([]));
@@ -3906,12 +4065,31 @@ done
             vec![first_root, second_root],
         )
         .expect("new state store");
+        let mut current_entries = BTreeMap::new();
+        let current_entry = CompletionEntry {
+            identifier: "APP-1".to_string(),
+            workspace_key: "APP-1-deadbeef".to_string(),
+            state_update_target: Some("done".to_string()),
+            state_update_pending: true,
+            state_update_attempts: 1,
+            state_update_exhausted: false,
+        };
+        current_entries.insert("issue-1".to_string(), current_entry.clone());
+        write_journal_at(
+            &store.journal_path,
+            &CompletionJournal {
+                version: 1,
+                identity: store.identity.clone(),
+                entries: current_entries,
+            },
+        )
+        .expect("write current journal");
         let error = store
             .load()
             .expect_err("conflicting state must fail closed");
 
         assert!(
-            matches!(error, RuntimeError::RuntimeState { ref source } if source.contains("conflicting legacy completion entries")),
+            matches!(error, RuntimeError::RuntimeState { ref source } if source.contains("conflicting completion entries")),
             "{error}"
         );
         for (path, attempts) in [(&first_path, 2), (&second_path, 3)] {
@@ -3920,10 +4098,83 @@ done
                     .expect("original journal remains valid");
             assert_eq!(journal.entries["issue-1"].state_update_attempts, attempts);
         }
-        assert!(
-            !store.journal_path.exists(),
-            "conflict must not write new journal"
+        let current: CompletionJournal =
+            serde_json::from_slice(&fs::read(&store.journal_path).expect("read current journal"))
+                .expect("current journal remains valid");
+        assert_eq!(current.entries["issue-1"].state_update_attempts, 1);
+    }
+
+    #[test]
+    fn existing_current_journal_merges_disjoint_legacy_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let workspace_root = dir.path().join("workspaces");
+        fs::create_dir_all(&workspace_root).expect("workspace root");
+        let old_root = dir.path().join("old-state");
+        fs::create_dir_all(&old_root).expect("legacy state root");
+        fs::set_permissions(&old_root, fs::Permissions::from_mode(0o700))
+            .expect("secure legacy state root");
+        let store = RuntimeStateStore::open_with_paths(
+            &config,
+            &workspace_root,
+            dir.path().join("new-state"),
+            vec![old_root.clone()],
+        )
+        .expect("new state store");
+        let old_scope = legacy_tracker_scope(&config).expect("legacy scope");
+        let old_identity = format!(
+            "version=1\nprovider={}\ntracker={old_scope}\nworkspace={}",
+            config.tracker.provider.trim().to_ascii_lowercase(),
+            workspace_root.display()
         );
+        let old_path = old_root.join(format!("runtime-{}.json", state_key(&old_identity)));
+        let current_entry = CompletionEntry {
+            identifier: "APP-1".to_string(),
+            workspace_key: "APP-1-deadbeef".to_string(),
+            state_update_target: None,
+            state_update_pending: false,
+            state_update_attempts: 0,
+            state_update_exhausted: false,
+        };
+        let legacy_entry = CompletionEntry {
+            identifier: "APP-2".to_string(),
+            workspace_key: "APP-2-cafefeed".to_string(),
+            state_update_target: Some("done".to_string()),
+            state_update_pending: true,
+            state_update_attempts: 2,
+            state_update_exhausted: false,
+        };
+        write_journal_at(
+            &store.journal_path,
+            &CompletionJournal {
+                version: 1,
+                identity: store.identity.clone(),
+                entries: BTreeMap::from([("issue-1".to_string(), current_entry)]),
+            },
+        )
+        .expect("write current journal");
+        write_journal_at(
+            &old_path,
+            &CompletionJournal {
+                version: 1,
+                identity: old_identity,
+                entries: BTreeMap::from([("issue-2".to_string(), legacy_entry)]),
+            },
+        )
+        .expect("write legacy journal");
+
+        let merged = store.load().expect("merge current and legacy journals");
+
+        assert_eq!(merged.entries["issue-1"].identifier, "APP-1");
+        assert_eq!(merged.entries["issue-2"].identifier, "APP-2");
+        let persisted: CompletionJournal = serde_json::from_slice(
+            &fs::read(&store.journal_path).expect("read merged current journal"),
+        )
+        .expect("parse merged journal");
+        assert_eq!(persisted.entries.len(), 2);
     }
 
     #[test]
@@ -3966,6 +4217,15 @@ done
             Some("github.com".to_string()),
         )
         .expect("new state store");
+        write_journal_at(
+            &store.journal_path,
+            &CompletionJournal {
+                version: 1,
+                identity: store.identity.clone(),
+                entries: BTreeMap::new(),
+            },
+        )
+        .expect("write current journal");
         let error = store
             .load()
             .expect_err("unknown host must not import old scope");

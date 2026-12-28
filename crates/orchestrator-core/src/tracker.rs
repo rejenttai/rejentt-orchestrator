@@ -58,6 +58,8 @@ pub enum TrackerError {
         /// The underlying error message.
         source: String,
     },
+    /// The caller cancelled an in-flight tracker operation.
+    Cancelled,
     /// The tracker returned a rate-limit response.
     RateLimited {
         /// Suggested retry-after duration in seconds.
@@ -79,6 +81,7 @@ impl std::fmt::Display for TrackerError {
             TrackerError::IoError { operation, source } => {
                 write!(f, "tracker IO error during {operation}: {source}")
             }
+            TrackerError::Cancelled => write!(f, "tracker operation cancelled"),
             TrackerError::RateLimited {
                 retry_after_seconds,
             } => {
@@ -475,6 +478,18 @@ pub trait IssueStore: Send + Sync {
     /// Fetches a single issue by opaque ID.
     fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError>;
 
+    /// Fetches an issue while observing worker cancellation when supported.
+    fn get_issue_cancellable(
+        &self,
+        id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<TrackerIssue>, TrackerError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(TrackerError::Cancelled);
+        }
+        self.get_issue(id)
+    }
+
     /// Updates the provider-native state for an issue.
     fn set_issue_state(&self, id: &str, state: &str) -> Result<(), TrackerError>;
 }
@@ -773,6 +788,14 @@ impl GitHubCliIssueStore {
     }
 
     fn run_gh(&self, args: &[&str]) -> Result<String, TrackerError> {
+        self.run_gh_cancellable(args, None)
+    }
+
+    fn run_gh_cancellable(
+        &self,
+        args: &[&str],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, TrackerError> {
         let supervisor = match &self.supervisor {
             Some(supervisor) => supervisor.clone(),
             None => ProcessSupervisor::new().map_err(|error| TrackerError::IoError {
@@ -871,7 +894,12 @@ impl GitHubCliIssueStore {
         let deadline = Instant::now().checked_add(self.command_timeout);
         let mut wait_error = None;
         let mut timed_out = false;
+        let mut cancelled_by_request = false;
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                cancelled_by_request = true;
+                break;
+            }
             match process::unreaped_child_exited(pid) {
                 Ok(true) => break,
                 Ok(false) if deadline.is_none_or(|deadline| Instant::now() >= deadline) => {
@@ -887,7 +915,11 @@ impl GitHubCliIssueStore {
         }
         let termination =
             process::terminate_child_process_for_workspace(child, &supervisor.reaper(), None);
-        if timed_out || wait_error.is_some() || termination.cleanup_error.is_some() {
+        if timed_out
+            || cancelled_by_request
+            || wait_error.is_some()
+            || termination.cleanup_error.is_some()
+        {
             cancelled.store(true, Ordering::SeqCst);
         } else {
             // The leader may have exited before the reader threads were
@@ -910,6 +942,9 @@ impl GitHubCliIssueStore {
                 operation: "clean up gh process group".to_string(),
                 source,
             });
+        }
+        if cancelled_by_request {
+            return Err(TrackerError::Cancelled);
         }
         if let Some(source) = wait_error {
             return Err(TrackerError::IoError {
@@ -1290,6 +1325,44 @@ impl IssueStore for GitHubCliIssueStore {
     }
 
     fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+        self.get_issue_with_cancel(id, None)
+    }
+
+    fn get_issue_cancellable(
+        &self,
+        id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<TrackerIssue>, TrackerError> {
+        self.get_issue_with_cancel(id, Some(cancel))
+    }
+
+    fn set_issue_state(&self, id: &str, state: &str) -> Result<(), TrackerError> {
+        let number: u64 = id.parse().map_err(|_| TrackerError::InvalidId {
+            raw: id.to_string(),
+        })?;
+        let number_arg = number.to_string();
+        let normalized = state.trim().to_ascii_lowercase();
+        let subcommand = match normalized.as_str() {
+            "closed" | "close" | "done" => "close",
+            "open" | "opened" | "reopen" => "reopen",
+            _ => {
+                return Err(TrackerError::IoError {
+                    operation: "set github issue state".to_string(),
+                    source: format!("unsupported GitHub state mapping: {state}"),
+                });
+            }
+        };
+        self.run_gh(&["issue", subcommand, &number_arg, "--repo", &self.repo])?;
+        Ok(())
+    }
+}
+
+impl GitHubCliIssueStore {
+    fn get_issue_with_cancel(
+        &self,
+        id: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<TrackerIssue>, TrackerError> {
         let number: u64 = id.parse().map_err(|_| TrackerError::InvalidId {
             raw: id.to_string(),
         })?;
@@ -1298,20 +1371,23 @@ impl IssueStore for GitHubCliIssueStore {
         let name_arg = format!("name={name}");
         let number_arg = format!("number={number}");
         let query_arg = format!("query={GH_VIEW_ISSUE_QUERY}");
-        let json = match self.run_gh(&[
-            "api",
-            "graphql",
-            "-F",
-            &owner_arg,
-            "-F",
-            &name_arg,
-            "-F",
-            &number_arg,
-            "-f",
-            &query_arg,
-            "--jq",
-            GH_VIEW_ISSUE_FILTER,
-        ]) {
+        let json = match self.run_gh_cancellable(
+            &[
+                "api",
+                "graphql",
+                "-F",
+                &owner_arg,
+                "-F",
+                &name_arg,
+                "-F",
+                &number_arg,
+                "-f",
+                &query_arg,
+                "--jq",
+                GH_VIEW_ISSUE_FILTER,
+            ],
+            cancel,
+        ) {
             Ok(json) => json,
             Err(TrackerError::IoError { source, .. })
                 if source
@@ -1333,26 +1409,6 @@ impl IssueStore for GitHubCliIssueStore {
         }
         let issue = Self::parse_github_issue_with_dependencies(&value)?;
         Ok(Some(issue))
-    }
-
-    fn set_issue_state(&self, id: &str, state: &str) -> Result<(), TrackerError> {
-        let number: u64 = id.parse().map_err(|_| TrackerError::InvalidId {
-            raw: id.to_string(),
-        })?;
-        let number_arg = number.to_string();
-        let normalized = state.trim().to_ascii_lowercase();
-        let subcommand = match normalized.as_str() {
-            "closed" | "close" | "done" => "close",
-            "open" | "opened" | "reopen" => "reopen",
-            _ => {
-                return Err(TrackerError::IoError {
-                    operation: "set github issue state".to_string(),
-                    source: format!("unsupported GitHub state mapping: {state}"),
-                });
-            }
-        };
-        self.run_gh(&["issue", subcommand, &number_arg, "--repo", &self.repo])?;
-        Ok(())
     }
 }
 

@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -202,7 +202,14 @@ struct CompletionJournal {
 struct RuntimeStateStore {
     identity: String,
     journal_path: PathBuf,
+    legacy_journals: Vec<LegacyJournal>,
+    legacy_host_ambiguous: bool,
     _locks: Vec<File>,
+}
+
+struct LegacyJournal {
+    identity: String,
+    path: PathBuf,
 }
 
 impl RuntimeStateStore {
@@ -211,8 +218,41 @@ impl RuntimeStateStore {
         workspace_root: &Path,
         state_root: Option<&Path>,
     ) -> Result<Self, RuntimeError> {
+        let base = match state_root {
+            Some(path) => path.to_path_buf(),
+            None => state_directory()?,
+        };
+        let legacy_roots = if state_root.is_some() {
+            Vec::new()
+        } else {
+            legacy_state_directories()?
+        };
+        Self::open_with_paths(config, workspace_root, base, legacy_roots)
+    }
+
+    fn open_with_paths(
+        config: &OrchestratorConfig,
+        workspace_root: &Path,
+        base: PathBuf,
+        legacy_roots: Vec<PathBuf>,
+    ) -> Result<Self, RuntimeError> {
+        Self::open_with_paths_and_host(
+            config,
+            workspace_root,
+            base,
+            legacy_roots,
+            std::env::var("GH_HOST").ok(),
+        )
+    }
+
+    fn open_with_paths_and_host(
+        config: &OrchestratorConfig,
+        workspace_root: &Path,
+        base: PathBuf,
+        legacy_roots: Vec<PathBuf>,
+        github_host: Option<String>,
+    ) -> Result<Self, RuntimeError> {
         let provider = config.tracker.provider.trim().to_ascii_lowercase();
-        let github_host = std::env::var("GH_HOST").ok();
         let tracker_scope = tracker_scope(config, github_host.as_deref())?;
         let identity = format!(
             "version=1\nprovider={provider}\ntracker={tracker_scope}\nworkspace={}",
@@ -223,10 +263,6 @@ impl RuntimeStateStore {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let base = match state_root {
-            Some(path) => path.to_path_buf(),
-            None => state_directory()?,
-        };
         fs::create_dir_all(&base).map_err(|error| RuntimeError::RuntimeState {
             source: format!("create state directory {}: {error}", base.display()),
         })?;
@@ -243,12 +279,14 @@ impl RuntimeStateStore {
                 source: format!("secure state directory {}: {error}", base.display()),
             }
         })?;
-        let tracker_identity = format!("version=1\nprovider={provider}\ntracker={tracker_scope}");
-        let tracker_digest = Sha256::digest(tracker_identity.as_bytes());
-        let tracker_key = tracker_digest[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let state_owner = fs::metadata(&base)
+            .map_err(|error| RuntimeError::RuntimeState {
+                source: format!("inspect state directory owner {}: {error}", base.display()),
+            })?
+            .uid();
+        let tracker_key = state_key(&format!(
+            "version=1\nprovider={provider}\ntracker={tracker_scope}"
+        ));
         let workspace_digest = Sha256::digest(workspace_root.as_os_str().as_encoded_bytes());
         let workspace_key = workspace_digest[..16]
             .iter()
@@ -264,7 +302,61 @@ impl RuntimeStateStore {
                 format!("workspace {}", workspace_root.display()),
             ),
         ];
+        let legacy_tracker_scope = legacy_tracker_scope(config)?;
+        let legacy_tracker_key = state_key(&format!(
+            "version=1\nprovider={provider}\ntracker={legacy_tracker_scope}"
+        ));
+        let mut legacy_roots = legacy_roots;
+        legacy_roots.sort();
+        legacy_roots.dedup();
+        let mut state_roots = vec![base.clone()];
+        for root in legacy_roots {
+            if root == base {
+                continue;
+            }
+            match fs::symlink_metadata(&root) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                    return Err(RuntimeError::RuntimeState {
+                        source: format!(
+                            "legacy state directory {} is not a real directory",
+                            root.display()
+                        ),
+                    });
+                }
+                Ok(metadata) => {
+                    if metadata.uid() != state_owner || metadata.permissions().mode() & 0o077 != 0 {
+                        return Err(RuntimeError::RuntimeState {
+                            source: format!(
+                                "legacy state directory {} must be owned by the runtime user and private",
+                                root.display()
+                            ),
+                        });
+                    }
+                    state_roots.push(root);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(RuntimeError::RuntimeState {
+                        source: format!(
+                            "inspect legacy state directory {}: {error}",
+                            root.display()
+                        ),
+                    });
+                }
+            }
+        }
+        for root in &state_roots {
+            lock_specs.push((
+                root.join(format!("tracker-{legacy_tracker_key}.lock")),
+                format!("legacy tracker scope {provider}:{legacy_tracker_scope}"),
+            ));
+            lock_specs.push((
+                root.join(format!("workspace-{workspace_key}.lock")),
+                format!("legacy workspace {}", workspace_root.display()),
+            ));
+        }
         lock_specs.sort_by(|left, right| left.0.cmp(&right.0));
+        lock_specs.dedup_by(|left, right| left.0 == right.0);
         let mut locks = Vec::with_capacity(lock_specs.len());
         for (lock_path, scope) in lock_specs {
             let lock = OpenOptions::new()
@@ -292,32 +384,91 @@ impl RuntimeStateStore {
             locks.push(lock);
         }
         let journal_path = base.join(format!("runtime-{key}.json"));
+        let legacy_identity = format!(
+            "version=1\nprovider={provider}\ntracker={legacy_tracker_scope}\nworkspace={}",
+            workspace_root.display()
+        );
+        let legacy_key = state_key(&legacy_identity);
+        let legacy_journals = state_roots
+            .into_iter()
+            .map(|root| LegacyJournal {
+                identity: legacy_identity.clone(),
+                path: root.join(format!("runtime-{legacy_key}.json")),
+            })
+            .filter(|legacy| legacy.path != journal_path)
+            .collect();
         Ok(Self {
             identity,
             journal_path,
+            legacy_journals,
+            legacy_host_ambiguous: provider == "github-cli",
             _locks: locks,
         })
     }
 
     fn load(&self) -> Result<CompletionJournal, RuntimeError> {
-        let journal = match fs::read(&self.journal_path) {
+        let current = match fs::read(&self.journal_path) {
             Ok(bytes) => serde_json::from_slice::<CompletionJournal>(&bytes).map_err(|error| {
                 RuntimeError::RuntimeState {
                     source: format!("parse {}: {error}", self.journal_path.display()),
                 }
             })?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => CompletionJournal {
-                version: 1,
-                identity: self.identity.clone(),
-                entries: BTreeMap::new(),
-            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                for legacy in &self.legacy_journals {
+                    let bytes = match fs::read(&legacy.path) {
+                        Ok(bytes) => bytes,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => {
+                            return Err(RuntimeError::RuntimeState {
+                                source: format!(
+                                    "read legacy journal {}: {error}",
+                                    legacy.path.display()
+                                ),
+                            });
+                        }
+                    };
+                    if self.legacy_host_ambiguous {
+                        return Err(RuntimeError::RuntimeState {
+                            source: format!(
+                                "cannot safely migrate host-ambiguous GitHub journal {}",
+                                legacy.path.display()
+                            ),
+                        });
+                    }
+                    let mut journal =
+                        serde_json::from_slice::<CompletionJournal>(&bytes).map_err(|error| {
+                            RuntimeError::RuntimeState {
+                                source: format!(
+                                    "parse legacy journal {}: {error}",
+                                    legacy.path.display()
+                                ),
+                            }
+                        })?;
+                    if journal.version != 1 || journal.identity != legacy.identity {
+                        return Err(RuntimeError::RuntimeState {
+                            source: format!(
+                                "{} has an unsupported version or legacy scope",
+                                legacy.path.display()
+                            ),
+                        });
+                    }
+                    journal.identity = self.identity.clone();
+                    self.save(&journal)?;
+                    return Ok(journal);
+                }
+                CompletionJournal {
+                    version: 1,
+                    identity: self.identity.clone(),
+                    entries: BTreeMap::new(),
+                }
+            }
             Err(error) => {
                 return Err(RuntimeError::RuntimeState {
                     source: format!("read {}: {error}", self.journal_path.display()),
                 });
             }
         };
-        if journal.version != 1 || journal.identity != self.identity {
+        if current.version != 1 || current.identity != self.identity {
             return Err(RuntimeError::RuntimeState {
                 source: format!(
                     "{} has an unsupported version or scope",
@@ -325,7 +476,7 @@ impl RuntimeStateStore {
                 ),
             });
         }
-        Ok(journal)
+        Ok(current)
     }
 
     fn save(&self, journal: &CompletionJournal) -> Result<(), RuntimeError> {
@@ -334,34 +485,45 @@ impl RuntimeStateStore {
                 source: "refusing to write a journal for a different scope".to_string(),
             });
         }
-        let bytes =
-            serde_json::to_vec_pretty(journal).map_err(|error| RuntimeError::RuntimeState {
-                source: format!("serialize completion journal: {error}"),
-            })?;
-        let temp_path = self.journal_path.with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            fs::rename(&temp_path, &self.journal_path)?;
-            File::open(self.journal_path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(RuntimeError::RuntimeState {
-                source: format!("persist {}: {error}", self.journal_path.display()),
-            });
+        write_journal_at(&self.journal_path, journal)?;
+        if !self.legacy_host_ambiguous {
+            for legacy in &self.legacy_journals {
+                let mut legacy_copy = journal.clone();
+                legacy_copy.identity = legacy.identity.clone();
+                write_journal_at(&legacy.path, &legacy_copy)?;
+            }
         }
         Ok(())
     }
+}
+
+fn write_journal_at(path: &Path, journal: &CompletionJournal) -> Result<(), RuntimeError> {
+    let bytes = serde_json::to_vec_pretty(journal).map_err(|error| RuntimeError::RuntimeState {
+        source: format!("serialize completion journal: {error}"),
+    })?;
+    let temp_path = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temp_path, path)?;
+        File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(RuntimeError::RuntimeState {
+            source: format!("persist {}: {error}", path.display()),
+        });
+    }
+    Ok(())
 }
 
 fn tracker_scope(
@@ -406,6 +568,27 @@ fn tracker_scope(
     }
 }
 
+fn legacy_tracker_scope(config: &OrchestratorConfig) -> Result<String, RuntimeError> {
+    let provider = config.tracker.provider.trim().to_ascii_lowercase();
+    if provider == "github-cli" {
+        return Ok(config
+            .tracker
+            .repo
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase());
+    }
+    tracker_scope(config, None)
+}
+
+fn state_key(identity: &str) -> String {
+    Sha256::digest(identity.as_bytes())[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn state_directory() -> Result<PathBuf, RuntimeError> {
     let home = std::env::var_os("HOME").ok_or_else(|| RuntimeError::RuntimeState {
         source: "HOME is not available".to_string(),
@@ -414,6 +597,28 @@ fn state_directory() -> Result<PathBuf, RuntimeError> {
         .join(".local")
         .join("state")
         .join("rejentt-orchestrator"))
+}
+
+fn legacy_state_directories() -> Result<Vec<PathBuf>, RuntimeError> {
+    let home = std::env::var_os("HOME").ok_or_else(|| RuntimeError::RuntimeState {
+        source: "HOME is not available".to_string(),
+    })?;
+    let mut roots = Vec::new();
+    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
+        let path = PathBuf::from(path);
+        if path.is_absolute() {
+            roots.push(path.join("rejentt-orchestrator"));
+        }
+    }
+    roots.push(
+        PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("rejentt-orchestrator"),
+    );
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1666,11 +1871,7 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
         startup_timeout: Duration::from_secs(context.config.agent.startup_timeout_seconds),
         read_timeout: Duration::from_secs(context.config.agent.read_timeout_seconds),
         turn_timeout: Duration::from_secs(context.config.agent.turn_timeout_seconds),
-        max_turn_duration: context
-            .config
-            .agent
-            .max_turn_duration_seconds
-            .map(Duration::from_secs),
+        max_turn_duration: Some(effective_turn_cap(&context.config)),
     };
     let mut client = match AppServerClient::start_with_cancel_and_activity(
         &options,
@@ -1715,6 +1916,15 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
             }
         }
     }
+}
+
+fn effective_turn_cap(config: &OrchestratorConfig) -> Duration {
+    Duration::from_secs(
+        config
+            .agent
+            .max_turn_duration_seconds
+            .unwrap_or(config.scheduler.default_timeout_seconds),
+    )
 }
 
 fn priority_rank(priority: Option<i64>) -> i64 {
@@ -2550,6 +2760,14 @@ done
     }
 
     #[test]
+    fn scheduler_timeout_is_the_default_turn_cap_and_agent_can_override_it() {
+        let mut config = OrchestratorConfig::default();
+        assert_eq!(effective_turn_cap(&config), Duration::from_secs(300));
+        config.agent.max_turn_duration_seconds = Some(42);
+        assert_eq!(effective_turn_cap(&config), Duration::from_secs(42));
+    }
+
+    #[test]
     fn workspace_keys_are_deterministic_and_safe() {
         let issue = TrackerIssue::new("9", "../weird identifier#1", "Title", "todo");
         let key = workspace_key(&issue);
@@ -3169,5 +3387,152 @@ done
         assert_eq!(public_host, "github.com/exampleorg/project");
         assert_eq!(enterprise_host, "ghe.example.com/exampleorg/project");
         assert_ne!(public_host, enterprise_host);
+    }
+
+    #[test]
+    fn legacy_state_path_and_scope_migrate_completion_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let workspace_root = dir.path().join("workspaces");
+        fs::create_dir_all(&workspace_root).expect("workspace root");
+        let old_root = dir.path().join("old-state");
+        let new_root = dir.path().join("new-state");
+        fs::create_dir_all(&old_root).expect("legacy state root");
+        fs::set_permissions(&old_root, fs::Permissions::from_mode(0o700))
+            .expect("secure legacy state root");
+
+        let provider = config.tracker.provider.trim().to_ascii_lowercase();
+        let old_scope = legacy_tracker_scope(&config).expect("legacy scope");
+        let legacy_identity = format!(
+            "version=1\nprovider={provider}\ntracker={old_scope}\nworkspace={}",
+            workspace_root.display()
+        );
+        let legacy_path = old_root.join(format!("runtime-{}.json", state_key(&legacy_identity)));
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "issue-1".to_string(),
+            CompletionEntry {
+                identifier: "APP-1".to_string(),
+                workspace_key: "APP-1-deadbeef".to_string(),
+                state_update_target: Some("done".to_string()),
+                state_update_pending: true,
+                state_update_attempts: 2,
+                state_update_exhausted: false,
+            },
+        );
+        write_journal_at(
+            &legacy_path,
+            &CompletionJournal {
+                version: 1,
+                identity: legacy_identity.clone(),
+                entries,
+            },
+        )
+        .expect("write old journal");
+
+        let store = RuntimeStateStore::open_with_paths(
+            &config,
+            &workspace_root,
+            new_root,
+            vec![old_root.clone()],
+        )
+        .expect("new state store");
+        let migrated = store.load().expect("migrate journal");
+
+        assert_eq!(migrated.identity, store.identity);
+        assert_eq!(migrated.entries["issue-1"].identifier, "APP-1");
+        assert_eq!(
+            migrated.entries["issue-1"].state_update_target.as_deref(),
+            Some("done")
+        );
+        assert!(store.journal_path.exists(), "new journal must be durable");
+        let old_mirror: CompletionJournal =
+            serde_json::from_slice(&fs::read(&legacy_path).expect("read compatibility journal"))
+                .expect("legacy journal remains readable");
+        assert_eq!(old_mirror.identity, legacy_identity);
+        assert_eq!(old_mirror.entries["issue-1"].state_update_attempts, 2);
+    }
+
+    #[test]
+    fn legacy_github_journal_without_host_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let mut config = base_config(dir.path(), &tracker_path, &script);
+        config.tracker.provider = "github-cli".to_string();
+        config.tracker.repo = Some("ExampleOrg/Project".to_string());
+        let workspace_root = dir.path().join("workspaces");
+        fs::create_dir_all(&workspace_root).expect("workspace root");
+        let old_root = dir.path().join("old-state");
+        fs::create_dir_all(&old_root).expect("legacy state root");
+        fs::set_permissions(&old_root, fs::Permissions::from_mode(0o700))
+            .expect("secure legacy state root");
+        let provider = config.tracker.provider.trim().to_ascii_lowercase();
+        let old_scope = legacy_tracker_scope(&config).expect("legacy scope");
+        let old_identity = format!(
+            "version=1\nprovider={provider}\ntracker={old_scope}\nworkspace={}",
+            workspace_root.display()
+        );
+        let old_path = old_root.join(format!("runtime-{}.json", state_key(&old_identity)));
+        write_journal_at(
+            &old_path,
+            &CompletionJournal {
+                version: 1,
+                identity: old_identity,
+                entries: BTreeMap::new(),
+            },
+        )
+        .expect("write ambiguous legacy journal");
+
+        let store = RuntimeStateStore::open_with_paths_and_host(
+            &config,
+            &workspace_root,
+            dir.path().join("new-state"),
+            vec![old_root],
+            Some("github.com".to_string()),
+        )
+        .expect("new state store");
+        let error = store
+            .load()
+            .expect_err("unknown host must not import old scope");
+        assert!(
+            matches!(error, RuntimeError::RuntimeState { ref source } if source.contains("host-ambiguous")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn legacy_state_path_rejects_shared_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(dir.path(), "unused.sh", "#!/bin/sh\nexit 0\n");
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let workspace_root = dir.path().join("workspaces");
+        fs::create_dir_all(&workspace_root).expect("workspace root");
+        let old_root = dir.path().join("old-state");
+        fs::create_dir_all(&old_root).expect("legacy state root");
+        fs::set_permissions(&old_root, fs::Permissions::from_mode(0o755))
+            .expect("make legacy state root shared");
+
+        let result = RuntimeStateStore::open_with_paths(
+            &config,
+            &workspace_root,
+            dir.path().join("new-state"),
+            vec![old_root],
+        );
+        let error = match result {
+            Ok(_) => panic!("shared legacy state must not be read or written"),
+            Err(error) => error,
+        };
+
+        assert!(
+            matches!(error, RuntimeError::RuntimeState { ref source } if source.contains("must be owned by the runtime user and private")),
+            "{error}"
+        );
     }
 }

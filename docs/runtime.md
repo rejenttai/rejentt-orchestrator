@@ -30,7 +30,7 @@ The legacy `task`, `models` and `version` commands remain available.
 ```toml
 [scheduler]
 max_concurrent_tasks = 1             # 1..=1024
-default_timeout_seconds = 300        # legacy setting; App Server uses agent timeouts
+default_timeout_seconds = 300        # absolute per-turn cap, 1..=86400
 poll_interval_ms = 30000             # 1..=3600000
 max_retries = 3                      # 0..=100; product extension cap
 initial_backoff_ms = 10000           # >= 1
@@ -62,8 +62,8 @@ sandbox = "workspace-write"          # read-only | workspace-write | danger-full
 approval_policy = "never"            # untrusted | on-request | never
 startup_timeout_seconds = 30         # 1..=86400
 read_timeout_seconds = 5             # JSON-RPC response limit, 1..=86400
-turn_timeout_seconds = 300           # idle limit; only correlated progress resets it
-# max_turn_duration_seconds = 3600   # optional absolute thread cap; unset by default
+turn_timeout_seconds = 300           # idle limit; any valid App Server output resets it
+# max_turn_duration_seconds = 3600   # optional per-turn cap override
 prompt_template = """You are working on tracker issue {{issue.identifier}}: {{issue.title}}.
 
 {{issue.description}}
@@ -117,10 +117,11 @@ filters are rejected during configuration validation.
 5. **Agent** runs the configured command in the workspace with a sanitized
    environment, its own process group, bounded stdout line size (4 MiB),
    startup, RPC read and turn idle deadlines, and no auto-approval. The turn
-   idle timeout is reset only by correlated progress. `agent.max_turn_duration_seconds`
-   is an optional absolute thread cap, disabled by default;
-   `scheduler.default_timeout_seconds` remains accepted for configuration
-   compatibility and does not cap App Server turns. Command/file approval requests
+   idle timeout is reset by every valid App Server output. The absolute turn
+   cap defaults to `scheduler.default_timeout_seconds` (300s); an explicit
+   `agent.max_turn_duration_seconds` overrides it. This safety cap is a
+   documented but unaccepted deviation from the pinned reference until the
+   conformance gate reviews it. Command/file approval requests
    are declined; user input and MCP elicitation requests are answered without
    granting access; unsupported server requests receive a JSON-RPC method error.
    The client speaks `initialize`/`initialized`, `thread/start`, `turn/start`
@@ -141,8 +142,15 @@ filters are rejected during configuration validation.
    workspace root at a time, including configurations that point at different
    trackers. The journal lives under
    `$HOME/.local/state/rejentt-orchestrator`
-   with owner-only directory and file permissions. This avoids repeating a
-   successful prompt in a new App Server session, but does not implement
+   with owner-only directory and file permissions. On upgrade, the runtime
+   migrates recognized prior state paths for local trackers after checking
+   that each legacy directory is private and owned by the runtime user, and
+   mirrors journal writes for rollback compatibility. The old GitHub journal format
+   did not record its host, so startup fails closed if one is found; operators
+   must verify its scope before moving it. If the previous
+   service used a different `XDG_STATE_HOME` than the current environment,
+   move that state directory before upgrading. This avoids repeating a
+   successful prompt after a durable journal commit, but does not implement
    Symphony's same-thread continuation behavior. Treat this as an unaccepted
    parity deviation until the conformance gate proves or replaces it; no
    parity claim is made.

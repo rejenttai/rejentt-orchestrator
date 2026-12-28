@@ -230,7 +230,7 @@ pub struct AgentConfig {
     /// Synchronous JSON-RPC response timeout in seconds.
     #[serde(default = "default_read_timeout_seconds")]
     pub read_timeout_seconds: u64,
-    /// Turn idle timeout in seconds, reset only by correlated progress.
+    /// Turn idle timeout in seconds, reset by every valid App Server output.
     #[serde(default = "default_turn_timeout_seconds")]
     pub turn_timeout_seconds: u64,
     /// Maximum total duration of one live agent thread, when configured.

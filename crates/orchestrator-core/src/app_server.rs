@@ -180,7 +180,7 @@ pub struct AppServerOptions {
     pub startup_timeout: Duration,
     /// Timeout for each synchronous JSON-RPC response.
     pub read_timeout: Duration,
-    /// Idle timeout reset only by matching progress or RPC responses.
+    /// Idle timeout reset by every valid App Server output message.
     pub turn_timeout: Duration,
     /// Optional absolute maximum duration for one live agent thread.
     pub max_turn_duration: Option<Duration>,
@@ -533,9 +533,6 @@ impl AppServerClient {
                 };
                 return Err(self.terminate_with_error(error));
             }
-            if is_current_turn_progress(&notification, &thread_id, &turn_id) {
-                record_activity(&self.activity);
-            }
         }
     }
 
@@ -768,6 +765,7 @@ impl AppServerClient {
             let poll = remaining.min(Duration::from_millis(25));
             match self.rx.recv_timeout(poll) {
                 Ok(ReaderMessage::Line(line)) => {
+                    record_activity(&self.activity);
                     return match serde_json::from_str(&line) {
                         Ok(value) => Ok(value),
                         Err(error) => {
@@ -1073,39 +1071,6 @@ fn sandbox_policy_value(sandbox: &str, workspace: &Path) -> Value {
     }
 }
 
-fn is_current_turn_progress(message: &Value, thread_id: &str, turn_id: &str) -> bool {
-    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-    if !matches!(
-        method,
-        "turn/started"
-            | "turn/diff/updated"
-            | "turn/plan/updated"
-            | "item/started"
-            | "item/completed"
-            | "item/agentMessage/delta"
-            | "item/plan/delta"
-            | "item/reasoning/textDelta"
-            | "item/reasoning/summaryTextDelta"
-            | "item/commandExecution/outputDelta"
-            | "item/fileChange/outputDelta"
-    ) {
-        return false;
-    }
-    let Some(params) = message.get("params") else {
-        return false;
-    };
-    let event_thread = params.get("threadId").and_then(Value::as_str).unwrap_or("");
-    if event_thread != thread_id {
-        return false;
-    }
-    let event_turn = params
-        .get("turnId")
-        .and_then(Value::as_str)
-        .or_else(|| params.pointer("/turn/id").and_then(Value::as_str))
-        .unwrap_or("");
-    event_turn == turn_id
-}
-
 struct LimitedBuffer {
     bytes: Vec<u8>,
     limit: usize,
@@ -1297,20 +1262,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn correlated_diff_and_plan_updates_count_as_current_turn_progress() {
-        for method in ["turn/diff/updated", "turn/plan/updated"] {
-            let message = json!({
-                "jsonrpc": "2.0",
-                "method": method,
-                "params": {"threadId": "thr-1", "turnId": "turn-1"},
-            });
-            assert!(is_current_turn_progress(&message, "thr-1", "turn-1"));
-            assert!(!is_current_turn_progress(&message, "thr-other", "turn-1"));
-            assert!(!is_current_turn_progress(&message, "thr-1", "turn-other"));
-        }
-    }
-
     const SUCCESS_SCRIPT: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
@@ -1429,7 +1380,7 @@ done
     }
 
     #[test]
-    fn unknown_turn_notifications_do_not_reset_idle_timeout() {
+    fn app_server_output_resets_turn_idle_timeout() {
         let (dir, workspace) = temp_workspace();
         let script = write_script(
             dir.path(),
@@ -1446,11 +1397,12 @@ while IFS= read -r line; do
     *'"method":"turn/start"'*)
       printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
       i=0
-      while [ "$i" -lt 30 ]; do
-        sleep 0.1
+      while [ "$i" -lt 5 ]; do
+        sleep 0.25
         printf '%s\n' '{"jsonrpc":"2.0","method":"unknown/heartbeat","params":{}}'
         i=$((i + 1))
       done
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
       ;;
   esac
 done
@@ -1462,12 +1414,13 @@ done
         let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
         let started = Instant::now();
 
-        let error = client
-            .run_turn("work", Duration::from_millis(100))
-            .expect_err("unknown notifications must not reset turn idle timeout");
+        let outcome = client
+            .run_turn("work", Duration::from_secs(1))
+            .expect("any app-server output must reset turn idle timeout");
 
-        assert!(matches!(error, AppServerError::Timeout { .. }), "{error:?}");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(outcome.status, "completed");
+        assert!(started.elapsed() >= Duration::from_millis(1100));
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

@@ -1534,8 +1534,8 @@ done
                 ..TrackerConfig::default()
             },
             agent: AgentConfig {
-                command: agent_script.display().to_string(),
-                args: Vec::new(),
+                command: "/bin/sh".to_string(),
+                args: vec![agent_script.display().to_string()],
                 startup_timeout_seconds: 5,
                 turn_timeout_seconds: 5,
                 ..AgentConfig::default()

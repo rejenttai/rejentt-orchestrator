@@ -1131,8 +1131,8 @@ mod tests {
 
     fn options(script: &Path, workspace: &Path) -> AppServerOptions {
         AppServerOptions {
-            executable: script.display().to_string(),
-            args: Vec::new(),
+            executable: "/bin/sh".to_string(),
+            args: vec![script.display().to_string()],
             workspace: workspace.to_path_buf(),
             model: None,
             sandbox: "workspace-write".to_string(),
@@ -1447,6 +1447,8 @@ done
         let supervisor = ProcessSupervisor::new().expect("supervisor");
         let missing = dir.path().join("does-not-exist");
         let mut opts = options(&missing, &workspace);
+        opts.executable = missing.display().to_string();
+        opts.args.clear();
         let error = AppServerClient::start(&opts, &supervisor).expect_err("missing executable");
         assert!(matches!(error, AppServerError::StartError { .. }));
         opts.executable = "/bin/sh".to_string();

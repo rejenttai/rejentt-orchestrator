@@ -16,16 +16,25 @@ use crate::process::{
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Maximum accepted stdout line length in bytes.
 pub const MAX_APP_SERVER_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of stdout messages waiting for the RPC client to consume.
+const READER_QUEUE_CAPACITY: usize = 8;
+/// Maximum notifications buffered while waiting for an RPC response.
+const NOTIFICATION_QUEUE_MAX_COUNT: usize = 128;
+/// Maximum serialized bytes buffered while waiting for an RPC response.
+const NOTIFICATION_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Grace period allowed for the app-server leader to exit after its stdin is
 /// closed during an orderly shutdown, before its process group is signaled.
@@ -199,16 +208,20 @@ pub struct AppServerClient {
     stdin: Option<ChildStdin>,
     rx: Receiver<ReaderMessage>,
     reader: Option<thread::JoinHandle<()>>,
+    reader_cancelled: Arc<AtomicBool>,
+    reader_overflow: Arc<AtomicBool>,
     reaper: ProcessReaper,
     workspace: PathBuf,
     next_id: u64,
-    queued_notifications: VecDeque<Value>,
+    queued_notifications: VecDeque<(Value, usize)>,
+    queued_notification_bytes: usize,
     thread_id: Option<String>,
     sandbox: String,
     approval_policy: String,
     model: Option<String>,
     cancelled: bool,
     cancel_flag: Arc<AtomicBool>,
+    activity: Arc<Mutex<Instant>>,
     cleanup_failure: Option<String>,
     declined_requests: u64,
 }
@@ -232,6 +245,23 @@ impl AppServerClient {
         options: &AppServerOptions,
         supervisor: &ProcessSupervisor,
         cancel_flag: Arc<AtomicBool>,
+    ) -> Result<Self, AppServerError> {
+        Self::start_with_cancel_and_activity(
+            options,
+            supervisor,
+            cancel_flag,
+            Arc::new(Mutex::new(Instant::now())),
+        )
+    }
+
+    /// Starts a session and updates `activity` whenever the server emits a
+    /// complete protocol message. Runtime stall detection can share this clock
+    /// with the worker supervisor.
+    pub(crate) fn start_with_cancel_and_activity(
+        options: &AppServerOptions,
+        supervisor: &ProcessSupervisor,
+        cancel_flag: Arc<AtomicBool>,
+        activity: Arc<Mutex<Instant>>,
     ) -> Result<Self, AppServerError> {
         let canonical =
             options
@@ -277,12 +307,21 @@ impl AppServerClient {
         } else {
             host_cwd.join(resolved)
         };
+        let (stdout, child_stdout) =
+            UnixStream::pair().map_err(|error| AppServerError::StartError {
+                source: format!("failed to create stdout transport: {error}"),
+            })?;
+        stdout
+            .set_nonblocking(true)
+            .map_err(|error| AppServerError::StartError {
+                source: format!("failed to make stdout transport interruptible: {error}"),
+            })?;
         let mut command = Command::new(&executable);
         command
             .args(&options.args)
             .current_dir(&canonical)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::from(OwnedFd::from(child_stdout)))
             .stderr(Stdio::null());
         start_process_group(&mut command);
         apply_sanitized_env(&mut command);
@@ -291,27 +330,38 @@ impl AppServerClient {
             .map_err(|error| AppServerError::StartError {
                 source: format!("failed to launch {}: {error}", executable.display()),
             })?;
-        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
-            (Some(stdin), Some(stdout)) => (stdin, stdout),
-            _ => {
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
                 let termination = process::terminate_child_process_for_workspace(
                     child,
                     &reaper,
                     Some(&canonical),
                 );
-                let mut message = "child stdio pipes unavailable".to_string();
+                let mut message = "child stdin pipe unavailable".to_string();
                 if let Some(cleanup) = termination.cleanup_error {
                     message.push_str(&format!("; cleanup failed: {cleanup}"));
                 }
                 return Err(AppServerError::StartError { source: message });
             }
         };
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
         let cancelled = Arc::new(AtomicBool::new(false));
         let reader_cancelled = Arc::clone(&cancelled);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let reader_overflow = Arc::clone(&overflow);
+        let reader_activity = Arc::clone(&activity);
         let reader = thread::Builder::new()
             .name("rejentt-app-server-reader".to_string())
-            .spawn(move || reader_loop(stdout, tx, reader_cancelled));
+            .spawn(move || {
+                reader_loop(
+                    stdout,
+                    tx,
+                    reader_cancelled,
+                    reader_overflow,
+                    reader_activity,
+                )
+            });
         let reader = match reader {
             Ok(handle) => handle,
             Err(error) => {
@@ -337,16 +387,20 @@ impl AppServerClient {
             stdin: Some(stdin),
             rx,
             reader: Some(reader),
+            reader_cancelled: cancelled,
+            reader_overflow: overflow,
             reaper,
             workspace: canonical,
             next_id: 1,
             queued_notifications: VecDeque::new(),
+            queued_notification_bytes: 0,
             thread_id: None,
             sandbox: options.sandbox.clone(),
             approval_policy: options.approval_policy.clone(),
             model: options.model.clone(),
             cancelled: false,
             cancel_flag,
+            activity,
             cleanup_failure: None,
             declined_requests: 0,
         };
@@ -393,15 +447,9 @@ impl AppServerClient {
             self.cancelled = true;
             return Err(AppServerError::Cancelled);
         }
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(AppServerError::Timeout {
-                context: "turn deadline out of range".to_string(),
-                timeout_seconds: timeout.as_secs(),
-            })?;
         let thread_id = match self.thread_id.clone() {
             Some(id) => id,
-            None => self.start_thread(deadline, timeout)?,
+            None => self.start_thread(timeout)?,
         };
         let mut params = json!({
             "threadId": thread_id,
@@ -415,7 +463,7 @@ impl AppServerClient {
         {
             object.insert("model".to_string(), json!(model));
         }
-        let response = self.request("turn/start", params, deadline, timeout)?;
+        let response = self.request("turn/start", params, None, timeout)?;
         let turn_id = response
             .get("turn")
             .and_then(|turn| turn.get("id"))
@@ -426,7 +474,7 @@ impl AppServerClient {
             .to_string();
         let declined_before = self.declined_requests;
         loop {
-            let notification = match self.next_notification(deadline, timeout)? {
+            let notification = match self.next_notification(None, timeout)? {
                 Some(value) => value,
                 None => continue,
             };
@@ -510,7 +558,7 @@ impl AppServerClient {
                 "experimentalApi": false,
             },
         });
-        let response = self.request("initialize", params, deadline, timeout)?;
+        let response = self.request("initialize", params, Some(deadline), timeout)?;
         if !response.is_object() {
             return Err(AppServerError::ProtocolError {
                 source: "initialize response must be an object".to_string(),
@@ -519,11 +567,7 @@ impl AppServerClient {
         self.send_json(&json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
     }
 
-    fn start_thread(
-        &mut self,
-        deadline: Instant,
-        timeout: Duration,
-    ) -> Result<String, AppServerError> {
+    fn start_thread(&mut self, timeout: Duration) -> Result<String, AppServerError> {
         let mut params = json!({
             "cwd": self.workspace.to_string_lossy(),
             "approvalPolicy": self.approval_policy,
@@ -534,7 +578,7 @@ impl AppServerClient {
         {
             object.insert("model".to_string(), json!(model));
         }
-        let response = self.request("thread/start", params, deadline, timeout)?;
+        let response = self.request("thread/start", params, None, timeout)?;
         let id = response
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -551,7 +595,7 @@ impl AppServerClient {
         &mut self,
         method: &str,
         params: Value,
-        deadline: Instant,
+        deadline: Option<Instant>,
         timeout: Duration,
     ) -> Result<Value, AppServerError> {
         let id = self.next_id;
@@ -600,7 +644,18 @@ impl AppServerClient {
                 continue;
             }
             if object.contains_key("method") {
-                self.queued_notifications.push_back(message);
+                let bytes = message.to_string().len();
+                if self.queued_notifications.len() >= NOTIFICATION_QUEUE_MAX_COUNT
+                    || self.queued_notification_bytes.saturating_add(bytes)
+                        > NOTIFICATION_QUEUE_MAX_BYTES
+                {
+                    return Err(self.terminate_with_error(AppServerError::ProtocolError {
+                        source: "server notification queue limit exceeded".to_string(),
+                    }));
+                }
+                self.queued_notification_bytes =
+                    self.queued_notification_bytes.saturating_add(bytes);
+                self.queued_notifications.push_back((message, bytes));
                 continue;
             }
             return Err(AppServerError::ProtocolError {
@@ -611,10 +666,11 @@ impl AppServerClient {
 
     fn next_notification(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         timeout: Duration,
     ) -> Result<Option<Value>, AppServerError> {
-        if let Some(notification) = self.queued_notifications.pop_front() {
+        if let Some((notification, bytes)) = self.queued_notifications.pop_front() {
+            self.queued_notification_bytes = self.queued_notification_bytes.saturating_sub(bytes);
             return Ok(Some(notification));
         }
         let message = self.next_message(deadline, timeout, "turn")?;
@@ -642,7 +698,7 @@ impl AppServerClient {
 
     fn next_message(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         timeout: Duration,
         context: &str,
     ) -> Result<Value, AppServerError> {
@@ -651,7 +707,25 @@ impl AppServerClient {
                 self.cancelled = true;
                 return Err(self.terminate_with_error(AppServerError::Cancelled));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            if self.reader_overflow.load(Ordering::SeqCst) {
+                return Err(self.terminate_with_error(AppServerError::ProtocolError {
+                    source: "server stdout reader queue limit exceeded".to_string(),
+                }));
+            }
+            let remaining = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => {
+                    let last_activity = *self
+                        .activity
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    last_activity
+                        .checked_add(timeout)
+                        .map_or(Duration::ZERO, |deadline| {
+                            deadline.saturating_duration_since(Instant::now())
+                        })
+                }
+            };
             if remaining.is_zero() {
                 return Err(self.terminate_with_error(AppServerError::Timeout {
                     context: context.to_string(),
@@ -818,6 +892,7 @@ impl AppServerClient {
     }
 
     fn join_reader(&mut self) {
+        self.reader_cancelled.store(true, Ordering::SeqCst);
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -910,9 +985,11 @@ fn sandbox_policy_value(sandbox: &str, workspace: &Path) -> Value {
 }
 
 fn reader_loop(
-    stdout: std::process::ChildStdout,
-    tx: mpsc::Sender<ReaderMessage>,
+    stdout: UnixStream,
+    tx: mpsc::SyncSender<ReaderMessage>,
     cancelled: Arc<AtomicBool>,
+    overflow: Arc<AtomicBool>,
+    activity: Arc<Mutex<Instant>>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut buffer = Vec::new();
@@ -936,27 +1013,39 @@ fn reader_loop(
                 }
                 (consume_len, newline.is_some(), false)
             }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
             Err(error) => {
-                let _ = tx.send(ReaderMessage::IoError(error.to_string()));
+                let _ =
+                    send_reader_message(&tx, ReaderMessage::IoError(error.to_string()), &overflow);
                 return;
             }
         };
         if eof {
             if over_limit {
-                let _ = tx.send(ReaderMessage::TooLong);
+                if !send_reader_message(&tx, ReaderMessage::TooLong, &overflow) {
+                    return;
+                }
             } else if !buffer.is_empty() {
                 match String::from_utf8(std::mem::take(&mut buffer)) {
                     Ok(line) => {
-                        let _ = tx.send(ReaderMessage::Line(line));
+                        record_activity(&activity);
+                        if !send_reader_message(&tx, ReaderMessage::Line(line), &overflow) {
+                            return;
+                        }
                     }
                     Err(_) => {
-                        let _ = tx.send(ReaderMessage::IoError(
-                            "server emitted non-UTF-8 output".to_string(),
-                        ));
+                        let _ = send_reader_message(
+                            &tx,
+                            ReaderMessage::IoError("server emitted non-UTF-8 output".to_string()),
+                            &overflow,
+                        );
                     }
                 }
             }
-            let _ = tx.send(ReaderMessage::Eof);
+            let _ = send_reader_message(&tx, ReaderMessage::Eof, &overflow);
             return;
         }
         if consume_len > 0 {
@@ -964,10 +1053,13 @@ fn reader_loop(
         }
         if ended_line {
             if over_limit {
-                let _ = tx.send(ReaderMessage::TooLong);
+                if !send_reader_message(&tx, ReaderMessage::TooLong, &overflow) {
+                    return;
+                }
                 over_limit = false;
                 buffer.clear();
             } else {
+                record_activity(&activity);
                 while buffer
                     .last()
                     .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
@@ -976,19 +1068,42 @@ fn reader_loop(
                 }
                 match String::from_utf8(std::mem::take(&mut buffer)) {
                     Ok(line) => {
-                        if tx.send(ReaderMessage::Line(line)).is_err() {
+                        if !send_reader_message(&tx, ReaderMessage::Line(line), &overflow) {
                             return;
                         }
                     }
                     Err(_) => {
-                        let _ = tx.send(ReaderMessage::IoError(
-                            "server emitted non-UTF-8 output".to_string(),
-                        ));
+                        let _ = send_reader_message(
+                            &tx,
+                            ReaderMessage::IoError("server emitted non-UTF-8 output".to_string()),
+                            &overflow,
+                        );
                         return;
                     }
                 }
             }
         }
+    }
+}
+
+fn record_activity(activity: &Mutex<Instant>) {
+    *activity
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+}
+
+fn send_reader_message(
+    tx: &mpsc::SyncSender<ReaderMessage>,
+    message: ReaderMessage,
+    overflow: &AtomicBool,
+) -> bool {
+    match tx.try_send(message) {
+        Ok(()) => true,
+        Err(mpsc::TrySendError::Full(_)) => {
+            overflow.store(true, Ordering::SeqCst);
+            false
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
     }
 }
 
@@ -1066,6 +1181,85 @@ done
     }
 
     #[test]
+    fn notification_flood_is_bounded_during_rpc_response_wait() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "notification-flood.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      i=0
+      while [ "$i" -lt 256 ]; do
+        printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"x"}}'
+        i=$((i + 1))
+      done
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        let error = client
+            .run_turn("work", Duration::from_secs(5))
+            .expect_err("notification flood must hit a bounded queue");
+        assert!(
+            matches!(error, AppServerError::ProtocolError { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn turn_timeout_resets_when_server_emits_progress() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "active-turn.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      i=0
+      while [ "$i" -lt 5 ]; do
+        sleep 0.3
+        printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"step"}}'
+        i=$((i + 1))
+      done
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        let outcome = client
+            .run_turn("work", Duration::from_secs(1))
+            .expect("active turn must not time out");
+        assert_eq!(outcome.status, "completed");
+        client.shutdown().expect("shutdown");
+    }
+
+    #[test]
     fn shutdown_waits_for_orderly_exit_after_stdin_closes() {
         let (dir, workspace) = temp_workspace();
         let script = write_script(
@@ -1101,6 +1295,45 @@ exit 0
         assert!(
             started.elapsed() >= Duration::from_millis(800),
             "shutdown returned before the child exited"
+        );
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_escaped_stdout_descendant() {
+        let (dir, workspace) = temp_workspace();
+        let script = write_script(
+            dir.path(),
+            "escaped-stdout.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      setsid sleep 3 >/dev/stdout 2>&1 &
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"completed"}}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let supervisor = ProcessSupervisor::new().expect("supervisor");
+        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
+            .expect("start session");
+        client
+            .run_turn("work", Duration::from_secs(5))
+            .expect("turn completes");
+        let started = Instant::now();
+        client.shutdown().expect("shutdown");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "shutdown blocked on a descendant holding stdout: {:?}",
+            started.elapsed()
         );
     }
 

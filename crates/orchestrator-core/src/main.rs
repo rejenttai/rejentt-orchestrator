@@ -34,7 +34,7 @@ fn main() -> ExitCode {
 
     let mut app = CliApp::new(args);
     if matches!(app.args().command, Command::Version) {
-        println!("rejentt {}", env!("CARGO_PKG_VERSION"));
+        println!("rejentt-orchestrator {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::from(ExitCodeKind::Success as u8);
     }
 

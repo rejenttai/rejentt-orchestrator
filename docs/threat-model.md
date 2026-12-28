@@ -62,18 +62,26 @@ Codex app-server or external agent child processes.
   environment and apply an explicit allowlist (`PATH`, `HOME`, `USER`,
   `LOGNAME`, `TMPDIR`, locale and `TERM`) through `process::apply_sanitized_env`,
   reading the host environment with non-panicking OS strings. Tracker
-  credentials and unrelated variables are not inherited.
+  credentials and unrelated variables are not inherited by agent and hook
+  children. The GitHub CLI child receives only its documented host auth/config
+  variables plus the common runtime allowlist; tokens are never passed in args.
 - The internal `kill` helper is launched only from absolute system paths with
   a cleared environment (only `LC_ALL=C`) and never resolves through the
   host's `PATH` or receives ambient credentials.
 - `is_secret_key` provides an additional secret-name classification helper;
   it is not relied on as a denylist for child environment isolation.
-- Hook stdout/stderr use null stdio, and child processes are launched without
-  shell interpolation.
-- `ProviderProfile.safe_repr()` omits `auth_token` from log output.
+- Hook stdout/stderr use null stdio, and the launcher passes the configured
+  executable and argv without adding a shell.
+- Hook executables are resolved before launch and rejected when the resolved
+  executable is inside the agent-writable workspace, including PATH lookups.
+- `ProviderProfile` debug output and provider-backed mock tracker debug output
+  redact `auth_token`.
 - `#![forbid(unsafe_code)]` prevents bypassing environment controls via FFI.
 
-**Residual risk:** Callers must not inject secrets through args/stdin; CLI
+**Residual risk:** Hook configuration and argv are trusted operator input. An
+operator can explicitly invoke workspace content through an interpreter or
+command wrapper, so hook configuration must not delegate code selection to the
+workspace. Callers must not inject secrets through args/stdin; CLI
 args are visible in `/proc` on some systems — avoid passing secrets as CLI
 arguments. The allowlist does not inherit and remap arbitrary non-secret
 worker configuration variables: there is no per-launch environment override in
@@ -91,6 +99,13 @@ starving the scheduler.
   `Scheduler::enqueue` accepts distinct task IDs without a queue-capacity
   check, so the waiting queue is unbounded: `max_slots` limits active claims
   only. Callers must apply admission limits to constrain queued tasks.
+- The App Server stdout transport is nonblocking and interruptible, the reader
+  queue is capped at eight messages, and notifications buffered during an RPC
+  response wait are capped by both count and serialized bytes. Overflow fails
+  the session rather than growing memory without bound.
+- GitHub CLI children run in a supervised process group with a 30-second
+  per-command deadline and bounded stdout/stderr capture. Timeout and cleanup
+  failures are surfaced as tracker errors.
 - `WorkspaceManager::run_hook` bounds hook execution, runs the child in its own
   process group with null stdio, checks cancellation and readable process-state
   observation before spawning, observes leader exit without reaping so the PID

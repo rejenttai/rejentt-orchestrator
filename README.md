@@ -8,11 +8,11 @@ A Rust-native autonomous agent orchestration service by RejenttAI. Initial goal:
 
 ```bash
 cargo build --release --locked
-./target/release/rejentt --version
-./target/release/rejentt run --config rejentt.toml --once
+./target/release/rejentt-orchestrator --version
+./target/release/rejentt-orchestrator run --config rejentt.toml --once
 ```
 
-`rejentt run` wires tracker polling, reconciliation, bounded concurrency,
+`rejentt-orchestrator run` wires tracker polling, reconciliation, bounded concurrency,
 per-issue workspaces, hooks, the Codex app-server JSON-RPC client, retries and
 cancellation/drain. See [Orchestrator runtime](docs/runtime.md) for configuration,
 semantics and current limitations. Runtime integration tests use mock

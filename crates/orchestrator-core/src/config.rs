@@ -88,6 +88,32 @@ impl std::error::Error for ConfigError {}
 /// Default documented coding-agent prompt template.
 pub const DEFAULT_PROMPT_TEMPLATE: &str = "You are working on tracker issue {{issue.identifier}}: {{issue.title}}.\n\n{{issue.description}}\n\nComplete the issue in the current workspace and make any necessary changes.";
 
+const SUPPORTED_PROMPT_PLACEHOLDERS: &[&str] = &[
+    "issue.identifier",
+    "issue.title",
+    "issue.description",
+    "issue.state",
+    "issue.id",
+    "issue.url",
+    "attempt",
+];
+
+fn validate_prompt_template(template: &str) -> Result<(), String> {
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("}}") else {
+            return Err("contains an unclosed placeholder".to_string());
+        };
+        let name = &after_open[..close];
+        if !SUPPORTED_PROMPT_PLACEHOLDERS.contains(&name) {
+            return Err("contains an unsupported placeholder or filter".to_string());
+        }
+        rest = &after_open[close + 2..];
+    }
+    Ok(())
+}
+
 /// Upper bound accepted for `scheduler.max_concurrent_tasks`.
 pub const MAX_CONCURRENT_TASKS: usize = 1024;
 /// Upper bound in seconds accepted for scheduler/workspace/agent timeouts.
@@ -616,6 +642,12 @@ impl OrchestratorConfig {
                 reason: "must not be empty".to_string(),
             });
         }
+        validate_prompt_template(&self.agent.prompt_template).map_err(|reason| {
+            ConfigError::ValidationError {
+                field: "agent.prompt_template".to_string(),
+                reason,
+            }
+        })?;
         Ok(())
     }
 }
@@ -945,6 +977,25 @@ mod tests {
             config.validate(),
             Err(ConfigError::ValidationError { .. })
         ));
+    }
+
+    #[test]
+    fn validation_rejects_unknown_prompt_placeholders() {
+        for template in [
+            "Issue {{issue.unknown}}",
+            "Issue {{issue.title | upper}}",
+            "Issue {{issue.title",
+        ] {
+            let mut config = OrchestratorConfig::documented_default();
+            config.agent.prompt_template = template.to_string();
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigError::ValidationError {
+                    field,
+                    reason: _
+                }) if field == "agent.prompt_template"
+            ));
+        }
     }
 
     #[test]

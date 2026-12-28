@@ -7,19 +7,22 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn binary_version_flag_prints_version() {
-    let output = Command::new(env!("CARGO_BIN_EXE_rejentt"))
+    let output = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
         .arg("--version")
         .output()
         .expect("run rejentt --version");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.to_lowercase().contains("rejentt"));
+    assert!(
+        stdout.to_lowercase().contains("rejentt-orchestrator"),
+        "version output should identify the standalone orchestrator binary: {stdout}"
+    );
     assert!(!stdout.trim().is_empty());
 }
 
 #[test]
 fn binary_task_smoke_completes() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rejentt"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
         .args([
             "task",
             "--no-config",
@@ -47,7 +50,7 @@ fn binary_task_smoke_completes() {
 
 #[test]
 fn binary_task_without_completion_fails() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rejentt"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
         .args(["task", "--no-config", "--goal", "Smoke test"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -70,7 +73,7 @@ fn binary_task_with_invalid_config_fails() {
     let config = dir.path().join("bad.toml");
     std::fs::write(&config, "not valid toml [[[").expect("write invalid config");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rejentt"))
+    let output = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
         .args([
             "task",
             "--config",
@@ -92,7 +95,7 @@ fn binary_task_with_invalid_config_fails() {
 fn binary_task_with_missing_config_fails() {
     let dir = tempfile::tempdir().expect("create temp dir");
     let missing = dir.path().join("missing.toml");
-    let output = Command::new(env!("CARGO_BIN_EXE_rejentt"))
+    let output = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
         .args([
             "task",
             "--config",
@@ -116,7 +119,7 @@ fn binary_task_with_valid_config_succeeds() {
     let config = dir.path().join("valid.toml");
     std::fs::write(&config, "[scheduler]\nmax_concurrent_tasks = 2\n").expect("write valid config");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rejentt"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
         .args([
             "task",
             "--config",
@@ -147,7 +150,7 @@ fn binary_rejects_non_utf8_arguments_with_usage_error() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rejentt"))
+    let output = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
         .arg(OsString::from_vec(vec![0xff]))
         .output()
         .expect("run rejentt with non-utf8 argument");

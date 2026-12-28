@@ -6,6 +6,7 @@
 //! Safe Rust by default; all external inputs produce typed errors, never panics.
 
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,6 +72,11 @@ pub enum WorkspaceError {
         command: String,
         /// The exit code, if the process terminated with one.
         exit_code: Option<i32>,
+    },
+    /// Hook executable resolves inside the agent-writable workspace.
+    UnsafeHookExecutable {
+        /// The resolved executable path.
+        path: PathBuf,
     },
     /// Hook execution was cancelled through the supplied cancellation flag.
     HookCancelled {
@@ -151,6 +157,11 @@ impl std::fmt::Display for WorkspaceError {
                 Some(code) => write!(f, "hook execution failed with exit code {code}: {command}"),
                 None => write!(f, "hook execution failed: {command}"),
             },
+            WorkspaceError::UnsafeHookExecutable { path } => write!(
+                f,
+                "hook executable is inside the agent-writable workspace: {}",
+                path.display()
+            ),
             WorkspaceError::HookCancelled { command } => {
                 write!(f, "hook execution cancelled: {command}")
             }
@@ -625,6 +636,7 @@ impl WorkspaceManager {
         if has_symlink_in_path(&self.root, &dir) {
             return Err(WorkspaceError::SymlinkDetected { path: dir });
         }
+        let resolved_command = resolve_hook_executable(command, &dir)?;
 
         if cancel.load(Ordering::Relaxed) {
             return Err(WorkspaceError::HookCancelled {
@@ -638,7 +650,11 @@ impl WorkspaceManager {
             });
         }
 
-        let mut process = Command::new(command);
+        let mut process = Command::new(
+            resolved_command
+                .as_deref()
+                .unwrap_or_else(|| Path::new(command)),
+        );
         process
             .args(args)
             .current_dir(&dir)
@@ -745,6 +761,54 @@ fn terminate_hook_child(
             cleanup_error: Some("hook child handle was already consumed".to_string()),
         },
     }
+}
+
+fn resolve_hook_executable(
+    command: &str,
+    workspace: &Path,
+) -> Result<Option<PathBuf>, WorkspaceError> {
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|error| WorkspaceError::IoError {
+            path: workspace.to_path_buf(),
+            source: format!("failed to resolve hook workspace: {error}"),
+        })?;
+    let command_path = Path::new(command);
+    let candidates: Vec<PathBuf> = if command_path.is_absolute() {
+        vec![command_path.to_path_buf()]
+    } else if command_path.components().count() > 1 {
+        vec![workspace.join(command_path)]
+    } else {
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .map(|entry| {
+                let entry = if entry.is_absolute() {
+                    entry
+                } else {
+                    workspace.join(entry)
+                };
+                entry.join(command_path)
+            })
+            .collect()
+    };
+
+    for candidate in candidates {
+        let Ok(resolved) = candidate.canonicalize() else {
+            continue;
+        };
+        let Ok(metadata) = resolved.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        if resolved.starts_with(&workspace) {
+            return Err(WorkspaceError::UnsafeHookExecutable { path: resolved });
+        }
+        return Ok(Some(resolved));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -960,6 +1024,32 @@ mod tests {
         assert!(marker.exists());
 
         manager.remove(id).unwrap();
+    }
+
+    #[test]
+    fn workspace_local_hook_executable_is_rejected() {
+        let supervisor = ProcessSupervisor::new().expect("create supervisor");
+        let root = tempfile::tempdir().expect("create root");
+        let manager = WorkspaceManager::new(root.path(), &supervisor).expect("manager");
+        let id = WorkspaceId::new(8);
+        let workspace = manager.create(id).expect("workspace");
+        let hook = workspace.join("cleanup.sh");
+        fs::write(&hook, "#!/bin/sh\ntouch escaped-hook-ran\n").expect("hook");
+        let mut permissions = fs::metadata(&hook).expect("hook metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&hook, permissions).expect("hook permissions");
+
+        let result = manager.run_hook(
+            id,
+            hook.to_str().expect("UTF-8 hook path"),
+            &[],
+            Duration::from_secs(2),
+        );
+        assert!(
+            matches!(result, Err(WorkspaceError::UnsafeHookExecutable { .. })),
+            "workspace-local executable should be rejected: {result:?}"
+        );
+        assert!(!workspace.join("escaped-hook-ran").exists());
     }
 
     #[test]

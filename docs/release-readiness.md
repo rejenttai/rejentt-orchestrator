@@ -32,7 +32,7 @@ capabilities being accepted:
 | Item | Description | Evidence required | Status |
 |------|-------------|-------------------|--------|
 | R1 | Clean Ubuntu installation from source | Build log, `cargo build --release --locked` output | Not started |
-| R2 | Smoke test: CLI runs `rejentt --version` and a bounded task | Smoke test output, exit code 0 | Not started |
+| R2 | Smoke test: CLI runs `rejentt-orchestrator --version` and a bounded task | Smoke test output, exit code 0 | Not started |
 | R3 | All CI checks pass (fmt, clippy, build, test --locked) | CI run ID, all green | Not started |
 | R4 | Independent review of release candidate PR | Reviewer approval, exact head SHA | Not started |
 | R5 | Apache-2.0 license file present and correct | LICENSE file, SPDX headers | Not started |
@@ -58,21 +58,21 @@ git checkout <release-tag>
 cargo build --release --locked
 
 # Verify binary
-./target/release/rejentt --version
+./target/release/rejentt-orchestrator --version
 ```
 
 ### Smoke test
 
 ```bash
-./target/release/rejentt --version
-./target/release/rejentt task --no-config --goal "Smoke test" --max-actions 1
+./target/release/rejentt-orchestrator --version
+./target/release/rejentt-orchestrator task --no-config --goal "Smoke test" --max-actions 1
 # At the action prompt, enter: complete Smoke test passed
 # Expected: Task outcome: succeeded
 ./scripts/release-smoke.sh
 ```
 
 The release smoke script additionally builds the release binary, runs the
-bounded task smoke, and exercises `rejentt run --once` against a local JSON
+bounded task smoke, and exercises `rejentt-orchestrator run --once` against a local JSON
 tracker and mock app-server child to verify tracker state update and runtime
 wiring without network access. Mock smoke coverage is not a substitute for
 live Codex/tracker integration or conformance evidence.

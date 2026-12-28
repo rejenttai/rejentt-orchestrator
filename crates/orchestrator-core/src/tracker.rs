@@ -6,12 +6,26 @@
 //! to external trackers in baseline.
 //! Safe Rust by default; all external inputs produce typed errors, never panics.
 
+use crate::process::{self, ProcessSupervisor};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const DEFAULT_GH_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_GH_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_GH_STDERR_BYTES: usize = 1024 * 1024;
+const GH_LIST_ISSUES_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) { issues(first: 100, after: $endCursor, states: [OPEN, CLOSED]) { nodes { number title body state createdAt url labels(first: 100) { nodes { name } pageInfo { hasNextPage } } blockedBy(first: 100) { nodes { number state } pageInfo { hasNextPage } } } pageInfo { hasNextPage endCursor } } } }";
+const GH_LIST_ISSUES_FILTER: &str = ".data.repository.issues.nodes[] | {number,title,body,state,created_at:.createdAt,url,labels:.labels.nodes,labelsHasNextPage:.labels.pageInfo.hasNextPage,blockedBy:.blockedBy.nodes,blockedByHasNextPage:.blockedBy.pageInfo.hasNextPage}";
+const GH_VIEW_ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { number title body state createdAt url labels(first: 100) { nodes { name } pageInfo { hasNextPage } } blockedBy(first: 100) { nodes { number state } pageInfo { hasNextPage } } } } }";
+const GH_VIEW_ISSUE_FILTER: &str = ".data.repository.issue | if . == null then null else {number,title,body,state,created_at:.createdAt,url,labels:.labels.nodes,labelsHasNextPage:.labels.pageInfo.hasNextPage,blockedBy:.blockedBy.nodes,blockedByHasNextPage:.blockedBy.pageInfo.hasNextPage} end";
 
 /// Typed identifier for tracker issues/tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -83,7 +97,7 @@ impl std::fmt::Display for TrackerError {
 impl std::error::Error for TrackerError {}
 
 /// Provider profile for a tracker integration.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ProviderProfile {
     /// Provider name (e.g. "github", "linear").
     pub name: String,
@@ -95,6 +109,19 @@ pub struct ProviderProfile {
     pub auth_token: String,
     /// Maximum retries for transient failures.
     pub max_retries: u32,
+}
+
+impl std::fmt::Debug for ProviderProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProviderProfile")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("base_url", &self.base_url)
+            .field("auth_token", &"[REDACTED]")
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
 }
 
 impl ProviderProfile {
@@ -282,6 +309,20 @@ mod tests {
         let repr = profile.safe_repr();
         assert!(!repr.contains("secret-token"));
         assert!(repr.contains("github"));
+    }
+
+    #[test]
+    fn debug_output_redacts_provider_token_in_profile_and_mock() {
+        let token = "private-test-token";
+        let profile = ProviderProfile::new(
+            "github".to_string(),
+            "https://api.example.com".to_string(),
+            token.to_string(),
+        );
+        let tracker = MockTracker::new(profile.clone(), vec![]);
+
+        assert!(!format!("{profile:?}").contains(token));
+        assert!(!format!("{tracker:?}").contains(token));
     }
 
     #[test]
@@ -698,6 +739,8 @@ impl IssueStore for LocalJsonIssueStore {
 pub struct GitHubCliIssueStore {
     repo: String,
     gh_executable: String,
+    command_timeout: Duration,
+    supervisor: Option<ProcessSupervisor>,
 }
 
 impl GitHubCliIssueStore {
@@ -706,6 +749,8 @@ impl GitHubCliIssueStore {
         Self {
             repo: repo.into(),
             gh_executable: "gh".to_string(),
+            command_timeout: DEFAULT_GH_COMMAND_TIMEOUT,
+            supervisor: None,
         }
     }
 
@@ -715,16 +760,163 @@ impl GitHubCliIssueStore {
         self
     }
 
+    /// Sets the bounded execution time for one `gh` command.
+    pub fn with_command_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.command_timeout = timeout;
+        self
+    }
+
+    /// Uses the runtime's shared process supervisor for GitHub CLI children.
+    pub fn with_supervisor(mut self, supervisor: ProcessSupervisor) -> Self {
+        self.supervisor = Some(supervisor);
+        self
+    }
+
     fn run_gh(&self, args: &[&str]) -> Result<String, TrackerError> {
-        let output = Command::new(&self.gh_executable)
-            .args(args)
-            .output()
-            .map_err(|e| TrackerError::IoError {
-                operation: "run gh".to_string(),
-                source: e.to_string(),
+        let supervisor = match &self.supervisor {
+            Some(supervisor) => supervisor.clone(),
+            None => ProcessSupervisor::new().map_err(|error| TrackerError::IoError {
+                operation: "start GitHub CLI process supervisor".to_string(),
+                source: error.to_string(),
+            })?,
+        };
+        let (stdout_reader, stdout_writer) =
+            UnixStream::pair().map_err(|error| TrackerError::IoError {
+                operation: "create gh stdout transport".to_string(),
+                source: error.to_string(),
             })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let (stderr_reader, stderr_writer) =
+            UnixStream::pair().map_err(|error| TrackerError::IoError {
+                operation: "create gh stderr transport".to_string(),
+                source: error.to_string(),
+            })?;
+        stdout_reader
+            .set_nonblocking(true)
+            .and_then(|_| stderr_reader.set_nonblocking(true))
+            .map_err(|error| TrackerError::IoError {
+                operation: "configure gh output transport".to_string(),
+                source: error.to_string(),
+            })?;
+        let mut command = Command::new(&self.gh_executable);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(OwnedFd::from(stdout_writer)))
+            .stderr(Stdio::from(OwnedFd::from(stderr_writer)));
+        apply_github_environment(&mut command);
+        command
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1");
+        process::start_process_group(&mut command);
+        let child = command.spawn().map_err(|error| TrackerError::IoError {
+            operation: "run gh".to_string(),
+            source: error.to_string(),
+        })?;
+        let pid = child.id();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stdout_cancel = Arc::clone(&cancelled);
+        let stdout_thread = match thread::Builder::new()
+            .name("rejentt-gh-stdout".to_string())
+            .spawn(move || capture_gh_output(stdout_reader, stdout_cancel, MAX_GH_STDOUT_BYTES))
+        {
+            Ok(thread) => thread,
+            Err(error) => {
+                let _ = process::terminate_child_process_for_workspace(
+                    child,
+                    &supervisor.reaper(),
+                    None,
+                );
+                return Err(TrackerError::IoError {
+                    operation: "start gh stdout reader".to_string(),
+                    source: error.to_string(),
+                });
+            }
+        };
+        let stderr_cancel = Arc::clone(&cancelled);
+        let stderr_thread = match thread::Builder::new()
+            .name("rejentt-gh-stderr".to_string())
+            .spawn(move || capture_gh_output(stderr_reader, stderr_cancel, MAX_GH_STDERR_BYTES))
+        {
+            Ok(thread) => thread,
+            Err(error) => {
+                cancelled.store(true, Ordering::SeqCst);
+                let _ = process::terminate_child_process_for_workspace(
+                    child,
+                    &supervisor.reaper(),
+                    None,
+                );
+                let _ = stdout_thread.join();
+                return Err(TrackerError::IoError {
+                    operation: "start gh stderr reader".to_string(),
+                    source: error.to_string(),
+                });
+            }
+        };
+
+        let deadline = Instant::now().checked_add(self.command_timeout);
+        let mut wait_error = None;
+        let mut timed_out = false;
+        loop {
+            match process::unreaped_child_exited(pid) {
+                Ok(true) => break,
+                Ok(false) if deadline.is_none_or(|deadline| Instant::now() >= deadline) => {
+                    timed_out = true;
+                    break;
+                }
+                Ok(false) => thread::sleep(Duration::from_millis(20)),
+                Err(error) => {
+                    wait_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        let termination =
+            process::terminate_child_process_for_workspace(child, &supervisor.reaper(), None);
+        cancelled.store(true, Ordering::SeqCst);
+        let stdout = stdout_thread.join().map_err(|_| TrackerError::IoError {
+            operation: "collect gh stdout".to_string(),
+            source: "output reader panicked".to_string(),
+        })?;
+        let stderr = stderr_thread.join().map_err(|_| TrackerError::IoError {
+            operation: "collect gh stderr".to_string(),
+            source: "output reader panicked".to_string(),
+        })?;
+        if let Some(source) = termination.cleanup_error {
+            return Err(TrackerError::IoError {
+                operation: "clean up gh process group".to_string(),
+                source,
+            });
+        }
+        if let Some(source) = wait_error {
+            return Err(TrackerError::IoError {
+                operation: "wait for gh".to_string(),
+                source,
+            });
+        }
+        if timed_out {
+            return Err(TrackerError::IoError {
+                operation: "run gh".to_string(),
+                source: format!("command timed out after {:?}", self.command_timeout),
+            });
+        }
+        if let Some(source) = stdout.error.or(stderr.error) {
+            return Err(TrackerError::IoError {
+                operation: "read gh output".to_string(),
+                source,
+            });
+        }
+        if stdout.truncated || stderr.truncated {
+            return Err(TrackerError::IoError {
+                operation: "read gh output".to_string(),
+                source: "gh output exceeded its configured byte limit".to_string(),
+            });
+        }
+        let status = termination.status.ok_or_else(|| TrackerError::IoError {
+            operation: "run gh".to_string(),
+            source: "gh process status unavailable after cleanup".to_string(),
+        })?;
+        let stderr = redact_gh_credentials(&String::from_utf8_lossy(&stderr.bytes));
+        if !status.success() {
             let lower = stderr.to_ascii_lowercase();
             if lower.contains("rate limit") || lower.contains("secondary rate") {
                 let retry_after = parse_retry_after_hint(&stderr).unwrap_or(60);
@@ -736,12 +928,12 @@ impl GitHubCliIssueStore {
                 operation: "run gh".to_string(),
                 source: format!(
                     "gh exited with {}: {}",
-                    output.status,
+                    status,
                     stderr.chars().take(400).collect::<String>()
                 ),
             });
         }
-        String::from_utf8(output.stdout).map_err(|e| TrackerError::IoError {
+        String::from_utf8(stdout.bytes).map_err(|e| TrackerError::IoError {
             operation: "decode gh output".to_string(),
             source: e.to_string(),
         })
@@ -779,6 +971,11 @@ impl GitHubCliIssueStore {
         let labels = value
             .get("labels")
             .and_then(serde_json::Value::as_array)
+            .or_else(|| {
+                value
+                    .pointer("/labels/nodes")
+                    .and_then(serde_json::Value::as_array)
+            })
             .map(|items| {
                 items
                     .iter()
@@ -789,10 +986,12 @@ impl GitHubCliIssueStore {
             .unwrap_or_default();
         let url = value
             .get("url")
+            .or_else(|| value.get("html_url"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
         let created_at_ms = value
             .get("createdAt")
+            .or_else(|| value.get("created_at"))
             .and_then(serde_json::Value::as_str)
             .and_then(parse_rfc3339_ms);
         Ok(TrackerIssue {
@@ -809,6 +1008,201 @@ impl GitHubCliIssueStore {
             created_at_ms,
         })
     }
+
+    fn query_issue_list(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+        let (owner, name) = self.repo_parts()?;
+        let owner_arg = format!("owner={owner}");
+        let name_arg = format!("name={name}");
+        let query_arg = format!("query={GH_LIST_ISSUES_QUERY}");
+        let json = self.run_gh(&[
+            "api",
+            "graphql",
+            "--paginate",
+            "-F",
+            &owner_arg,
+            "-F",
+            &name_arg,
+            "-f",
+            &query_arg,
+            "--jq",
+            GH_LIST_ISSUES_FILTER,
+        ])?;
+        parse_json_lines(&json, "parse GitHub issue list")?
+            .iter()
+            .map(Self::parse_github_issue_with_dependencies)
+            .collect()
+    }
+
+    fn repo_parts(&self) -> Result<(&str, &str), TrackerError> {
+        let Some((owner, name)) = self.repo.split_once('/') else {
+            return Err(TrackerError::IoError {
+                operation: "validate GitHub repository".to_string(),
+                source: "repository must use owner/name form".to_string(),
+            });
+        };
+        if owner.is_empty() || name.is_empty() || name.contains('/') {
+            return Err(TrackerError::IoError {
+                operation: "validate GitHub repository".to_string(),
+                source: "repository must use owner/name form".to_string(),
+            });
+        }
+        Ok((owner, name))
+    }
+
+    fn parse_github_issue_with_dependencies(
+        value: &serde_json::Value,
+    ) -> Result<TrackerIssue, TrackerError> {
+        let mut issue = Self::parse_github_issue(value)?;
+        let blockers = value
+            .get("blockedBy")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| TrackerError::IoError {
+                operation: "parse GitHub issue dependencies".to_string(),
+                source: "blockedBy was not an array".to_string(),
+            })?;
+        for blocker in blockers {
+            let state = blocker
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| TrackerError::IoError {
+                    operation: "parse GitHub issue dependencies".to_string(),
+                    source: "blocking issue state is missing".to_string(),
+                })?;
+            if state.eq_ignore_ascii_case("open") {
+                let number = blocker
+                    .get("number")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| TrackerError::IoError {
+                        operation: "parse GitHub issue dependencies".to_string(),
+                        source: "blocking issue number is missing".to_string(),
+                    })?;
+                issue.blocked_by.push(number.to_string());
+            } else if !state.eq_ignore_ascii_case("closed") {
+                return Err(TrackerError::IoError {
+                    operation: "parse GitHub issue dependencies".to_string(),
+                    source: "blocking issue has an unknown state".to_string(),
+                });
+            }
+        }
+        let has_more_blockers = value
+            .get("blockedByHasNextPage")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| TrackerError::IoError {
+                operation: "parse GitHub issue dependencies".to_string(),
+                source: "blockedBy pagination status is missing".to_string(),
+            })?;
+        let labels_truncated = value
+            .get("labelsHasNextPage")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| TrackerError::IoError {
+                operation: "parse GitHub issue labels".to_string(),
+                source: "label pagination status is missing".to_string(),
+            })?;
+        issue.dispatchable = issue.blocked_by.is_empty() && !has_more_blockers && !labels_truncated;
+        Ok(issue)
+    }
+}
+
+struct GhOutputCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+    error: Option<String>,
+}
+
+fn capture_gh_output(
+    mut stream: UnixStream,
+    cancelled: Arc<AtomicBool>,
+    limit: usize,
+) -> GhOutputCapture {
+    let mut capture = GhOutputCapture {
+        bytes: Vec::new(),
+        truncated: false,
+        error: None,
+    };
+    let mut chunk = [0u8; 8192];
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                let available = limit.saturating_sub(capture.bytes.len());
+                let copied = available.min(read);
+                capture.bytes.extend_from_slice(&chunk[..copied]);
+                if copied < read {
+                    capture.truncated = true;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                capture.error = Some(error.to_string());
+                break;
+            }
+        }
+    }
+    capture
+}
+
+fn apply_github_environment(command: &mut Command) {
+    const ALLOWED: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GH_HOST",
+        "GH_CONFIG_DIR",
+        "GH_NO_UPDATE_NOTIFIER",
+        "GH_PROMPT_DISABLED",
+    ];
+    command.env_clear().envs(
+        std::env::vars_os()
+            .filter(|(key, _)| key.to_str().is_some_and(|name| ALLOWED.contains(&name))),
+    );
+}
+
+fn redact_gh_credentials(message: &str) -> String {
+    let mut redacted = message.to_string();
+    for name in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+    ] {
+        if let Ok(secret) = std::env::var(name)
+            && !secret.is_empty()
+        {
+            redacted = redacted.replace(&secret, "[REDACTED]");
+        }
+    }
+    redacted
+}
+
+fn parse_json_lines(input: &str, operation: &str) -> Result<Vec<serde_json::Value>, TrackerError> {
+    input
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).map_err(|error| TrackerError::IoError {
+                operation: operation.to_string(),
+                source: error.to_string(),
+            })
+        })
+        .collect()
 }
 
 fn parse_retry_after_hint(stderr: &str) -> Option<u64> {
@@ -864,39 +1258,31 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 impl IssueStore for GitHubCliIssueStore {
     fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
-        let json = self.run_gh(&[
-            "issue",
-            "list",
-            "--repo",
-            &self.repo,
-            "--state",
-            "all",
-            "--limit",
-            "100",
-            "--json",
-            "number,title,body,state,labels,createdAt,url",
-        ])?;
-        let values: Vec<serde_json::Value> =
-            serde_json::from_str(&json).map_err(|e| TrackerError::IoError {
-                operation: "parse gh issue list".to_string(),
-                source: e.to_string(),
-            })?;
-        values.iter().map(Self::parse_github_issue).collect()
+        self.query_issue_list()
     }
 
     fn get_issue(&self, id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
         let number: u64 = id.parse().map_err(|_| TrackerError::InvalidId {
             raw: id.to_string(),
         })?;
-        let number_arg = number.to_string();
+        let (owner, name) = self.repo_parts()?;
+        let owner_arg = format!("owner={owner}");
+        let name_arg = format!("name={name}");
+        let number_arg = format!("number={number}");
+        let query_arg = format!("query={GH_VIEW_ISSUE_QUERY}");
         let json = match self.run_gh(&[
-            "issue",
-            "view",
+            "api",
+            "graphql",
+            "-F",
+            &owner_arg,
+            "-F",
+            &name_arg,
+            "-F",
             &number_arg,
-            "--repo",
-            &self.repo,
-            "--json",
-            "number,title,body,state,labels,createdAt,url",
+            "-f",
+            &query_arg,
+            "--jq",
+            GH_VIEW_ISSUE_FILTER,
         ]) {
             Ok(json) => json,
             Err(TrackerError::IoError { source, .. })
@@ -910,11 +1296,15 @@ impl IssueStore for GitHubCliIssueStore {
             Err(error) => return Err(error),
         };
         let value: serde_json::Value =
-            serde_json::from_str(&json).map_err(|e| TrackerError::IoError {
-                operation: "parse gh issue view".to_string(),
-                source: e.to_string(),
+            serde_json::from_str(&json).map_err(|error| TrackerError::IoError {
+                operation: "parse GitHub issue view".to_string(),
+                source: error.to_string(),
             })?;
-        Ok(Some(Self::parse_github_issue(&value)?))
+        if value.is_null() {
+            return Ok(None);
+        }
+        let issue = Self::parse_github_issue_with_dependencies(&value)?;
+        Ok(Some(issue))
     }
 
     fn set_issue_state(&mut self, id: &str, state: &str) -> Result<(), TrackerError> {
@@ -944,6 +1334,7 @@ mod adapter_tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::time::Duration;
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -1062,12 +1453,18 @@ mod adapter_tests {
         let view_json = dir.path().join("view.json");
         fs::write(
             &list_json,
-            r#"[{"number":42,"title":"Issue title","body":"Body","state":"OPEN","labels":[{"name":"Ready"}],"createdAt":"1970-01-01T00:00:00Z","url":"https://example.invalid/42"}]"#,
+            concat!(
+                "{\"number\":42,\"title\":\"Issue title\",\"body\":\"Body\",\"state\":\"OPEN\",\"labels\":[{\"name\":\"Ready\"}],\"labelsHasNextPage\":false,\"created_at\":\"1970-01-01T00:00:00Z\",\"url\":\"https://example.invalid/42\",\"blockedBy\":[],\"blockedByHasNextPage\":false}\n",
+                "{\"number\":43,\"title\":\"Blocked issue\",\"body\":\"\",\"state\":\"OPEN\",\"labels\":[],\"labelsHasNextPage\":false,\"created_at\":\"1970-01-01T00:00:00Z\",\"url\":\"https://example.invalid/43\",\"blockedBy\":[{\"number\":44,\"state\":\"OPEN\"},{\"number\":46,\"state\":\"CLOSED\"}],\"blockedByHasNextPage\":false}\n",
+                "{\"number\":44,\"title\":\"Prerequisite\",\"body\":\"\",\"state\":\"OPEN\",\"labels\":[],\"labelsHasNextPage\":false,\"created_at\":\"1970-01-01T00:00:00Z\",\"url\":\"https://example.invalid/44\",\"blockedBy\":[],\"blockedByHasNextPage\":false}\n",
+                "{\"number\":45,\"title\":\"Too many dependencies\",\"body\":\"\",\"state\":\"OPEN\",\"labels\":[],\"labelsHasNextPage\":false,\"created_at\":\"1970-01-01T00:00:00Z\",\"url\":\"https://example.invalid/45\",\"blockedBy\":[],\"blockedByHasNextPage\":true}\n",
+                "{\"number\":46,\"title\":\"Too many labels\",\"body\":\"\",\"state\":\"OPEN\",\"labels\":[],\"labelsHasNextPage\":true,\"created_at\":\"1970-01-01T00:00:00Z\",\"url\":\"https://example.invalid/46\",\"blockedBy\":[],\"blockedByHasNextPage\":false}\n"
+            ),
         )
         .expect("list json");
         fs::write(
             &view_json,
-            r#"{"number":42,"title":"Issue title","body":"","state":"CLOSED","labels":[],"createdAt":"1970-01-01T00:00:00Z","url":"https://example.invalid/42"}"#,
+            r#"{"number":42,"title":"Issue title","body":"","state":"CLOSED","labels":{"nodes":[]},"labelsHasNextPage":false,"created_at":"1970-01-01T00:00:00Z","url":"https://example.invalid/42","blockedBy":[],"blockedByHasNextPage":false}"#,
         )
         .expect("view json");
         let script = write_script(
@@ -1076,14 +1473,16 @@ mod adapter_tests {
             &format!(
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "{}"
-if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
-  cat "{}"
-elif [ "$1" = "issue" ] && [ "$2" = "view" ]; then
-  if [ "$3" = "99" ]; then
-    printf '%s\n' 'GraphQL: Could not resolve to an Issue with the number of 99.' >&2
+if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
+  case "$*" in
+    *'issues(first: 100'*) cat "{}" ;;
+    *'number=99'*)
+      printf '%s\n' 'Could not resolve to an Issue with the number of 99.' >&2
     exit 1
-  fi
-  cat "{}"
+      ;;
+    *'number=42'*) cat "{}" ;;
+    *) printf 'unexpected API query: %s\n' "$*" >&2; exit 2 ;;
+  esac
 elif [ "$1" = "issue" ] && [ "$2" = "close" ]; then
   printf 'ok\n'
 elif [ "$1" = "issue" ] && [ "$2" = "reopen" ]; then
@@ -1101,7 +1500,7 @@ fi
         let mut store =
             GitHubCliIssueStore::new("owner/name").with_gh_executable(script.display().to_string());
         let issues = store.list_issues().expect("list");
-        assert_eq!(issues.len(), 1);
+        assert_eq!(issues.len(), 5);
         assert_eq!(issues[0].id, "42");
         assert_eq!(issues[0].identifier, "#42");
         assert_eq!(issues[0].state, "open");
@@ -1109,6 +1508,16 @@ fi
         assert_eq!(issues[0].description.as_deref(), Some("Body"));
         assert_eq!(issues[0].created_at_ms, Some(0));
         assert!(issues[0].dispatchable);
+        assert!(issues[0].blocked_by.is_empty());
+        assert_eq!(issues[1].id, "43");
+        assert!(!issues[1].dispatchable);
+        assert_eq!(issues[1].blocked_by, vec!["44".to_string()]);
+        assert!(issues[2].dispatchable);
+        assert!(
+            !issues[3].dispatchable,
+            "truncated blockers must fail closed"
+        );
+        assert!(!issues[4].dispatchable, "truncated labels must fail closed");
 
         let viewed = store.get_issue("42").expect("view").expect("present");
         assert_eq!(viewed.state, "closed");
@@ -1126,12 +1535,8 @@ fi
             Err(TrackerError::IoError { .. })
         ));
         let logged = fs::read_to_string(&log).expect("log");
-        assert!(
-            logged.contains(
-                "issue list --repo owner/name --state all --limit 100 --json number,title,body,state,labels,createdAt,url"
-            ),
-            "{logged}"
-        );
+        assert!(logged.contains("api graphql --paginate"), "{logged}");
+        assert!(logged.contains("issues(first: 100"), "{logged}");
         assert!(
             logged.contains("issue close 42 --repo owner/name"),
             "{logged}"
@@ -1157,5 +1562,40 @@ exit 1
                 retry_after_seconds: 45
             })
         ));
+    }
+
+    #[test]
+    fn github_cli_command_timeout_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_path = dir.path().join("gh.pid");
+        let script = write_script(
+            dir.path(),
+            "gh-slow.sh",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nsleep 30 &\nwait\n",
+                pid_path.display()
+            ),
+        );
+        let store = GitHubCliIssueStore::new("owner/name")
+            .with_gh_executable(script.display().to_string())
+            .with_command_timeout(Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        let error = store
+            .list_issues()
+            .expect_err("slow command should time out");
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected error: {error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let pid = fs::read_to_string(pid_path)
+            .expect("gh pid file")
+            .trim()
+            .parse::<u32>()
+            .expect("gh pid");
+        assert!(
+            !crate::process::process_is_running(pid),
+            "timed-out gh leader should be reaped"
+        );
     }
 }

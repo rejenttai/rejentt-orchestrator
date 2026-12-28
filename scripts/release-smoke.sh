@@ -3,9 +3,9 @@
 #
 # Runs a clean Ubuntu installation and smoke test:
 #   1. cargo build --release --locked
-#   2. rejentt --version
-#   3. rejentt task --no-config --goal "Smoke test" --max-actions 1
-#   4. rejentt run --once with a local tracker and mock app-server child
+#   2. rejentt-orchestrator --version
+#   3. rejentt-orchestrator task --no-config --goal "Smoke test" --max-actions 1
+#   4. rejentt-orchestrator run --once with a local tracker and mock app-server child
 #
 # Exits non-zero on any failure. Intended to be run in CI or locally before
 # an experimental release.
@@ -41,10 +41,10 @@ echo "Build succeeded."
 # 3. Version check
 echo
 echo "[3/5] Running version check..."
-VERSION_OUTPUT=$(./target/release/rejentt --version 2>&1)
+VERSION_OUTPUT=$(./target/release/rejentt-orchestrator --version 2>&1)
 echo "$VERSION_OUTPUT"
 if [ -z "$VERSION_OUTPUT" ]; then
-  echo "ERROR: rejentt --version produced no output" >&2
+  echo "ERROR: rejentt-orchestrator --version produced no output" >&2
   exit 1
 fi
 
@@ -54,7 +54,7 @@ echo "[4/5] Running smoke task (bounded task, max-actions 1)..."
 # Provide 'complete' as the action input so the task finishes immediately.
 SMOKE_OUTPUT="$(mktemp)"
 trap 'rm -f "$SMOKE_OUTPUT"' EXIT
-if ! printf 'complete Smoke test passed\n' | ./target/release/rejentt task --no-config --goal "Smoke test" --max-actions 1 >"$SMOKE_OUTPUT" 2>&1; then
+if ! printf 'complete Smoke test passed\n' | ./target/release/rejentt-orchestrator task --no-config --goal "Smoke test" --max-actions 1 >"$SMOKE_OUTPUT" 2>&1; then
   cat "$SMOKE_OUTPUT"
   echo "ERROR: smoke task failed" >&2
   exit 1
@@ -132,7 +132,7 @@ startup_timeout_seconds = 5
 turn_timeout_seconds = 5
 EOF
 RUNTIME_OUTPUT="$RUNTIME_DIR/run.out"
-if ! ./target/release/rejentt run --config "$RUNTIME_DIR/config.toml" --once >"$RUNTIME_OUTPUT" 2>&1; then
+if ! ./target/release/rejentt-orchestrator run --config "$RUNTIME_DIR/config.toml" --once >"$RUNTIME_OUTPUT" 2>&1; then
   cat "$RUNTIME_OUTPUT"
   echo "ERROR: runtime smoke failed" >&2
   exit 1

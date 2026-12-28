@@ -8,17 +8,17 @@ acceptance; see [Conformance](conformance.md).
 
 ## Commands
 
-- `rejentt run --once` loads configuration, performs one tracker poll cycle,
+- `rejentt-orchestrator run --once` loads configuration, performs one tracker poll cycle,
   dispatches eligible work, drains active workers and bounded retries, then
   exits. It never schedules the successful-turn continuation retry, so it
   terminates after the dispatched work resolves.
-- `rejentt run --max-cycles N` performs at most `N` poll cycles, then cancels
+- `rejentt-orchestrator run --max-cycles N` performs at most `N` poll cycles, then cancels
   active work and drains bounded cleanup. `--once` and `--max-cycles` are
   mutually exclusive.
-- `rejentt run` runs until an external shutdown flag is set (the CLI does not
+- `rejentt-orchestrator run` runs until an external shutdown flag is set (the CLI does not
   install a signal handler in the safe baseline; see Limitations).
 - `--config PATH` requires an explicit configuration file. Without `--config`,
-  `rejentt run` reads `./rejentt.toml` if present, otherwise documented
+  `rejentt-orchestrator run` reads `./rejentt.toml` if present, otherwise documented
   defaults; defaults have tracker integration disabled, so `run` returns a
   typed tracker-disabled error. `--no-config` skips implicit files and uses
   documented defaults only.
@@ -69,22 +69,30 @@ prompt_template = """You are working on tracker issue {{issue.identifier}}: {{is
 Complete the issue in the current workspace and make any necessary changes."""
 ```
 
+Hook executables must resolve outside the agent-writable workspace. Hook
+configuration and arguments are trusted operator input; an operator can still
+explicitly invoke workspace content through an interpreter or command wrapper.
+
 Validation rejects unbounded values, overlapping active/terminal states, a
 `completed_state` that is also active, blank labels/states, unsupported
 sandbox/approval values, invalid tracker/provider combinations, and malformed
 hook commands. Prompt placeholders are `{{issue.identifier}}`,
 `{{issue.title}}`, `{{issue.description}}`, `{{issue.state}}`, `{{issue.id}}`,
 `{{issue.url}}`, and `{{attempt}}`; replacement is single-pass so issue text
-cannot expand additional placeholders.
+cannot expand additional placeholders. Unknown placeholders, unclosed tokens and
+filters are rejected during configuration validation.
 
 ## Runtime loop
 
 1. **Poll** the configured `IssueStore`. Trackers are read through the typed
    `IssueStore` port. `local` reads a JSON array, rejects duplicate IDs or
    identifiers, and writes updates atomically through a sibling temp file and
-   rename. `github-cli` uses the authenticated `gh` executable without a shell,
-   maps rate-limit failures to a typed `RateLimited` error, maps closed/reopen
-   state names, and requires operators to configure `active_states`/`terminal_states`
+   rename. `github-cli` uses authenticated `gh` GraphQL queries without a shell,
+   paginates issues and their blockers, and does not dispatch issues with open
+   blockers or incomplete blocker/label pages. Each CLI child has a 30-second
+   deadline and bounded output capture. Rate-limit failures map to a typed
+   `RateLimited` error, closed/reopen state names are mapped, and operators must
+   configure `active_states`/`terminal_states`
    for GitHub's `open`/`closed` state model (for example active `["open"]`,
    terminal `["closed"]`, completed `"closed"`).
 2. **Reconcile** active workers and retries against tracker state. Running work
@@ -125,7 +133,7 @@ cannot expand additional placeholders.
    workers. Workers are joined as their events are handled. At drain deadline,
    remaining workers are marked cancelled/terminal in the in-memory scheduler,
    reported in `pending_after_drain`, and the runtime returns after setting
-   their cancellation flags. `rejentt run` exits non-zero when terminal
+   their cancellation flags. `rejentt-orchestrator run` exits non-zero when terminal
    failures, state-update failures, or `pending_after_drain` are nonzero.
 
 ## Errors and observability
@@ -148,9 +156,11 @@ stderr.
 - The local tracker is a single-host JSON file intended for development,
   deterministic tests and small trusted deployments; it is not a multi-writer
   database.
-- The GitHub CLI adapter invokes the host's authenticated `gh`; no credentials
-  are passed by the orchestrator. Live mutation of a shared repository requires
-  explicit authorization and a safe test target.
+- The GitHub CLI adapter invokes the host's authenticated `gh` with a 30-second
+  per-command limit. It uses `gh` host configuration or allowlisted GitHub auth
+  environment variables; tokens do not appear in command arguments. Live
+  mutation of a shared repository requires explicit authorization and a safe
+  test target.
 - Agent stdout is parsed as protocol JSON, not logged wholesale; diagnostics
   are bounded and sanitized. Exhausted active issues preserve their workspace
   for inspection until tracker state becomes terminal or an operator cleans it.

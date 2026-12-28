@@ -3971,9 +3971,9 @@ done
                 }
             ]),
         );
-        // Keep the mock server blocked on the protocol pipe. Shutdown closes
-        // stdin and lets this fixture exit cleanly; forceful process-group
-        // termination is covered by the dedicated process and timeout tests.
+        // Keep the mock server blocked on the protocol pipe without spawning
+        // a nested sleep child; cancellation still exercises process-group
+        // termination, while descendant cleanup is covered by other tests.
         let script = write_script(
             dir.path(),
             "slow.sh",

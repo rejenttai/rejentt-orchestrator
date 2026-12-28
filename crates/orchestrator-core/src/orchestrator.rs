@@ -639,6 +639,7 @@ fn legacy_state_directories() -> Result<Vec<PathBuf>, RuntimeError> {
 enum CancelReason {
     None,
     Reconciliation,
+    IssueRemoved,
     Shutdown,
     Stall,
 }
@@ -664,6 +665,9 @@ enum WorkerOutcome {
         cleanup_workspace: bool,
     },
     Cancelled,
+    CleanupFailed {
+        error: String,
+    },
     Failed {
         error: String,
     },
@@ -1075,12 +1079,17 @@ impl OrchestratorRuntime {
             .collect();
 
         for (issue_id, task) in state.running.iter_mut() {
-            let should_cancel = match by_id.get(issue_id) {
-                Some(issue) => !self.is_active(issue) || !self.is_routable(issue),
-                None => true,
+            let cancel_reason = match by_id.get(issue_id) {
+                Some(issue) if !self.is_active(issue) || !self.is_routable(issue) => {
+                    Some(CancelReason::Reconciliation)
+                }
+                None => Some(CancelReason::IssueRemoved),
+                Some(_) => None,
             };
-            if should_cancel && task.cancel_reason == CancelReason::None {
-                task.cancel_reason = CancelReason::Reconciliation;
+            if let Some(cancel_reason) = cancel_reason
+                && task.cancel_reason == CancelReason::None
+            {
+                task.cancel_reason = cancel_reason;
                 task.cancel.store(true, Ordering::SeqCst);
             }
         }
@@ -1526,7 +1535,11 @@ impl OrchestratorRuntime {
                     return Ok(());
                 }
                 if task.cancel_reason != CancelReason::None {
-                    self.cancel_task(&task, state)?;
+                    self.cancel_task(&event.issue_id, &task, state)?;
+                    if cleanup_workspace {
+                        state.cleanup_attempted.insert(event.issue_id.clone());
+                        self.cleanup_workspace(&task.workspace_key, &task.identifier);
+                    }
                     return Ok(());
                 }
                 state
@@ -1658,8 +1671,23 @@ impl OrchestratorRuntime {
                     );
                     self.record_failure(&event.issue_id, &task.identifier, "stalled", state);
                 } else {
-                    self.cancel_task(&task, state)?;
+                    self.cancel_task(&event.issue_id, &task, state)?;
                 }
+            }
+            WorkerOutcome::CleanupFailed { error } => {
+                state
+                    .scheduler
+                    .fail_terminal_now(task.slot_id, task.task_id)
+                    .map_err(RuntimeError::Scheduler)?;
+                state.report.failed_attempts = state.report.failed_attempts.saturating_add(1);
+                state.report.terminal_failures = state.report.terminal_failures.saturating_add(1);
+                state.exhausted.insert(event.issue_id.clone());
+                return Err(RuntimeError::RuntimeState {
+                    source: format!(
+                        "process cleanup failed for issue {}: {error}",
+                        task.identifier
+                    ),
+                });
             }
             WorkerOutcome::Failed { error } => {
                 if stalled {
@@ -1679,7 +1707,7 @@ impl OrchestratorRuntime {
                         state,
                     );
                 } else if task.cancel_reason != CancelReason::None {
-                    self.cancel_task(&task, state)?;
+                    self.cancel_task(&event.issue_id, &task, state)?;
                 } else {
                     state
                         .scheduler
@@ -1694,13 +1722,23 @@ impl OrchestratorRuntime {
         Ok(())
     }
 
-    fn cancel_task(&self, task: &RunningTask, state: &mut RunState) -> Result<(), RuntimeError> {
+    fn cancel_task(
+        &self,
+        issue_id: &str,
+        task: &RunningTask,
+        state: &mut RunState,
+    ) -> Result<(), RuntimeError> {
         if let Err(error) = state.scheduler.cancel(task.task_id)
             && !matches!(error, SchedulerError::NotFound { .. })
         {
             return Err(RuntimeError::Scheduler(error));
         }
         state.report.cancelled = state.report.cancelled.saturating_add(1);
+        if task.cancel_reason == CancelReason::IssueRemoved
+            && state.cleanup_attempted.insert(issue_id.to_string())
+        {
+            self.cleanup_workspace(&task.workspace_key, &task.identifier);
+        }
         Ok(())
     }
 
@@ -2023,15 +2061,15 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
                 break;
             }
         };
+        let Some(refreshed_issue) = refreshed_issue else {
+            cleanup_workspace = true;
+            break;
+        };
         if context.cancel.load(Ordering::SeqCst) {
             was_cancelled = true;
             turn_error = Some("agent turn cancelled during tracker refresh".to_string());
             break;
         }
-        let Some(refreshed_issue) = refreshed_issue else {
-            cleanup_workspace = true;
-            break;
-        };
         if issue_is_terminal(&context.config, &refreshed_issue) {
             cleanup_workspace = true;
             break;
@@ -2067,6 +2105,13 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
     }
     let shutdown_result = client.shutdown();
     if let Some(error) = turn_error {
+        if cancellation_cleanup_failed {
+            let error = match shutdown_result {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; agent cleanup failed: {cleanup}"),
+            };
+            return WorkerOutcome::CleanupFailed { error };
+        }
         if (was_cancelled || context.cancel.load(Ordering::SeqCst)) && !cancellation_cleanup_failed
         {
             return match shutdown_result {
@@ -2483,6 +2528,102 @@ done
             fs::read_dir(workspaces).expect("workspace root").count(),
             0,
             "workspace for a deleted issue must be removed"
+        );
+    }
+
+    #[test]
+    fn reconciliation_cancellation_after_issue_disappears_cleans_workspace() {
+        struct RemovedWhileRefreshingStore {
+            issue: TrackerIssue,
+            list_calls: std::sync::atomic::AtomicUsize,
+            removed_marker: PathBuf,
+            refresh_marker: PathBuf,
+            cancel_marker: PathBuf,
+        }
+        impl IssueStore for RemovedWhileRefreshingStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                if self.list_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(vec![self.issue.clone()])
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !self.refresh_marker.exists() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    fs::write(&self.removed_marker, b"removed").expect("write removal marker");
+                    Ok(Vec::new())
+                }
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Ok(None)
+            }
+            fn get_issue_cancellable(
+                &self,
+                _id: &str,
+                cancel: &AtomicBool,
+            ) -> Result<Option<TrackerIssue>, TrackerError> {
+                fs::write(&self.refresh_marker, b"started").expect("write refresh marker");
+                while !cancel.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                fs::write(&self.cancel_marker, b"cancelled").expect("write cancel marker");
+                Err(TrackerError::Cancelled)
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                panic!("a removed issue must not receive a state update")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let turn_marker = dir.path().join("turn-started");
+        let removed_marker = dir.path().join("issue-removed");
+        let refresh_marker = dir.path().join("refresh-started");
+        let cancel_marker = dir.path().join("refresh-cancelled");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(
+            dir.path(),
+            "codex.sh",
+            &success_script(&turn_marker.display().to_string()),
+        );
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::new(RemovedWhileRefreshingStore {
+            issue: TrackerIssue::new("191", "APP-191", "Removed during refresh", "todo"),
+            list_calls: std::sync::atomic::AtomicUsize::new(0),
+            removed_marker: removed_marker.clone(),
+            refresh_marker: refresh_marker.clone(),
+            cancel_marker: cancel_marker.clone(),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let runner_shutdown = Arc::clone(&shutdown);
+        let runner = thread::spawn(move || {
+            runtime.run(RuntimeOptions {
+                shutdown: Some(runner_shutdown),
+                ..RuntimeOptions::default()
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!refresh_marker.exists() || !cancel_marker.exists()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(turn_marker.exists(), "agent did not complete its turn");
+        assert!(
+            removed_marker.exists(),
+            "poll did not observe issue deletion"
+        );
+        assert!(
+            cancel_marker.exists(),
+            "worker did not observe reconciliation"
+        );
+        shutdown.store(true, Ordering::SeqCst);
+        let report = runner.join().expect("runtime thread").expect("run");
+        assert_eq!(report.cancelled, 1, "{}", report.summary());
+        assert_eq!(
+            fs::read_dir(dir.path().join("workspaces"))
+                .expect("workspace root")
+                .count(),
+            0,
+            "workspace for an issue removed during refresh must be removed"
         );
     }
 
@@ -3052,6 +3193,84 @@ esac
             .status()
             .expect("check GitHub CLI process");
         assert!(!alive.success(), "GitHub CLI process was not reaped");
+    }
+
+    #[test]
+    fn github_refresh_cleanup_failure_is_reported_during_shutdown() {
+        struct CleanupFailureStore {
+            issue: TrackerIssue,
+            refresh_marker: PathBuf,
+        }
+        impl IssueStore for CleanupFailureStore {
+            fn list_issues(&self) -> Result<Vec<TrackerIssue>, TrackerError> {
+                Ok(vec![self.issue.clone()])
+            }
+            fn get_issue(&self, _id: &str) -> Result<Option<TrackerIssue>, TrackerError> {
+                Ok(Some(self.issue.clone()))
+            }
+            fn get_issue_cancellable(
+                &self,
+                _id: &str,
+                cancel: &AtomicBool,
+            ) -> Result<Option<TrackerIssue>, TrackerError> {
+                fs::write(&self.refresh_marker, b"started").expect("write refresh marker");
+                while !cancel.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(TrackerError::IoError {
+                    operation: "clean up gh process group".to_string(),
+                    source: "injected cleanup failure".to_string(),
+                })
+            }
+            fn set_issue_state(&self, _id: &str, _state: &str) -> Result<(), TrackerError> {
+                panic!("issue state update is not expected")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracker_path = dir.path().join("issues.json");
+        let refresh_marker = dir.path().join("refresh-started");
+        let turn_marker = dir.path().join("turn-started");
+        write_issues(&tracker_path, &serde_json::json!([]));
+        let script = write_script(
+            dir.path(),
+            "codex.sh",
+            &success_script(&turn_marker.display().to_string()),
+        );
+        let config = base_config(dir.path(), &tracker_path, &script);
+        let mut runtime = test_runtime(config).expect("runtime");
+        runtime.tracker = Arc::new(CleanupFailureStore {
+            issue: TrackerIssue::new("192", "APP-192", "Cleanup failure", "todo"),
+            refresh_marker: refresh_marker.clone(),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let runner_shutdown = Arc::clone(&shutdown);
+        let started = Instant::now();
+        let runner = thread::spawn(move || {
+            runtime.run(RuntimeOptions {
+                shutdown: Some(runner_shutdown),
+                ..RuntimeOptions::default()
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !refresh_marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(refresh_marker.exists(), "post-turn refresh did not start");
+        shutdown.store(true, Ordering::SeqCst);
+        let error = runner
+            .join()
+            .expect("runtime thread")
+            .expect_err("cleanup failure must fail the run");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "shutdown exceeded its expected cleanup bound: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(error, RuntimeError::RuntimeState { ref source } if source.contains("injected cleanup failure")),
+            "{error}"
+        );
     }
 
     #[test]

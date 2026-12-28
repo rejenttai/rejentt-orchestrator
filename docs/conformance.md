@@ -18,10 +18,10 @@ atomic inventory:
   collect usage and rate-limit telemetry.
 - Runtime scheduling has no injected clock for deterministic retry and
   deadline differential cases.
-- The durable completion journal, legacy-state migration/mirroring and
-  cross-configuration state locks extend the pinned reference's restart model.
-  The core journal is included to satisfy Product crash-recovery scope; the
-  extension has not been compared for parity.
+- The durable completion journal and its supporting legacy-state
+  migration/mirroring and cross-configuration locks extend the pinned
+  reference's restart model. They are all part of Product crash-recovery scope
+  and have not been compared for parity.
 - Workspace containment checks use pathnames rather than directory handles.
   They have a documented TOCTOU risk if an untrusted process can replace the
   root, an ancestor or a workspace leaf; the required deployment isolation has

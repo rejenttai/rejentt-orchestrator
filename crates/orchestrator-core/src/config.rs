@@ -227,9 +227,15 @@ pub struct AgentConfig {
     /// Startup timeout in seconds for the app-server session.
     #[serde(default = "default_startup_timeout_seconds")]
     pub startup_timeout_seconds: u64,
+    /// Synchronous JSON-RPC response timeout in seconds.
+    #[serde(default = "default_read_timeout_seconds")]
+    pub read_timeout_seconds: u64,
     /// Turn idle timeout in seconds, reset only by correlated progress.
     #[serde(default = "default_turn_timeout_seconds")]
     pub turn_timeout_seconds: u64,
+    /// Maximum total duration of one live agent thread, when configured.
+    #[serde(default)]
+    pub max_turn_duration_seconds: Option<u64>,
     /// Prompt template with `{{issue.identifier}}`, `{{issue.title}}`,
     /// `{{issue.description}}`, `{{issue.state}}`, and `{{attempt}}` placeholders.
     #[serde(default = "default_prompt_template")]
@@ -339,6 +345,10 @@ fn default_startup_timeout_seconds() -> u64 {
     30
 }
 
+fn default_read_timeout_seconds() -> u64 {
+    5
+}
+
 fn default_turn_timeout_seconds() -> u64 {
     300
 }
@@ -410,7 +420,9 @@ impl Default for AgentConfig {
             sandbox: default_agent_sandbox(),
             approval_policy: default_agent_approval_policy(),
             startup_timeout_seconds: default_startup_timeout_seconds(),
+            read_timeout_seconds: default_read_timeout_seconds(),
             turn_timeout_seconds: default_turn_timeout_seconds(),
+            max_turn_duration_seconds: None,
             prompt_template: default_prompt_template(),
         }
     }
@@ -629,12 +641,20 @@ impl OrchestratorConfig {
         }
         if self.agent.startup_timeout_seconds == 0
             || self.agent.startup_timeout_seconds > MAX_TIMEOUT_SECONDS
+            || self.agent.read_timeout_seconds == 0
+            || self.agent.read_timeout_seconds > MAX_TIMEOUT_SECONDS
             || self.agent.turn_timeout_seconds == 0
             || self.agent.turn_timeout_seconds > MAX_TIMEOUT_SECONDS
+            || self
+                .agent
+                .max_turn_duration_seconds
+                .is_some_and(|timeout| timeout == 0 || timeout > MAX_TIMEOUT_SECONDS)
         {
             return Err(ConfigError::ValidationError {
                 field: "agent timeouts".to_string(),
-                reason: format!("must be between 1 and {MAX_TIMEOUT_SECONDS} seconds"),
+                reason: format!(
+                    "required values must be between 1 and {MAX_TIMEOUT_SECONDS} seconds; optional maximum turn duration must be in the same range"
+                ),
             });
         }
         if self.agent.prompt_template.trim().is_empty() {

@@ -95,6 +95,7 @@ turn_timeout_seconds = 5
     .expect("write config");
 
     let output = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
+        .env("HOME", dir.path().join("home"))
         .args([
             "run",
             "--config",
@@ -122,6 +123,7 @@ fn binary_run_rejects_missing_config() {
     let dir = tempfile::tempdir().expect("tempdir");
     let missing = dir.path().join("missing.toml");
     let output = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
+        .env("HOME", dir.path().join("home"))
         .args([
             "run",
             "--config",
@@ -200,6 +202,7 @@ turn_timeout_seconds = 5
     .expect("write config");
 
     let output = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
+        .env("HOME", dir.path().join("home"))
         .current_dir(dir.path())
         .args(["run", "--no-config", "--once"])
         .output()
@@ -218,6 +221,7 @@ turn_timeout_seconds = 5
     );
 
     let output = Command::new(env!("CARGO_BIN_EXE_rejentt-orchestrator"))
+        .env("HOME", dir.path().join("home"))
         .current_dir(dir.path())
         .args(["run", "--once"])
         .output()

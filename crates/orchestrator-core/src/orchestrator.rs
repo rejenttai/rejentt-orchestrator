@@ -177,12 +177,15 @@ struct StateUpdateRetry {
     due_at: Instant,
     identifier: String,
     workspace_key: String,
+    completed_state: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CompletionEntry {
     identifier: String,
     workspace_key: String,
+    #[serde(default)]
+    state_update_target: Option<String>,
     state_update_pending: bool,
     state_update_attempts: u32,
     state_update_exhausted: bool,
@@ -203,35 +206,14 @@ struct RuntimeStateStore {
 }
 
 impl RuntimeStateStore {
-    fn open(config: &OrchestratorConfig, workspace_root: &Path) -> Result<Self, RuntimeError> {
+    fn open(
+        config: &OrchestratorConfig,
+        workspace_root: &Path,
+        state_root: Option<&Path>,
+    ) -> Result<Self, RuntimeError> {
         let provider = config.tracker.provider.trim().to_ascii_lowercase();
-        let tracker_scope = match provider.as_str() {
-            "local" => {
-                let path = config.tracker.path.as_deref().unwrap_or("");
-                let path = PathBuf::from(path);
-                let path = if path.is_absolute() {
-                    path
-                } else {
-                    std::env::current_dir()
-                        .map_err(|error| RuntimeError::RuntimeState {
-                            source: format!("resolve local tracker scope: {error}"),
-                        })?
-                        .join(path)
-                };
-                fs::canonicalize(&path)
-                    .unwrap_or(path)
-                    .display()
-                    .to_string()
-            }
-            "github-cli" => config
-                .tracker
-                .repo
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase(),
-            other => other.to_string(),
-        };
+        let github_host = std::env::var("GH_HOST").ok();
+        let tracker_scope = tracker_scope(config, github_host.as_deref())?;
         let identity = format!(
             "version=1\nprovider={provider}\ntracker={tracker_scope}\nworkspace={}",
             workspace_root.display()
@@ -241,7 +223,10 @@ impl RuntimeStateStore {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let base = state_directory()?;
+        let base = match state_root {
+            Some(path) => path.to_path_buf(),
+            None => state_directory()?,
+        };
         fs::create_dir_all(&base).map_err(|error| RuntimeError::RuntimeState {
             source: format!("create state directory {}: {error}", base.display()),
         })?;
@@ -379,15 +364,51 @@ impl RuntimeStateStore {
     }
 }
 
-fn state_directory() -> Result<PathBuf, RuntimeError> {
-    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-        let path = PathBuf::from(path);
-        if path.is_absolute() {
-            return Ok(path.join("rejentt-orchestrator"));
+fn tracker_scope(
+    config: &OrchestratorConfig,
+    github_host: Option<&str>,
+) -> Result<String, RuntimeError> {
+    let provider = config.tracker.provider.trim().to_ascii_lowercase();
+    match provider.as_str() {
+        "local" => {
+            let path = config.tracker.path.as_deref().unwrap_or("");
+            let path = PathBuf::from(path);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .map_err(|error| RuntimeError::RuntimeState {
+                        source: format!("resolve local tracker scope: {error}"),
+                    })?
+                    .join(path)
+            };
+            Ok(fs::canonicalize(&path)
+                .unwrap_or(path)
+                .display()
+                .to_string())
         }
+        "github-cli" => {
+            let host = github_host
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .unwrap_or("github.com")
+                .to_ascii_lowercase();
+            let repo = config
+                .tracker
+                .repo
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            Ok(format!("{host}/{repo}"))
+        }
+        other => Ok(other.to_string()),
     }
+}
+
+fn state_directory() -> Result<PathBuf, RuntimeError> {
     let home = std::env::var_os("HOME").ok_or_else(|| RuntimeError::RuntimeState {
-        source: "neither absolute XDG_STATE_HOME nor HOME is available".to_string(),
+        source: "HOME is not available".to_string(),
     })?;
     Ok(PathBuf::from(home)
         .join(".local")
@@ -445,6 +466,7 @@ struct RunState {
     state_update_retries: HashMap<String, StateUpdateRetry>,
     failures: HashMap<String, u32>,
     exhausted: HashSet<String>,
+    durable_exhausted: HashSet<String>,
     completed: HashSet<String>,
     retry_refresh_failures: HashMap<String, u32>,
     cleanup_attempted: HashSet<String>,
@@ -461,6 +483,7 @@ impl RunState {
             state_update_retries: HashMap::new(),
             failures: HashMap::new(),
             exhausted: HashSet::new(),
+            durable_exhausted: HashSet::new(),
             completed: HashSet::new(),
             retry_refresh_failures: HashMap::new(),
             cleanup_attempted: HashSet::new(),
@@ -491,6 +514,13 @@ impl std::fmt::Debug for OrchestratorRuntime {
 impl OrchestratorRuntime {
     /// Builds a runtime from validated configuration.
     pub fn from_config(config: OrchestratorConfig) -> Result<Self, RuntimeError> {
+        Self::from_config_with_state_root(config, None)
+    }
+
+    fn from_config_with_state_root(
+        config: OrchestratorConfig,
+        state_root: Option<&Path>,
+    ) -> Result<Self, RuntimeError> {
         config.validate().map_err(RuntimeError::Config)?;
         if !config.tracker.enabled {
             return Err(RuntimeError::TrackerDisabled);
@@ -553,8 +583,27 @@ impl OrchestratorRuntime {
                 });
             }
         };
-        let state_store = RuntimeStateStore::open(&config, workspace.root())?;
-        let journal = state_store.load()?;
+        let state_store = RuntimeStateStore::open(&config, workspace.root(), state_root)?;
+        let mut journal = state_store.load()?;
+        let mut migrated = false;
+        for entry in journal.entries.values_mut() {
+            if entry.state_update_pending && entry.state_update_target.is_none() {
+                let target = config
+                    .tracker
+                    .completed_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|target| !target.is_empty())
+                    .ok_or_else(|| RuntimeError::RuntimeState {
+                        source: "pending completion state update has no persisted target or configured fallback".to_string(),
+                    })?;
+                entry.state_update_target = Some(target.to_string());
+                migrated = true;
+            }
+        }
+        if migrated {
+            state_store.save(&journal)?;
+        }
         Ok(Self {
             config,
             supervisor,
@@ -572,6 +621,11 @@ impl OrchestratorRuntime {
             state.completed.insert(issue_id.clone());
             if entry.state_update_exhausted {
                 state.exhausted.insert(issue_id.clone());
+                state.durable_exhausted.insert(issue_id.clone());
+                state.report.terminal_failures = state.report.terminal_failures.saturating_add(1);
+                state.report.tracker_errors = state.report.tracker_errors.saturating_add(1);
+                state.report.state_update_failures =
+                    state.report.state_update_failures.saturating_add(1);
             }
             if entry.state_update_pending {
                 state.state_update_retries.insert(
@@ -581,6 +635,13 @@ impl OrchestratorRuntime {
                         due_at: Instant::now(),
                         identifier: entry.identifier.clone(),
                         workspace_key: entry.workspace_key.clone(),
+                        completed_state: entry.state_update_target.clone().ok_or_else(|| {
+                            RuntimeError::RuntimeState {
+                                source: format!(
+                                    "pending state update for {issue_id} has no persisted target"
+                                ),
+                            }
+                        })?,
                     },
                 );
             }
@@ -824,6 +885,13 @@ impl OrchestratorRuntime {
             .collect();
         if !resolved_entries.is_empty() {
             for id in &resolved_entries {
+                if state.durable_exhausted.remove(id) {
+                    state.report.terminal_failures =
+                        state.report.terminal_failures.saturating_sub(1);
+                    state.report.tracker_errors = state.report.tracker_errors.saturating_sub(1);
+                    state.report.state_update_failures =
+                        state.report.state_update_failures.saturating_sub(1);
+                }
                 self.journal.entries.remove(id);
                 state.completed.remove(id);
                 state.state_update_retries.remove(id);
@@ -1092,6 +1160,7 @@ impl OrchestratorRuntime {
                         due_at: entry.due_at,
                         identifier: entry.identifier.clone(),
                         workspace_key: entry.workspace_key.clone(),
+                        completed_state: entry.completed_state.clone(),
                     },
                 )
             })
@@ -1100,16 +1169,9 @@ impl OrchestratorRuntime {
 
         for (issue_id, retry) in due {
             state.state_update_retries.remove(&issue_id);
-            let Some(completed_state) = self.config.tracker.completed_state.as_deref() else {
-                if let Some(entry) = self.journal.entries.get_mut(&issue_id) {
-                    entry.state_update_pending = false;
-                }
-                self.persist_journal()?;
-                continue;
-            };
             match self
                 .tracker
-                .set_issue_state(&issue_id, completed_state.trim())
+                .set_issue_state(&issue_id, retry.completed_state.trim())
             {
                 Ok(()) => {
                     if let Some(entry) = self.journal.entries.get_mut(&issue_id) {
@@ -1159,6 +1221,7 @@ impl OrchestratorRuntime {
                             due_at: deadline_after(delay),
                             identifier: retry.identifier,
                             workspace_key: retry.workspace_key,
+                            completed_state: retry.completed_state,
                         },
                     );
                     state.report.retries_scheduled =
@@ -1225,19 +1288,27 @@ impl OrchestratorRuntime {
                 state.exhausted.remove(&event.issue_id);
                 state.report.completed = state.report.completed.saturating_add(1);
                 state.completed.insert(event.issue_id.clone());
-                let needs_state_update = self.config.tracker.completed_state.is_some();
+                let completed_state = self
+                    .config
+                    .tracker
+                    .completed_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|target| !target.is_empty())
+                    .map(str::to_string);
                 self.journal.entries.insert(
                     event.issue_id.clone(),
                     CompletionEntry {
                         identifier: task.identifier.clone(),
                         workspace_key: task.workspace_key.clone(),
-                        state_update_pending: needs_state_update,
+                        state_update_target: completed_state.clone(),
+                        state_update_pending: completed_state.is_some(),
                         state_update_attempts: 0,
                         state_update_exhausted: false,
                     },
                 );
                 self.persist_journal()?;
-                if let Some(completed_state) = self.config.tracker.completed_state.clone() {
+                if let Some(completed_state) = completed_state {
                     match self
                         .tracker
                         .set_issue_state(&event.issue_id, completed_state.trim())
@@ -1277,6 +1348,7 @@ impl OrchestratorRuntime {
                                         due_at: deadline_after(delay),
                                         identifier: task.identifier.clone(),
                                         workspace_key: task.workspace_key.clone(),
+                                        completed_state,
                                     },
                                 );
                                 state.report.retries_scheduled =
@@ -1592,8 +1664,13 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
         sandbox: context.config.agent.sandbox.clone(),
         approval_policy: context.config.agent.approval_policy.clone(),
         startup_timeout: Duration::from_secs(context.config.agent.startup_timeout_seconds),
+        read_timeout: Duration::from_secs(context.config.agent.read_timeout_seconds),
         turn_timeout: Duration::from_secs(context.config.agent.turn_timeout_seconds),
-        max_turn_duration: Duration::from_secs(context.config.scheduler.default_timeout_seconds),
+        max_turn_duration: context
+            .config
+            .agent
+            .max_turn_duration_seconds
+            .map(Duration::from_secs),
     };
     let mut client = match AppServerClient::start_with_cancel_and_activity(
         &options,
@@ -1874,6 +1951,17 @@ done
         }
     }
 
+    fn test_runtime(config: OrchestratorConfig) -> Result<OrchestratorRuntime, RuntimeError> {
+        let state_root = config
+            .tracker
+            .path
+            .as_deref()
+            .and_then(|path| Path::new(path).parent())
+            .expect("test tracker path has a parent")
+            .join("runtime-state");
+        OrchestratorRuntime::from_config_with_state_root(config, Some(&state_root))
+    }
+
     fn write_issues(path: &Path, issues: &serde_json::Value) {
         fs::write(path, serde_json::to_string_pretty(issues).expect("json")).expect("write issues");
     }
@@ -1915,7 +2003,7 @@ done
         config.tracker.required_labels = vec!["ready".to_string()];
         config.workspace.after_create =
             Some(format!("sh -c 'printf hook > {}'", after_marker.display()));
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let report = runtime
             .run(RuntimeOptions {
                 once: true,
@@ -1969,7 +2057,7 @@ done
         );
         let mut config = base_config(dir.path(), &tracker_path, &script);
         config.tracker.completed_state = None;
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let report = runtime
             .run(RuntimeOptions {
                 max_cycles: Some(100),
@@ -2003,7 +2091,7 @@ done
             }]),
         );
         let config = base_config(dir.path(), &tracker_path, &script);
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let report = runtime
             .run(RuntimeOptions {
                 once: true,
@@ -2030,7 +2118,7 @@ done
             }]),
         );
         let config = base_config(dir.path(), &tracker_path, Path::new("unused"));
-        let mut runtime = OrchestratorRuntime::from_config(config.clone()).expect("runtime");
+        let mut runtime = test_runtime(config.clone()).expect("runtime");
         let mut state = RunState::new(&config);
         let cancel = Arc::new(AtomicBool::new(false));
         state.running.insert(
@@ -2108,7 +2196,7 @@ done
         );
         let script = write_script(dir.path(), "flaky.sh", &script_body);
         let config = base_config(dir.path(), &tracker_path, &script);
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let report = runtime
             .run(RuntimeOptions {
                 once: true,
@@ -2157,7 +2245,7 @@ done
 "#,
         );
         let config = base_config(dir.path(), &tracker_path, &script);
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let started = Instant::now();
         let report = runtime
             .run(RuntimeOptions {
@@ -2215,7 +2303,7 @@ done
             ),
         );
         let config = base_config(dir.path(), &tracker_path, &script);
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = Arc::clone(&shutdown);
         let started = Instant::now();
@@ -2278,7 +2366,7 @@ done
         let mut config = base_config(dir.path(), &tracker_path, &script);
         config.scheduler.max_retries = 0;
         config.scheduler.stall_timeout_seconds = 1;
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let started = Instant::now();
         let report = runtime
             .run(RuntimeOptions {
@@ -2339,7 +2427,7 @@ done
         let mut config = base_config(dir.path(), &tracker_path, &script);
         config.scheduler.max_retries = 0;
         config.scheduler.stall_timeout_seconds = 1;
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let report = runtime
             .run(RuntimeOptions {
                 once: true,
@@ -2397,7 +2485,7 @@ done
         let mut config = base_config(dir.path(), &tracker_path, &script);
         config.scheduler.max_concurrent_tasks = 1;
         config.scheduler.poll_interval_ms = 10;
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let shutdown = Arc::new(AtomicBool::new(false));
         let run_shutdown = Arc::clone(&shutdown);
         let runner = thread::spawn(move || {
@@ -2495,35 +2583,35 @@ done
         let mut config = base_config(dir.path(), &tracker_path, &script);
         config.tracker.enabled = false;
         assert!(matches!(
-            OrchestratorRuntime::from_config(config).expect_err("disabled"),
+            test_runtime(config).expect_err("disabled"),
             RuntimeError::TrackerDisabled
         ));
 
         let missing_tracker = dir.path().join("missing.json");
         let config = base_config(dir.path(), &missing_tracker, &script);
         assert!(matches!(
-            OrchestratorRuntime::from_config(config).expect_err("missing tracker"),
+            test_runtime(config).expect_err("missing tracker"),
             RuntimeError::Tracker(_)
         ));
 
         let mut config = base_config(dir.path(), &tracker_path, &script);
         config.workspace.isolate_per_issue = false;
         assert!(matches!(
-            OrchestratorRuntime::from_config(config).expect_err("isolation required"),
+            test_runtime(config).expect_err("isolation required"),
             RuntimeError::Config(ConfigError::ValidationError { .. })
         ));
 
         let mut config = base_config(dir.path(), &tracker_path, &script);
         config.workspace.after_create = Some("/bin/sh 'unterminated".to_string());
         assert!(matches!(
-            OrchestratorRuntime::from_config(config).expect_err("malformed hook"),
+            test_runtime(config).expect_err("malformed hook"),
             RuntimeError::InvalidHook { .. }
         ));
 
         let mut config = base_config(dir.path(), &tracker_path, &script);
         config.tracker.provider = "unknown".to_string();
         assert!(matches!(
-            OrchestratorRuntime::from_config(config).expect_err("bad provider"),
+            test_runtime(config).expect_err("bad provider"),
             RuntimeError::Config(ConfigError::ValidationError { .. })
         ));
     }
@@ -2552,7 +2640,7 @@ done
         config.scheduler.initial_backoff_ms = 5;
         config.scheduler.max_backoff_ms = 10;
         config.workspace.after_create = Some("/bin/sh -c 'exit 7'".to_string());
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let report = runtime
             .run(RuntimeOptions {
                 once: true,
@@ -2609,7 +2697,7 @@ done
             ),
         );
         let config = base_config(dir.path(), &tracker_path, &script);
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let shutdown = Arc::new(AtomicBool::new(false));
         let run_shutdown = Arc::clone(&shutdown);
         let runner = thread::spawn(move || {
@@ -2705,7 +2793,12 @@ done
         config.scheduler.max_backoff_ms = 10;
         let supervisor = ProcessSupervisor::new().expect("supervisor");
         let workspace = WorkspaceManager::new(&ws_root, &supervisor).expect("workspace");
-        let state_store = RuntimeStateStore::open(&config, workspace.root()).expect("state store");
+        let state_store = RuntimeStateStore::open(
+            &config,
+            workspace.root(),
+            Some(&dir.path().join("runtime-state")),
+        )
+        .expect("state store");
         let journal = state_store.load().expect("journal");
         let issue = TrackerIssue::new("901", "APP-90", "Refresh fails", "todo");
         let mut runtime = OrchestratorRuntime {
@@ -2761,7 +2854,12 @@ done
         let config = base_config(dir.path(), &dir.path().join("unused.json"), &script);
         let supervisor = ProcessSupervisor::new().expect("supervisor");
         let workspace = WorkspaceManager::new(&ws_root, &supervisor).expect("workspace");
-        let state_store = RuntimeStateStore::open(&config, workspace.root()).expect("state store");
+        let state_store = RuntimeStateStore::open(
+            &config,
+            workspace.root(),
+            Some(&dir.path().join("runtime-state")),
+        )
+        .expect("state store");
         let journal = state_store.load().expect("journal");
         let issue = TrackerIssue::new("951", "APP-95", "Update fails", "todo");
         let mut runtime = OrchestratorRuntime {
@@ -2789,6 +2887,17 @@ done
         assert_eq!(report.terminal_failures, 1, "{}", report.summary());
         assert_eq!(report.pending_after_drain, 0, "{}", report.summary());
         assert!(marker.exists());
+
+        let next_run = runtime
+            .run(RuntimeOptions {
+                once: true,
+                ..RuntimeOptions::default()
+            })
+            .expect("report durable state update failure");
+        assert_eq!(next_run.dispatched, 0, "{}", next_run.summary());
+        assert_eq!(next_run.tracker_errors, 1, "{}", next_run.summary());
+        assert_eq!(next_run.state_update_failures, 1, "{}", next_run.summary());
+        assert_eq!(next_run.terminal_failures, 1, "{}", next_run.summary());
     }
 
     #[test]
@@ -2831,7 +2940,7 @@ done
         config.scheduler.initial_backoff_ms = 5;
         config.scheduler.max_backoff_ms = 10;
         let updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         runtime.tracker = Box::new(FailOnceStore {
             issues: vec![TrackerIssue::new("960", "APP-96", "Retry state", "todo")],
             updates: Arc::clone(&updates),
@@ -2914,7 +3023,7 @@ done
             0,
         )));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let mut first = OrchestratorRuntime::from_config(config.clone()).expect("first runtime");
+        let mut first = test_runtime(config.clone()).expect("first runtime");
         first.tracker = Box::new(SharedFailOnceStore {
             shared: Arc::clone(&shared),
             shutdown: Some(Arc::clone(&shutdown)),
@@ -2928,9 +3037,14 @@ done
         assert_eq!(first_report.completed, 1, "{}", first_report.summary());
         assert_eq!(first_report.state_update_failures, 1);
         assert!(first.journal.entries["970"].state_update_pending);
+        assert_eq!(
+            first.journal.entries["970"].state_update_target.as_deref(),
+            Some("done")
+        );
         drop(first);
 
-        let mut recovered = OrchestratorRuntime::from_config(config).expect("recovered runtime");
+        config.tracker.completed_state = None;
+        let mut recovered = test_runtime(config).expect("recovered runtime");
         recovered.tracker = Box::new(SharedFailOnceStore {
             shared: Arc::clone(&shared),
             shutdown: None,
@@ -2975,7 +3089,7 @@ done
         );
         let mut config = base_config(dir.path(), &tracker_path, &script);
         config.tracker.completed_state = None;
-        let mut runtime = OrchestratorRuntime::from_config(config).expect("runtime");
+        let mut runtime = test_runtime(config).expect("runtime");
         let first = runtime
             .run(RuntimeOptions {
                 once: true,
@@ -3022,16 +3136,16 @@ done
         write_issues(&tracker_path, &serde_json::json!([]));
         let script = write_script(dir.path(), "idle.sh", "#!/bin/sh\ncat >/dev/null\n");
         let config = base_config(dir.path(), &tracker_path, &script);
-        let first = OrchestratorRuntime::from_config(config.clone()).expect("first runtime");
+        let first = test_runtime(config.clone()).expect("first runtime");
 
-        let second = OrchestratorRuntime::from_config(config.clone());
+        let second = test_runtime(config.clone());
 
         assert!(matches!(second, Err(RuntimeError::AlreadyRunning { .. })));
 
         let mut other_workspace_config = config;
         other_workspace_config.workspace.root = dir.path().join("other-workspaces");
         fs::create_dir_all(&other_workspace_config.workspace.root).expect("other workspace root");
-        let different_workspace = OrchestratorRuntime::from_config(other_workspace_config);
+        let different_workspace = test_runtime(other_workspace_config);
         assert!(
             matches!(
                 &different_workspace,
@@ -3040,5 +3154,20 @@ done
             "{different_workspace:?}"
         );
         drop(first);
+    }
+
+    #[test]
+    fn github_tracker_scope_includes_normalized_host_and_repository() {
+        let mut config = OrchestratorConfig::default();
+        config.tracker.provider = "github-cli".to_string();
+        config.tracker.repo = Some("ExampleOrg/Project".to_string());
+
+        let public_host = tracker_scope(&config, None).expect("public host scope");
+        let enterprise_host =
+            tracker_scope(&config, Some("GHE.Example.COM ")).expect("enterprise host scope");
+
+        assert_eq!(public_host, "github.com/exampleorg/project");
+        assert_eq!(enterprise_host, "ghe.example.com/exampleorg/project");
+        assert_ne!(public_host, enterprise_host);
     }
 }

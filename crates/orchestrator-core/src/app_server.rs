@@ -178,10 +178,12 @@ pub struct AppServerOptions {
     pub approval_policy: String,
     /// Startup/initialize deadline.
     pub startup_timeout: Duration,
+    /// Timeout for each synchronous JSON-RPC response.
+    pub read_timeout: Duration,
     /// Idle timeout reset only by matching progress or RPC responses.
     pub turn_timeout: Duration,
-    /// Absolute maximum duration for one task turn, regardless of progress.
-    pub max_turn_duration: Duration,
+    /// Optional absolute maximum duration for one live agent thread.
+    pub max_turn_duration: Option<Duration>,
 }
 
 /// Result of one completed agent turn.
@@ -218,7 +220,8 @@ pub struct AppServerClient {
     queued_notifications: VecDeque<(Value, usize)>,
     queued_notification_bytes: usize,
     thread_id: Option<String>,
-    max_turn_duration: Duration,
+    read_timeout: Duration,
+    max_turn_duration: Option<Duration>,
     sandbox: String,
     approval_policy: String,
     model: Option<String>,
@@ -383,6 +386,7 @@ impl AppServerClient {
             queued_notifications: VecDeque::new(),
             queued_notification_bytes: 0,
             thread_id: None,
+            read_timeout: options.read_timeout,
             max_turn_duration: options.max_turn_duration,
             sandbox: options.sandbox.clone(),
             approval_policy: options.approval_policy.clone(),
@@ -398,7 +402,7 @@ impl AppServerClient {
             .ok_or_else(|| AppServerError::StartError {
                 source: "startup timeout is out of range".to_string(),
             })?;
-        if let Err(error) = client.initialize(options.startup_timeout, deadline) {
+        if let Err(error) = client.initialize(deadline) {
             let error = client.terminate_with_error(error);
             return Err(error);
         }
@@ -438,13 +442,18 @@ impl AppServerClient {
         }
         let thread_id = match self.thread_id.clone() {
             Some(id) => id,
-            None => self.start_thread(timeout)?,
+            None => self.start_thread()?,
         };
-        let hard_deadline = Instant::now()
-            .checked_add(self.max_turn_duration)
-            .ok_or_else(|| AppServerError::ProtocolError {
-                source: "maximum turn duration is out of range".to_string(),
-            })?;
+        let hard_deadline = self
+            .max_turn_duration
+            .map(|limit| {
+                Instant::now()
+                    .checked_add(limit)
+                    .ok_or_else(|| AppServerError::ProtocolError {
+                        source: "maximum turn duration is out of range".to_string(),
+                    })
+            })
+            .transpose()?;
         let mut params = json!({
             "threadId": thread_id,
             "input": [{"type": "text", "text": input}],
@@ -457,7 +466,7 @@ impl AppServerClient {
         {
             object.insert("model".to_string(), json!(model));
         }
-        let response = self.request("turn/start", params, Some(hard_deadline), timeout)?;
+        let response = self.request("turn/start", params, hard_deadline, self.read_timeout)?;
         let turn_id = response
             .get("turn")
             .and_then(|turn| turn.get("id"))
@@ -468,7 +477,7 @@ impl AppServerClient {
             .to_string();
         let declined_before = self.declined_requests;
         loop {
-            let notification = match self.next_notification(Some(hard_deadline), timeout)? {
+            let notification = match self.next_notification(hard_deadline, timeout)? {
                 Some(value) => value,
                 None => continue,
             };
@@ -545,7 +554,7 @@ impl AppServerClient {
         }
     }
 
-    fn initialize(&mut self, timeout: Duration, deadline: Instant) -> Result<(), AppServerError> {
+    fn initialize(&mut self, deadline: Instant) -> Result<(), AppServerError> {
         let params = json!({
             "clientInfo": {
                 "name": "rejentt-orchestrator",
@@ -556,7 +565,7 @@ impl AppServerClient {
                 "experimentalApi": false,
             },
         });
-        let response = self.request("initialize", params, Some(deadline), timeout)?;
+        let response = self.request("initialize", params, Some(deadline), self.read_timeout)?;
         if !response.is_object() {
             return Err(AppServerError::ProtocolError {
                 source: "initialize response must be an object".to_string(),
@@ -565,12 +574,12 @@ impl AppServerClient {
         self.send_json(
             &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
             Some(deadline),
-            timeout,
+            self.read_timeout,
             "initialize",
         )
     }
 
-    fn start_thread(&mut self, timeout: Duration) -> Result<String, AppServerError> {
+    fn start_thread(&mut self) -> Result<String, AppServerError> {
         let mut params = json!({
             "cwd": self.workspace.to_string_lossy(),
             "approvalPolicy": self.approval_policy,
@@ -581,7 +590,7 @@ impl AppServerClient {
         {
             object.insert("model".to_string(), json!(model));
         }
-        let response = self.request("thread/start", params, None, timeout)?;
+        let response = self.request("thread/start", params, None, self.read_timeout)?;
         let id = response
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -837,8 +846,8 @@ impl AppServerClient {
         };
         self.send_json(
             &response,
-            Instant::now().checked_add(Duration::from_secs(5)),
-            Duration::from_secs(5),
+            Instant::now().checked_add(self.read_timeout),
+            self.read_timeout,
             "server request response",
         )
     }
@@ -1069,6 +1078,8 @@ fn is_current_turn_progress(message: &Value, thread_id: &str, turn_id: &str) -> 
     if !matches!(
         method,
         "turn/started"
+            | "turn/diff/updated"
+            | "turn/plan/updated"
             | "item/started"
             | "item/completed"
             | "item/agentMessage/delta"
@@ -1280,8 +1291,23 @@ mod tests {
             sandbox: "workspace-write".to_string(),
             approval_policy: "never".to_string(),
             startup_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
             turn_timeout: Duration::from_secs(5),
-            max_turn_duration: Duration::from_secs(5),
+            max_turn_duration: None,
+        }
+    }
+
+    #[test]
+    fn correlated_diff_and_plan_updates_count_as_current_turn_progress() {
+        for method in ["turn/diff/updated", "turn/plan/updated"] {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": {"threadId": "thr-1", "turnId": "turn-1"},
+            });
+            assert!(is_current_turn_progress(&message, "thr-1", "turn-1"));
+            assert!(!is_current_turn_progress(&message, "thr-other", "turn-1"));
+            assert!(!is_current_turn_progress(&message, "thr-1", "turn-other"));
         }
     }
 
@@ -1352,8 +1378,9 @@ done
 "#,
         );
         let supervisor = ProcessSupervisor::new().expect("supervisor");
-        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
-            .expect("start session");
+        let mut options = options(&script, &workspace);
+        options.read_timeout = Duration::from_millis(100);
+        let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
         let error = client
             .run_turn("work", Duration::from_secs(5))
             .expect_err("notification flood must hit a bounded queue");
@@ -1388,8 +1415,9 @@ done
 "#,
         );
         let supervisor = ProcessSupervisor::new().expect("supervisor");
-        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
-            .expect("start session");
+        let mut options = options(&script, &workspace);
+        options.read_timeout = Duration::from_millis(100);
+        let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
         let started = Instant::now();
 
         let error = client
@@ -1429,8 +1457,9 @@ done
 "#,
         );
         let supervisor = ProcessSupervisor::new().expect("supervisor");
-        let mut client = AppServerClient::start(&options(&script, &workspace), &supervisor)
-            .expect("start session");
+        let mut options = options(&script, &workspace);
+        options.read_timeout = Duration::from_millis(100);
+        let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
         let started = Instant::now();
 
         let error = client
@@ -1625,7 +1654,7 @@ done
         );
         let supervisor = ProcessSupervisor::new().expect("supervisor");
         let mut options = options(&script, &workspace);
-        options.max_turn_duration = Duration::from_millis(500);
+        options.max_turn_duration = Some(Duration::from_millis(500));
         let mut client = AppServerClient::start(&options, &supervisor).expect("start session");
         let started = Instant::now();
 

@@ -16,8 +16,10 @@ atomic inventory:
   fail-closed Product behavior remains unaccepted for parity.
 - The live App Server adapter does not validate a pinned protocol version or
   collect usage and rate-limit telemetry.
-- Runtime scheduling has no injected clock for deterministic retry and
-  deadline differential cases.
+- Runtime scheduling has an internal injected clock seam, and deterministic
+  retry due/backoff boundaries are covered by a manual-clock unit test. App
+  Server internal deadlines are not controlled by this seam, and differential
+  retry/deadline cases have not been run.
 - The durable completion journal and its supporting legacy-state
   migration/mirroring and cross-configuration locks extend the pinned
   reference's restart model. They are all part of Product crash-recovery scope

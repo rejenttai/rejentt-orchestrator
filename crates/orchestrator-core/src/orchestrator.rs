@@ -964,11 +964,29 @@ struct WorkerEvent {
     outcome: WorkerOutcome,
 }
 
+trait RuntimeClock: Send + Sync {
+    fn now(&self) -> Instant;
+
+    fn deadline_after(&self, duration: Duration) -> Instant {
+        let now = self.now();
+        now.checked_add(duration).unwrap_or(now)
+    }
+}
+
+struct SystemRuntimeClock;
+
+impl RuntimeClock for SystemRuntimeClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
 struct WorkerContext {
     config: OrchestratorConfig,
     supervisor: ProcessSupervisor,
     workspace: WorkspaceManager,
     tracker: Arc<dyn IssueStore>,
+    clock: Arc<dyn RuntimeClock>,
     issue: TrackerIssue,
     workspace_key: String,
     workspace_setup_marker: PathBuf,
@@ -1023,6 +1041,7 @@ pub struct OrchestratorRuntime {
     supervisor: ProcessSupervisor,
     workspace: WorkspaceManager,
     tracker: Arc<dyn IssueStore>,
+    clock: Arc<dyn RuntimeClock>,
     state_store: RuntimeStateStore,
     journal: CompletionJournal,
 }
@@ -1138,6 +1157,7 @@ impl OrchestratorRuntime {
             supervisor,
             workspace,
             tracker,
+            clock: Arc::new(SystemRuntimeClock),
             state_store,
             journal,
         })
@@ -1163,7 +1183,7 @@ impl OrchestratorRuntime {
                     issue_id.clone(),
                     StateUpdateRetry {
                         attempt: entry.state_update_attempts,
-                        due_at: Instant::now(),
+                        due_at: self.clock.now(),
                         identifier: entry.identifier.clone(),
                         workspace_key: entry.workspace_key.clone(),
                         completed_state: entry.state_update_target.clone().ok_or_else(|| {
@@ -1181,7 +1201,7 @@ impl OrchestratorRuntime {
         let poll_interval = Duration::from_millis(self.config.scheduler.poll_interval_ms.max(1));
         let drain_timeout =
             Duration::from_secs(options.drain_timeout_seconds.clamp(1, MAX_TIMEOUT_SECONDS));
-        let mut poll_due = Instant::now();
+        let mut poll_due = self.clock.now();
         let mut cycle_count = 0u64;
         let mut consecutive_poll_errors = 0u32;
         let mut stop_requested = false;
@@ -1207,7 +1227,7 @@ impl OrchestratorRuntime {
 
             if (stop_requested || fatal_error.is_some()) && !draining {
                 draining = true;
-                drain_started = Some(Instant::now());
+                drain_started = Some(self.clock.now());
                 begin_drain(&mut state);
             }
 
@@ -1216,7 +1236,7 @@ impl OrchestratorRuntime {
                     break;
                 }
                 if let Some(started) = drain_started
-                    && started.elapsed() >= drain_timeout
+                    && self.clock.now().saturating_duration_since(started) >= drain_timeout
                 {
                     state.report.pending_after_drain = state.running.len() as u64;
                     for task in state.running.values() {
@@ -1229,7 +1249,7 @@ impl OrchestratorRuntime {
                     break;
                 }
             } else {
-                let now = Instant::now();
+                let now = self.clock.now();
                 let can_poll = !(options.once && cycle_count >= 1);
                 if now >= poll_due && can_poll {
                     let result = self.poll_cycle(&tx, &mut state);
@@ -1238,7 +1258,7 @@ impl OrchestratorRuntime {
                     match result {
                         Ok(()) => {
                             consecutive_poll_errors = 0;
-                            poll_due = deadline_after(poll_interval);
+                            poll_due = self.clock.deadline_after(poll_interval);
                         }
                         Err(error @ RuntimeError::Tracker(_)) if !options.once => {
                             state.report.poll_errors = state.report.poll_errors.saturating_add(1);
@@ -1247,7 +1267,7 @@ impl OrchestratorRuntime {
                             let cap_ms = self.config.scheduler.max_backoff_ms.max(base_ms);
                             let delay = retry_delay(base_ms, cap_ms, consecutive_poll_errors);
                             eprintln!("[rejentt] tracker poll failed: {error}");
-                            poll_due = deadline_after(delay);
+                            poll_due = self.clock.deadline_after(delay);
                         }
                         Err(error) => {
                             state.report.poll_errors = state.report.poll_errors.saturating_add(1);
@@ -1255,7 +1275,7 @@ impl OrchestratorRuntime {
                             fatal_error = Some(error);
                             begin_drain(&mut state);
                             draining = true;
-                            drain_started = Some(Instant::now());
+                            drain_started = Some(self.clock.now());
                             continue;
                         }
                     }
@@ -1263,7 +1283,7 @@ impl OrchestratorRuntime {
                     if options.max_cycles.is_some_and(|max| cycle_count >= max) {
                         begin_drain(&mut state);
                         draining = true;
-                        drain_started = Some(Instant::now());
+                        drain_started = Some(self.clock.now());
                         continue;
                     }
                 }
@@ -1276,7 +1296,7 @@ impl OrchestratorRuntime {
                     fatal_error = Some(error);
                     begin_drain(&mut state);
                     draining = true;
-                    drain_started = Some(Instant::now());
+                    drain_started = Some(self.clock.now());
                     continue;
                 }
 
@@ -1286,7 +1306,7 @@ impl OrchestratorRuntime {
                     }
                     begin_drain(&mut state);
                     draining = true;
-                    drain_started = Some(Instant::now());
+                    drain_started = Some(self.clock.now());
                     continue;
                 }
 
@@ -1300,7 +1320,7 @@ impl OrchestratorRuntime {
                 }
             }
 
-            let now = Instant::now();
+            let now = self.clock.now();
             let mut wait = Duration::from_millis(50);
             if !draining {
                 if !(options.once && cycle_count >= 1) {
@@ -1508,7 +1528,7 @@ impl OrchestratorRuntime {
                     issue_id.clone(),
                     RetryEntry {
                         attempt: 0,
-                        due_at: Instant::now(),
+                        due_at: self.clock.now(),
                         kind,
                     },
                 );
@@ -1574,7 +1594,7 @@ impl OrchestratorRuntime {
         tx: &Sender<WorkerEvent>,
         state: &mut RunState,
     ) -> Result<(), RuntimeError> {
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut due: Vec<(String, u32, RetryKind)> = state
             .retries
             .iter()
@@ -1641,7 +1661,7 @@ impl OrchestratorRuntime {
                         issue_id,
                         RetryEntry {
                             attempt: next_attempt,
-                            due_at: deadline_after(delay),
+                            due_at: self.clock.deadline_after(delay),
                             kind: RetryKind::Agent,
                         },
                     );
@@ -1688,7 +1708,7 @@ impl OrchestratorRuntime {
                         issue_id.to_string(),
                         RetryEntry {
                             attempt: next_attempt,
-                            due_at: deadline_after(delay),
+                            due_at: self.clock.deadline_after(delay),
                             kind: RetryKind::CompletedTurnRefresh,
                         },
                     );
@@ -1739,7 +1759,7 @@ impl OrchestratorRuntime {
                         issue_id.to_string(),
                         RetryEntry {
                             attempt: 1,
-                            due_at: Instant::now(),
+                            due_at: self.clock.now(),
                             kind: RetryKind::Agent,
                         },
                     );
@@ -1758,7 +1778,7 @@ impl OrchestratorRuntime {
                             issue_id.to_string(),
                             StateUpdateRetry {
                                 attempt: 0,
-                                due_at: Instant::now(),
+                                due_at: self.clock.now(),
                                 identifier: pending.identifier,
                                 workspace_key: pending.workspace_key,
                                 completed_state: target,
@@ -1779,7 +1799,7 @@ impl OrchestratorRuntime {
                     issue_id.to_string(),
                     RetryEntry {
                         attempt,
-                        due_at: deadline_after(Duration::from_millis(
+                        due_at: self.clock.deadline_after(Duration::from_millis(
                             self.config.scheduler.poll_interval_ms.max(1),
                         )),
                         kind: RetryKind::CompletedTurnRefresh,
@@ -1820,13 +1840,14 @@ impl OrchestratorRuntime {
         }
         let workspace_key = self.workspace_key_for_issue(issue);
         let cancel = Arc::new(AtomicBool::new(false));
-        let activity = Arc::new(Mutex::new(Instant::now()));
+        let activity = Arc::new(Mutex::new(self.clock.now()));
         let stall_detection_active = Arc::new(AtomicBool::new(false));
         let context = WorkerContext {
             config: self.config.clone(),
             supervisor: self.supervisor.clone(),
             workspace: self.workspace.clone(),
             tracker: Arc::clone(&self.tracker),
+            clock: Arc::clone(&self.clock),
             issue: issue.clone(),
             workspace_key: workspace_key.clone(),
             workspace_setup_marker: self.state_store.workspace_setup_marker_path(&workspace_key),
@@ -1913,7 +1934,9 @@ impl OrchestratorRuntime {
                 .activity
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if task.cancel_reason == CancelReason::None && last_activity.elapsed() >= limit {
+            if task.cancel_reason == CancelReason::None
+                && self.clock.now().saturating_duration_since(last_activity) >= limit
+            {
                 task.cancel_reason = CancelReason::Stall;
                 task.cancel.store(true, Ordering::SeqCst);
                 newly_stalled = newly_stalled.saturating_add(1);
@@ -1931,7 +1954,7 @@ impl OrchestratorRuntime {
     }
 
     fn retry_state_updates(&mut self, state: &mut RunState) -> Result<(), RuntimeError> {
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut due: Vec<(String, StateUpdateRetry)> = state
             .state_update_retries
             .iter()
@@ -2010,7 +2033,7 @@ impl OrchestratorRuntime {
                         issue_id,
                         StateUpdateRetry {
                             attempt,
-                            due_at: deadline_after(delay),
+                            due_at: self.clock.deadline_after(delay),
                             identifier: retry.identifier,
                             workspace_key: retry.workspace_key,
                             completed_state: retry.completed_state,
@@ -2115,7 +2138,7 @@ impl OrchestratorRuntime {
                         event.issue_id.clone(),
                         RetryEntry {
                             attempt: 1,
-                            due_at: deadline_after(Duration::from_secs(1)),
+                            due_at: self.clock.deadline_after(Duration::from_secs(1)),
                             kind: RetryKind::Agent,
                         },
                     );
@@ -2197,7 +2220,7 @@ impl OrchestratorRuntime {
                                     event.issue_id.clone(),
                                     StateUpdateRetry {
                                         attempt,
-                                        due_at: deadline_after(delay),
+                                        due_at: self.clock.deadline_after(delay),
                                         identifier: task.identifier.clone(),
                                         workspace_key: task.workspace_key.clone(),
                                         completed_state,
@@ -2281,7 +2304,7 @@ impl OrchestratorRuntime {
                         event.issue_id.clone(),
                         RetryEntry {
                             attempt: 1,
-                            due_at: deadline_after(delay),
+                            due_at: self.clock.deadline_after(delay),
                             kind: RetryKind::CompletedTurnRefresh,
                         },
                     );
@@ -2400,7 +2423,7 @@ impl OrchestratorRuntime {
                 issue_id.to_string(),
                 RetryEntry {
                     attempt: failure_count,
-                    due_at: deadline_after(delay),
+                    due_at: self.clock.deadline_after(delay),
                     kind: RetryKind::Agent,
                 },
             );
@@ -2798,7 +2821,7 @@ fn execute_issue(context: WorkerContext) -> WorkerOutcome {
         *context
             .activity
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = context.clock.now();
         context.stall_detection_active.store(true, Ordering::SeqCst);
         let turn_result = client.run_turn(turn_prompt, turn_timeout);
         context
@@ -2991,12 +3014,6 @@ fn retry_delay(initial_ms: u64, max_ms: u64, attempt: u32) -> Duration {
     Duration::from_millis(delay.max(1))
 }
 
-fn deadline_after(duration: Duration) -> Instant {
-    Instant::now()
-        .checked_add(duration)
-        .unwrap_or_else(Instant::now)
-}
-
 /// Derives a deterministic, safe workspace key for an issue.
 pub fn workspace_key(issue: &TrackerIssue) -> String {
     let mut sanitized = String::new();
@@ -3149,6 +3166,29 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    struct ManualClock(Mutex<Instant>);
+
+    impl ManualClock {
+        fn new() -> Self {
+            Self(Mutex::new(Instant::now()))
+        }
+
+        fn now(&self) -> Instant {
+            *self.0.lock().expect("manual clock lock")
+        }
+
+        fn advance(&self, duration: Duration) {
+            let mut now = self.0.lock().expect("manual clock lock");
+            *now = now.checked_add(duration).expect("manual clock advance");
+        }
+    }
+
+    impl RuntimeClock for ManualClock {
+        fn now(&self) -> Instant {
+            Self::now(self)
+        }
+    }
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -3728,6 +3768,7 @@ done
                 refreshes: Arc::clone(&refreshes),
                 issue,
             }),
+            clock: Arc::new(SystemRuntimeClock),
             state_store,
             journal,
         };
@@ -3965,6 +4006,7 @@ done
                 refreshes: Arc::clone(&refreshes),
                 issue,
             }),
+            clock: Arc::new(SystemRuntimeClock),
             state_store,
             journal,
         };
@@ -5118,6 +5160,7 @@ done
             tracker: Arc::new(RefreshErrorStore {
                 issues: vec![issue],
             }),
+            clock: Arc::new(SystemRuntimeClock),
             state_store,
             journal,
         };
@@ -5443,6 +5486,8 @@ done
         let mut config = base_config(dir.path(), &tracker_path, &script);
         config.scheduler.max_retries = 1;
         config.scheduler.poll_interval_ms = 1;
+        config.scheduler.initial_backoff_ms = 10;
+        config.scheduler.max_backoff_ms = 40;
         let mut issue = TrackerIssue::new("907", "APP-907", "Blocked refresh", "todo");
         issue.dispatchable = false;
         let store = Arc::new(BlockedRefreshStore {
@@ -5451,6 +5496,8 @@ done
             reads: std::sync::atomic::AtomicUsize::new(0),
         });
         let mut runtime = test_runtime(config).expect("runtime");
+        let clock = Arc::new(ManualClock::new());
+        runtime.clock = Arc::clone(&clock) as Arc<dyn RuntimeClock>;
         runtime.tracker = Arc::clone(&store) as Arc<dyn IssueStore>;
         runtime.journal.entries.insert(
             "907".to_string(),
@@ -5471,7 +5518,7 @@ done
             "907".to_string(),
             RetryEntry {
                 attempt: 1,
-                due_at: deadline_after(Duration::from_secs(60)),
+                due_at: clock.now() + Duration::from_secs(60),
                 kind: RetryKind::CompletedTurnRefresh,
             },
         );
@@ -5482,11 +5529,16 @@ done
             .expect("blocked issue reconciliation");
         assert_eq!(state.retries["907"].attempt, 1);
 
-        state.retries.get_mut("907").expect("retry entry").due_at = Instant::now();
+        clock.advance(Duration::from_secs(60));
         runtime
             .dispatch_due_retries(&tx, &mut state)
             .expect("blocked refresh remains pending");
         assert_eq!(state.retries["907"].attempt, 1);
+        assert_eq!(
+            state.retries["907"].due_at,
+            clock.now() + Duration::from_millis(1)
+        );
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
 
         {
             let mut issue = store.issue.lock().expect("issue lock");
@@ -5510,13 +5562,24 @@ done
         assert_eq!(state.retries["907"].attempt, 0);
 
         store.fail_get.store(true, Ordering::SeqCst);
-        state.retries.get_mut("907").expect("retry entry").due_at = Instant::now();
         runtime
             .dispatch_due_retries(&tx, &mut state)
             .expect("first retry is scheduled");
         assert_eq!(state.retries["907"].attempt, 1);
+        assert_eq!(
+            state.retries["907"].due_at,
+            clock.now() + Duration::from_millis(10)
+        );
+        assert_eq!(store.reads.load(Ordering::SeqCst), 2);
 
-        state.retries.get_mut("907").expect("retry entry").due_at = Instant::now();
+        clock.advance(Duration::from_millis(9));
+        runtime
+            .dispatch_due_retries(&tx, &mut state)
+            .expect("retry does not run before its backoff expires");
+        assert_eq!(state.retries["907"].attempt, 1);
+        assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+
+        clock.advance(Duration::from_millis(1));
         runtime
             .dispatch_due_retries(&tx, &mut state)
             .expect("retry exhaustion is reported in state");
@@ -5625,6 +5688,7 @@ done
             tracker: Arc::new(UpdateFailsStore {
                 issues: vec![issue],
             }),
+            clock: Arc::new(SystemRuntimeClock),
             state_store,
             journal,
         };

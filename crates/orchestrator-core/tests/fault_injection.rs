@@ -202,6 +202,7 @@ fn cli_empty_goal_is_usage_error() {
         },
         verbose: false,
         config_path: None,
+        no_config: false,
     });
     let code = app.run();
     assert_eq!(code, ExitCodeKind::UsageError);

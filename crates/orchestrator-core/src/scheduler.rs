@@ -265,6 +265,23 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Releases a slot for a failed task without re-queuing it.
+    ///
+    /// Used by runtimes that own retry timing externally. The task becomes
+    /// terminal in the scheduler so reconciliation remains clean.
+    pub fn fail_terminal_now(
+        &mut self,
+        slot_id: u64,
+        task_id: TaskId,
+    ) -> Result<(), SchedulerError> {
+        self.release_slot(slot_id, task_id)?;
+        self.states.insert(task_id, TaskState::Terminal);
+        if !self.terminal.contains(&task_id) {
+            self.terminal.push(task_id);
+        }
+        Ok(())
+    }
+
     /// Cancels a running or queued task.
     pub fn cancel(&mut self, task_id: TaskId) -> Result<(), SchedulerError> {
         if self.states.get(&task_id) == Some(&TaskState::Terminal) {
@@ -356,6 +373,19 @@ impl Scheduler {
         self.queue.push_back(task_id);
 
         Ok(())
+    }
+
+    /// Removes terminal bookkeeping after the owning runtime has consumed the
+    /// task outcome. Running tasks are left intact.
+    pub(crate) fn retire(&mut self, task_id: TaskId) {
+        if self.slots.iter().any(|slot| slot.task == Some(task_id)) {
+            return;
+        }
+        self.queue.retain(|&id| id != task_id);
+        self.states.remove(&task_id);
+        self.retries_remaining.remove(&task_id);
+        self.terminal.retain(|&id| id != task_id);
+        self.stalled.retain(|&id| id != task_id);
     }
 
     /// Returns the current state of a task.
@@ -605,6 +635,21 @@ mod tests {
         scheduler.restart(task_id).unwrap();
         assert_eq!(scheduler.state(task_id), Some(TaskState::Queued));
         assert_eq!(scheduler.terminal_count(), 0);
+    }
+
+    #[test]
+    fn retired_terminal_task_releases_all_scheduler_metadata() {
+        let mut scheduler = Scheduler::new(1);
+        let task_id = TaskId::new(42);
+        scheduler.enqueue(task_id).expect("enqueue");
+        let (slot_id, _) = scheduler.claim_next().expect("claim");
+        scheduler.complete(slot_id, task_id).expect("complete");
+
+        scheduler.retire(task_id);
+
+        assert_eq!(scheduler.state(task_id), None);
+        assert_eq!(scheduler.terminal_count(), 0);
+        assert_eq!(scheduler.stalled_count(), 0);
     }
 
     #[test]

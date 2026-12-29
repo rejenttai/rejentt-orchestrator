@@ -1,0 +1,10 @@
+[workspace]
+root = "./workspaces"
+isolate_per_issue = true
+
+[tracker]
+enabled = true
+provider = "local"
+path = "./examples/issues.local.json"
+active_states = ["todo", "in progress"]
+terminal_states = ["done", "closed", "cancelled"]

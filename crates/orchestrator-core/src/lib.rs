@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub mod app_server;
 pub mod benchmark;
 pub mod cli;
 pub mod codex_cloud;
@@ -18,6 +19,7 @@ pub mod process;
 pub mod github_gateway;
 
 pub mod mcp;
+pub mod orchestrator;
 
 pub mod review;
 

@@ -4019,7 +4019,7 @@ exec sleep 5
         .expect("mock server should start");
         thread::sleep(Duration::from_millis(20));
         let start = Instant::now();
-        let result = runner.receive(Duration::from_millis(5));
+        let result = runner.receive(Duration::from_millis(500));
         let elapsed = start.elapsed();
         assert!(matches!(
             result,

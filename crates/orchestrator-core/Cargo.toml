@@ -8,7 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/rejenttai/rejentt-orchestrator"
 
 [[bin]]
-name = "rejentt"
+name = "rejentt-orchestrator"
 path = "src/main.rs"
 
 [[bench]]
